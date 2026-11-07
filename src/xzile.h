@@ -1172,9 +1172,12 @@ void file_init (void);
 /* terminal.c */
 bool shell_char_mode (const Buffer *bp);
 bool shell_process_alive (const Buffer *bp);
+/* An id of the program started last in terminal `bp', different for
+   each program started in any terminal; 0 if `bp' is not a terminal. */
+unsigned long shell_session (const Buffer *bp);
 bool shell_draw (Window *wp, size_t topline, size_t leftcol);
 bool shell_cursor (Window *wp, size_t *y, size_t *x);
-void shell_send_paste (const char *text);
+bool shell_send_paste (Buffer *bp, const char *text);
 /* Whether screen cell `y', `x' is in a terminal whose program reads
    the mouse. */
 bool shell_mouse_at (size_t y, size_t x);

@@ -312,7 +312,7 @@ bracketed_paste_command (void)
 		return true;
 	}
 	if (shell_char_mode (cur_bp)) {
-		shell_send_paste (text);
+		shell_send_paste (cur_bp, text);
 		free (text);
 		return true;
 	}

@@ -24,6 +24,9 @@
 # other output mixed in, and notes how it was run and signalled. The
 # editor runs on a pseudo-terminal made by Python, which reads what the
 # editor draws and types the keys; without python3 the test is skipped.
+# For speech input into a terminal buffer, M-x shell runs bin/fixture
+# as the shell: a program that reads its pseudo-terminal raw, as
+# full-screen programs do, and keeps every byte it reads.
 # Prints why on failure.
 
 set -u
@@ -85,6 +88,8 @@ done
 echo "@xzs state transcribing"
 echo "@xzs progress 40"
 sleep "${FAKE_DELAY:-0.2}"
+# What is said next, if the test has put it there.
+[ -f "${FAKE_SAID:-}" ] && FAKE_TEXT=$(cat "$FAKE_SAID")
 if [ "$FAKE_MODE" = empty ]; then
 	echo "@xzs empty"
 else
@@ -100,6 +105,35 @@ exit 0
 EOF
 chmod +x "$work/bin/xzile-speech"
 
+# A program for a terminal buffer, run as $SHELL. It puts its terminal
+# in raw mode and appends each byte it reads to a file of its own in
+# $FIXTURE_DIR, named so that the files sort in the order the programs
+# started; with FIXTURE_MODE=bracketed it asks for bracketed paste.
+# It shows what it reads, and C-d ends it.
+cat > "$work/bin/fixture" <<'EOF'
+#!/usr/bin/env python3
+import os, time, tty
+bracketed = os.environ.get('FIXTURE_MODE') == 'bracketed'
+path = os.path.join(os.environ['FIXTURE_DIR'], '%020d-%d.in' % (time.time_ns(), os.getpid()))
+tty.setraw(0)
+open(path, 'wb').close()
+os.write(1, (b'\x1b[?2004h' if bracketed else b'') +
+         ('fixture ready, %s paste\r\n' % ('bracketed' if bracketed else 'plain')).encode())
+while True:
+    try:
+        data = os.read(0, 4096)
+    except OSError:
+        break
+    if not data:
+        break
+    with open(path, 'ab') as f:
+        f.write(data)
+    os.write(1, ('got %r\r\n' % data.decode('utf-8', 'replace')).encode())
+    if b'\x04' in data:
+        break
+EOF
+chmod +x "$work/bin/fixture"
+
 cat > "$work/drive.py" <<'PY'
 import fcntl, os, pty, re, select, shutil, signal, struct, sys, termios, time
 import unicodedata
@@ -107,6 +141,9 @@ import unicodedata
 work = sys.argv[1]
 editor = work + '/bin/xzile'
 log = work + '/log'
+said = work + '/said'
+fixture_dir = work + '/fixture'
+os.makedirs(fixture_dir)
 model = work + '/home/.xzile.d/speech/ggml-large-v3-turbo.bin'
 failed = []
 
@@ -160,7 +197,8 @@ class Editor:
         self.name = name
         self.scr = Screen(rows, cols)
         e = dict(os.environ, HOME=work + '/home', TERM='xterm-256color', FAKE_LOG=log,
-                 FAKE_MODE=mode, LANG='C.UTF-8', LC_ALL='C.UTF-8')
+                 FAKE_MODE=mode, FAKE_SAID=said, LANG='C.UTF-8', LC_ALL='C.UTF-8',
+                 SHELL=work + '/bin/fixture', FIXTURE_DIR=fixture_dir)
         e.update(env or {})
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
@@ -229,6 +267,16 @@ def reset(text='first line\nsecond line\n'):
             fh.write(text)
     if os.path.exists(log):
         os.remove(log)
+    say(None)
+
+def say(text):
+    """Make the fake helper say `text' from now on (None: its default)."""
+    if text is None:
+        if os.path.exists(said):
+            os.remove(said)
+    else:
+        with open(said, 'w') as fh:
+            fh.write(text)
 
 def content(f='a.txt'):
     with open(os.path.join(work, f)) as fh:
@@ -427,6 +475,211 @@ ed.keys('\x07', 0.3)
 ed.check('●' not in ''.join(ed.scr.cells[6]), 'the strip stayed')
 ed.quit()
 
+# Speech input into a terminal buffer: the text is sent to the program
+# running there, as if pasted, and nothing after it.
+def runs():
+    """The input files of the terminal programs, oldest first."""
+    return sorted(os.path.join(fixture_dir, f) for f in os.listdir(fixture_dir))
+
+def received(path):
+    with open(path, 'rb') as fh:
+        return fh.read()
+
+def start_shell(ed):
+    """M-x shell, and wait for the fixture to start; its input file."""
+    n = len(runs())
+    ed.keys('\x1bxshell\r', 0.3)
+    end = time.time() + 5
+    while len(runs()) == n and time.time() < end:
+        ed.pump(0.1)
+    if not ed.check(len(runs()) == n + 1, 'the terminal program did not start'):
+        return None
+    ed.expect('fixture ready')
+    return runs()[-1]
+
+def gets(ed, path, want, why, secs=4):
+    """Check that the program has read exactly \`want', and nothing
+    more after a while (no RET after the text)."""
+    end = time.time() + secs
+    while received(path) != want and time.time() < end:
+        ed.pump(0.1)
+    ed.pump(0.6)
+    return ed.check(received(path) == want, '%s: the program read %r, not %r' % (why, received(path), want))
+
+def bracket(s):
+    return b'\x1b[200~' + s.encode() + b'\x1b[201~'
+
+def yanked(ed, f='a.txt'):
+    """Yank into \`f' at its start, save it, and return what it holds."""
+    ed.keys('\x18b' + f + '\r\x1b<\x19\x18\x13', 0.6)
+    return content(f)
+
+# A program that asked for bracketed paste. C-g and C-x C-x go to it
+# while no speech input runs; while it does, C-g cancels it instead.
+reset()
+said_text = 'Hello 世界, ça va 🙂'
+say(said_text)
+ed = Editor('terminal bracketed', env={'FIXTURE_MODE': 'bracketed'})
+fx = start_shell(ed)
+if fx:
+    ed.keys('\x07')
+    ed.keys('\x18\x18')
+    gets(ed, fx, b'\x07\x18', 'C-g and C-x C-x with no speech input')
+    ed.keys('\x18\x04', 0.8)
+    ed.expect('Listening')
+    ed.expect('C-x C-d send')
+    ed.keys('ab', 0.3)                    # Typing still goes to the program.
+    ed.keys('\x18\x04', 0.1)
+    sent = b'\x07\x18ab' + bracket(said_text)
+    gets(ed, fx, sent, 'speech input')
+    ed.absent('Transcribing', 'the panel stayed')
+    ed.keys('\x18\x04', 0.8)
+    ed.expect('Listening')
+    ed.keys('\x07', 0.4)
+    ed.expect('Cancelled speech input')
+    ed.absent('Listening', 'the panel stayed after C-g')
+    gets(ed, fx, sent, 'C-g while recording')
+    ed.keys('\x07')
+    sent += b'\x07'
+    gets(ed, fx, sent, 'C-g once speech input was cancelled')
+    # Stopped in another buffer, the text still goes to the program;
+    # that buffer stays current and unchanged.
+    ed.keys('\x18\x04', 0.8)
+    ed.keys('\x18ba.txt\r', 0.5)
+    ed.keys('\x18\x04', 0.1)
+    sent += bracket(said_text)
+    gets(ed, fx, sent, 'speech input stopped in another buffer')
+    ed.keys('x\x18\x13', 0.5)
+    ed.check(content() == 'xfirst line\nsecond line\n', 'the other buffer: %r' % content())
+    # Text that comes while a command runs is sent once it is done.
+    ed.keys('\x18b*shell*\r', 0.5)
+    say('pending')
+ed.quit()
+
+reset()
+say('pending')
+ed = Editor('terminal pending', env={'FIXTURE_MODE': 'bracketed', 'FAKE_DELAY': '0.5', 'FAKE_EXIT_DELAY': '0.5'})
+fx = start_shell(ed)
+if fx:
+    ed.keys('\x18\x04', 0.8)
+    ed.keys('\x18\x04', 0.1)
+    ed.keys('\x1bx', 1.5)                 # M-x, reading a command meanwhile.
+    ed.expect('Sending when the command running is done')
+    ed.check(received(fx) == b'', 'sent while a command ran: %r' % received(fx))
+    ed.keys('end-of-buffer\r', 0.3)
+    gets(ed, fx, bracket('pending'), 'text pending while a command ran')
+ed.quit()
+
+# A program that did not ask for bracketed paste gets the text alone.
+# Control characters in it are not sent, so that it cannot run
+# anything or end a bracketed paste. Programs that exit, or are
+# replaced, or a terminal in line mode or killed, get nothing: the
+# text goes to the kill ring.
+reset()
+ed = Editor('terminal plain', env={'FIXTURE_MODE': 'plain'})
+fx = start_shell(ed)
+if fx:
+    say(said_text)
+    ed.keys('\x18\x04', 0.8)
+    ed.keys('\x18\x04', 0.1)
+    sent = said_text.encode()
+    gets(ed, fx, sent, 'speech input without bracketed paste')
+    say('one\rtwo\x1b[201~three\x7f')
+    ed.keys('\x18\x04', 0.8)
+    ed.keys('\x18\x04', 0.1)
+    sent += b'one two [201~three '
+    gets(ed, fx, sent, 'text with control characters')
+
+    say('EXITED')                         # The program exits meanwhile.
+    ed.keys('\x18\x04', 0.8)
+    ed.keys('\x04', 0.3)
+    sent += b'\x04'
+    ed.expect('finished')
+    ed.keys('\x18\x04', 0.1)
+    ed.expect('The program for speech input has exited; the text said is in the kill ring')
+    gets(ed, fx, sent, 'a program that exited')
+    ed.check(yanked(ed).startswith('EXITED'), 'not in the kill ring: %r' % content())
+
+    ed.keys('\x18b*shell*\r', 0.5)        # Its scrollback refuses speech.
+    ed.keys('\x18\x04', 0.8)
+    ed.expect('cannot go into the scrollback')
+    ed.absent('Listening', 'speech input started in the scrollback')
+
+    reset()                               # Restarted meanwhile.
+    say('RESTARTED')
+    fx = start_shell(ed)
+    ed.keys('\x18\x04', 0.8)
+    ed.keys('\x04', 0.3)
+    ed.expect('finished')
+    fx2 = start_shell(ed)
+    ed.keys('\x18\x04', 0.1)
+    ed.expect('The terminal runs another program now; the text said is in the kill ring')
+    gets(ed, fx, b'\x04', 'the program speech input started with')
+    if fx2:
+        gets(ed, fx2, b'', 'the program started meanwhile')
+    ed.check(yanked(ed).startswith('RESTARTED'), 'not in the kill ring: %r' % content())
+
+    reset()                               # In line mode meanwhile.
+    say('LINE MODE')
+    ed.keys('\x18b*shell*\r', 0.5)
+    ed.keys('\x18\x04', 0.8)
+    ed.keys('\x18\x0a', 0.4)              # C-x C-j
+    ed.keys('\x18\x04', 0.1)
+    ed.expect('The terminal is in line mode; the text said is in the kill ring')
+    ed.keys('\x18\x0b', 0.4)              # C-x C-k
+    if fx2:
+        gets(ed, fx2, b'', 'a terminal in line mode')
+    ed.check(yanked(ed).startswith('LINE MODE'), 'not in the kill ring: %r' % content())
+
+    reset()                               # Killed meanwhile.
+    say('KILLED')
+    ed.keys('\x18b*shell*\r', 0.5)
+    ed.keys('\x18\x04', 0.8)
+    ed.keys('\x18ba.txt\r', 0.5)
+    ed.keys('\x18k*shell*\r', 0.5)
+    ed.expect('has a running process; kill it?')
+    ed.keys('yes\r', 0.5)
+    ed.keys('\x18\x04', 0.1)
+    ed.expect('The terminal for speech input is gone; the text said is in the kill ring')
+    if fx2:
+        ed.check(received(fx2) == b'', 'a killed terminal: %r' % received(fx2))
+    ed.check(yanked(ed).startswith('KILLED'), 'not in the kill ring: %r' % content())
+ed.quit()
+
+# Nothing is sent if the helper fails after the text, nor once
+# cancelled, even if the helper still says it after. C-g dismisses an
+# error, rather than go to the program.
+for mode, why in (('text-error', 'Transcription failed: test'), ('text-crash', 'killed by signal')):
+    reset()
+    ed = Editor('terminal ' + mode, mode=mode, env={'FIXTURE_MODE': 'bracketed', 'FAKE_EXIT_DELAY': '1.5',
+                                                     'FAKE_TEXT': 'UNSAFE'})
+    fx = start_shell(ed)
+    if fx:
+        ed.keys('\x18\x04', 0.8)
+        ed.keys('\x18\x04', 0.1)
+        ed.expect(why, secs=5)
+        ed.check('text sent' in logged(), 'the helper sent no text')
+        ed.keys('\x07', 0.4)
+        ed.absent('Speech input failed', 'C-g did not dismiss the error')
+        gets(ed, fx, b'', 'a helper that failed')
+        ed.keys('\x07')
+        gets(ed, fx, b'\x07', 'C-g once the error was dismissed')
+    ed.quit()
+for mode, env, stop in (('late', {}, False), ('text', {'FAKE_DELAY': '1.5'}, True)):
+    reset()
+    env = dict(env, FIXTURE_MODE='bracketed')
+    ed = Editor('terminal cancel ' + mode, mode=mode, env=env)
+    fx = start_shell(ed)
+    if fx:
+        ed.keys('\x18\x04', 0.8)
+        if stop:
+            ed.keys('\x18\x04', 0.1)
+            ed.expect('Transcribing')
+        ed.keys('\x07', 0.3)
+        ed.expect('Cancelled speech input')
+        ed.pump(2.5)
+        gets(ed, fx, b'', 'cancelled speech input')
+    ed.quit()
 # Without the model, it asks first; downloading goes on while editing,
 # shows how far it got, and can be cancelled.
 have_model(False)

@@ -6,11 +6,15 @@ GNU Zile NEWS                                         -*- outline -*-
 
   Speech input: C-x C-d (speech-input) records until typed again, then
   inserts what was said, in Chinese, English or both, where point was,
-  as one change to undo; C-g cancels. A panel shows the microphone's
-  level as a live waveform, in the terminal and the window. Speech is
-  recognised on the machine by the helper xzile-speech (make speech),
-  with whisper.cpp, on the GPU with Metal on Apple Silicon, and the
-  whisper large-v3-turbo model, which the first use offers to download.
+  as one change to undo; C-g cancels. In a terminal in char mode, the
+  text is sent as if pasted, with no newline after it, and only while
+  the same terminal session runs there in char mode (programs started
+  within it are not tracked); else it goes to the kill ring. A panel
+  shows the microphone's level as a live waveform, in the terminal and
+  the window. Speech is recognised on the machine by the helper
+  xzile-speech (make speech), with whisper.cpp, on the GPU with Metal
+  on Apple Silicon, and the whisper large-v3-turbo model, which the
+  first use offers to download.
 
   A graphical version, xzile-gui, for Linux and macOS (make gui): the
   same editor in a window with anti-aliased fonts, truecolor themes

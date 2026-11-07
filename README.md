@@ -247,6 +247,25 @@ does recognise is kept, however short. The text is inserted only once
 the helper has finished successfully: if it fails or crashes, nothing
 is. On a narrow or short screen the panel becomes one line.
 
+In a terminal buffer (`M-x shell`, `M-x term`) in char mode, the text
+is sent to the terminal's input, as if you had pasted it: in a
+bracketed paste if the program reading it (the shell, or a full-screen
+program such as an editor) asked for one. It is input to the terminal,
+not a change to the buffer, so `C-x u` does not undo it. Nothing is
+sent after it, not even a newline: check the text and press `RET`
+yourself. Control characters in it are sent as spaces. It goes to the
+same terminal session (the program the terminal was started with)
+even if you switch to another buffer meanwhile, and the buffer you are
+in stays current. Programs started inside that session are not
+tracked: if an editor run from the shell exits meanwhile, the text
+goes to whatever then reads the terminal, such as the shell. If the
+session has ended, or a new one has been started in its buffer, or
+the terminal has been switched to line mode or killed, nothing is
+sent and the text is put in the kill ring. The scrollback of a terminal in line mode is
+read-only, so `C-x C-d` refuses it. While the panel is shown, `C-g`
+cancels speech input rather than going to the program; otherwise
+`C-g` goes to the program as usual.
+
 Recognition is done on your machine by whisper.cpp, with one model,
 whisper large-v3-turbo (1.6 GB, multilingual). On an Apple Silicon Mac
 it runs on the GPU with Metal; elsewhere on the CPU, which is much

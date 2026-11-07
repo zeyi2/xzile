@@ -43,6 +43,7 @@ struct Shell {
 				   directory there; bp->dir stays local. */
 	char *foreign_host;	/* The host named by the last OSC 7, if it
 				   is not the terminal's machine; or NULL. */
+	unsigned long session;	/* See shell_session. */
 	bool line_mode;
 	/* The cells selected with the mouse, from where the drag started
 	   to where it is, both included. Rows count from the first line
@@ -65,6 +66,12 @@ bool
 shell_process_alive (const Buffer *bp)
 {
 	return bp->shell != NULL && process_alive (bp->shell->proc);
+}
+
+unsigned long
+shell_session (const Buffer *bp)
+{
+	return bp->shell != NULL ? bp->shell->session : 0;
 }
 
 static void
@@ -531,16 +538,22 @@ F_term_char_mode (long uniarg, Args *args)
 
 /* Sending input. */
 
-static void
-send (const char *s, size_t len)
+static bool
+send_to (Shell *sh, const char *s, size_t len)
 {
-	Shell *sh = cur_bp->shell;
 	if (sh == NULL || !process_alive (sh->proc)) {
 		ding ();
-		return;
+		return false;
 	}
 	clear_selection (sh);
 	process_send (sh->proc, s, len);
+	return true;
+}
+
+static void
+send (const char *s, size_t len)
+{
+	send_to (cur_bp->shell, s, len);
 }
 
 /* The bytes an xterm sends for `key'. */
@@ -635,6 +648,10 @@ F_term_send_raw (long uniarg, Args *args)
 	(void) args;
 	if (!check_shell ())
 		return false;
+	/* C-g stops speech input while it runs, rather than go to the
+	   program; otherwise it is the program's. */
+	if (lastkey () == KBD_CANCEL && speech_cancel ())
+		return true;
 	char buf[32];
 	size_t n = key_to_bytes (lastkey (), vterm_app_cursor (cur_bp->shell->vt), buf);
 	if (n > 0)
@@ -653,13 +670,14 @@ F_term_send_C_x (long uniarg, Args *args)
 	return true;
 }
 
-/* Send text as if pasted into the terminal. */
-void
-shell_send_paste (const char *text)
+/* Send text as if pasted into the terminal `bp'; false if it is not a
+   terminal or its program has exited. */
+bool
+shell_send_paste (Buffer *bp, const char *text)
 {
-	Shell *sh = cur_bp->shell;
+	Shell *sh = bp->shell;
 	if (sh == NULL)
-		return;
+		return false;
 	bool bracketed = vterm_bracketed_paste (sh->vt);
 	StrBuf sb;
 	sb_init (&sb);
@@ -672,8 +690,9 @@ shell_send_paste (const char *text)
 			sb_addc (&sb, *s == '\n' ? '\r' : *s);
 	if (bracketed)
 		sb_add (&sb, "\033[201~");
-	send (sb.s, sb.len);
+	bool ok = send_to (sh, sb.s, sb.len);
 	sb_free (&sb);
+	return ok;
 }
 
 /* The mouse. */
@@ -905,7 +924,7 @@ F_term_paste (long uniarg, Args *args)
 		minibuf_error ("Kill ring is empty");
 		return false;
 	}
-	shell_send_paste (kill_ring_text->text);
+	shell_send_paste (cur_bp, kill_ring_text->text);
 	return true;
 }
 
@@ -959,7 +978,9 @@ start_terminal (Buffer *bp, const char *name, const char *const *argv, const cha
 	init_maps ();
 
 	int rows = (int) MAX (cur_wp->eheight, 1), cols = (int) MAX (cur_wp->ewidth, 1);
+	static unsigned long sessions;
 	Shell *sh = xzalloc (sizeof (Shell));
+	sh->session = ++sessions;
 	sh->program = xstrdup (program);
 	sh->remote_dir = xstrdup_or_null (rdir);
 	sh->vt = vterm_new (rows, cols, vterm_reply, vterm_osc, sh);
@@ -1176,6 +1197,8 @@ terminal_init (void)
 		       "C-x commands, and M-x. C-x C-x sends C-x, C-x C-y pastes the last\n"
 		       "killed text, and C-x C-j switches to line mode, where the scrollback\n"
 		       "is ordinary text; C-x C-k or q returns to char mode.\n"
+		       "C-x C-d (`speech-input') sends what is said, as if pasted; while its\n"
+		       "panel is shown, C-g cancels it rather than going to the shell.\n"
 		       "\n"
 		       "A program that reads the mouse gets the clicks, drags and wheel\n"
 		       "in its window. Otherwise, dragging selects text on the screen and\n"

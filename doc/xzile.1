@@ -35,6 +35,14 @@ C-c C-x C-x (\fBmarkdown-toggle-task\fR) checks a task box.
 \fBspeech-input\fR (C-x C-d) records speech until it is typed again,
 then inserts what was said, in Chinese or English, where point was;
 C-g cancels.
+In a terminal in char mode, the text is sent to the same terminal
+session, as if pasted, with no newline after it (press RET yourself),
+and is not undone by undo; programs started within the session, such
+as an editor run from the shell, are not tracked.
+If the session has ended or been restarted, or the terminal is in
+line mode or killed, the text goes to the kill ring instead.
+While speech input runs, C-g cancels it there too, instead of going to
+the program.
 A panel shows the microphone's level as it records.
 It runs
 .B xzile-speech

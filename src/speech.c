@@ -28,6 +28,12 @@
    is inserted only once it has exited successfully, so that text
    followed by an error or a crash is never inserted.
 
+   Started in a terminal in char mode, it sends the text to the
+   terminal session there then (the program the terminal started, not
+   whatever runs in its foreground), as if pasted, without a RET after
+   it, if that session still runs there in char mode; otherwise, as
+   when the buffer is gone, the text goes to the kill ring instead.
+
    The model is downloaded once, when the user agrees, by the helper,
    in the background, to ~/.xzile.d/speech. While anything goes on, a
    panel shows it: the waveform of the levels heard, drawn with block
@@ -83,7 +89,9 @@ static struct {
 	char *error;
 	char *said;		/* Text told; inserted if the helper exits well. */
 	char *pending;		/* Text to insert once no command runs. */
-	Marker *anchor;		/* Where it goes. */
+	Marker *anchor;		/* Where it goes, */
+	Buffer *term;		/* or the terminal it goes to, */
+	unsigned long session;	/* if this program still runs there. */
 	char *stop_key;
 	unsigned commands;	/* Commands done. */
 	unsigned error_after;	/* The error goes once more are done. */
@@ -124,6 +132,15 @@ hide (void)
 	sp.wave_shown = false;
 }
 
+static void
+forget_target (void)
+{
+	marker_free (sp.anchor);
+	sp.anchor = NULL;
+	sp.term = NULL;
+	sp.session = 0;
+}
+
 /* End the session: the helper, if it runs, is stopped, and nothing is
    inserted. */
 static void
@@ -131,8 +148,7 @@ end_session (void)
 {
 	process_free (sp.proc);
 	sp.proc = NULL;
-	marker_free (sp.anchor);
-	sp.anchor = NULL;
+	forget_target ();
 	free (sp.said);
 	sp.said = NULL;
 	free (sp.pending);
@@ -184,17 +200,53 @@ with_spaces (Buffer *bp, size_t at, const char *text)
 	return xstrcat3 (before, text, after);
 }
 
+/* Put the text in the kill ring instead, saying `why'. */
+static void
+keep_text (const char *text, const char *why)
+{
+	estr_free (kill_ring_text);
+	kill_ring_text = NULL;
+	kill_ring_push (ev_cstr (text));
+	minibuf_error ("%s; the text said is in the kill ring", why);
+}
+
+/* Paste the text into the terminal, only into the program it was said
+   for, and only as text to edit: `speech-program' may be another
+   helper than xzile-speech, so control characters, such as a RET or
+   an ESC that would end a bracketed paste, become spaces. */
+static void
+send_text (const char *text)
+{
+	Buffer *bp = sp.term;
+	if (!buffer_is_live (bp))
+		keep_text (text, "The terminal for speech input is gone");
+	else if (shell_session (bp) != sp.session)
+		keep_text (text, "The terminal runs another program now");
+	else if (!shell_process_alive (bp))
+		keep_text (text, "The program for speech input has exited");
+	else if (!shell_char_mode (bp))
+		keep_text (text, "The terminal is in line mode");
+	else {
+		char *s = xstrdup (text);
+		for (char *p = s; *p != '\0'; p++)
+			if ((unsigned char) *p < ' ' || *p == 0x7f)
+				*p = ' ';
+		shell_send_paste (bp, s);
+		free (s);
+	}
+}
+
 static void
 insert_text (const char *text)
 {
+	if (sp.term != NULL) {
+		send_text (text);
+		return;
+	}
 	Buffer *bp = sp.anchor != NULL ? sp.anchor->bp : NULL;
 	if (bp == NULL || !buffer_is_live (bp) || bp->readonly) {
-		estr_free (kill_ring_text);
-		kill_ring_text = NULL;
-		kill_ring_push (ev_cstr (text));
-		minibuf_error ("%s; the text said is in the kill ring",
-			       bp == NULL || !buffer_is_live (bp) ? "The buffer for speech input is gone"
-			       : "The buffer for speech input is read-only");
+		keep_text (text, bp == NULL || !buffer_is_live (bp) ? "The buffer for speech input is gone"
+			   : "The buffer for speech input is read-only");
 		return;
 	}
 
@@ -224,8 +276,7 @@ deliver (const char *text)
 		return;
 	}
 	insert_text (text);
-	marker_free (sp.anchor);
-	sp.anchor = NULL;
+	forget_target ();
 }
 
 /*--------------------------------------------------------------------------
@@ -419,7 +470,11 @@ start_helper (const char *helper, const char *what, const char *model)
 		sp.state = DOWNLOADING;
 	else {
 		sp.state = RECORDING;
-		sp.anchor = marker_point ();
+		if (shell_char_mode (cur_bp)) {
+			sp.term = cur_bp;
+			sp.session = shell_session (cur_bp);
+		} else
+			sp.anchor = marker_point ();
 	}
 	show ();
 	return true;
@@ -551,7 +606,8 @@ static TuiNode *
 hints (void)
 {
 	if (sp.state == RECORDING)
-		return tui_row (hint (1, sp.stop_key, "insert"), hint (2, "C-g", "cancel"), NULL);
+		return tui_row (hint (1, sp.stop_key, sp.term != NULL ? "send" : "insert"), hint (2, "C-g", "cancel"),
+				NULL);
 	return hint (2, "C-g", sp.state == FAILED ? "dismiss" : "cancel");
 }
 
@@ -591,7 +647,9 @@ status_text (void)
 		text = sp.progress > 0 ? xasprintf (" Turning speech into text, %d%%", sp.progress)
 			: xstrdup (" Turning speech into text");
 		break;
-	case PENDING: text = xstrdup (" Inserting when the command running is done"); break;
+	case PENDING:
+		text = xasprintf (" %s when the command running is done", sp.term != NULL ? "Sending" : "Inserting");
+		break;
 	default:
 		return tui_text ("", NULL);
 	}
@@ -781,8 +839,7 @@ speech_after_command (void)
 		sp.pending = NULL;
 		insert_text (text);
 		free (text);
-		marker_free (sp.anchor);
-		sp.anchor = NULL;
+		forget_target ();
 		if (sp.state == PENDING)
 			end_session ();
 	}
@@ -816,9 +873,18 @@ F_speech_input (long uniarg, Args *args)
 		break;
 	}
 
-	if (buffer_warn_if_readonly (cur_bp))
+	if (cur_bp->shell != NULL) {
+		if (!shell_char_mode (cur_bp)) {
+			minibuf_error ("Speech input cannot go into the scrollback; C-x C-k returns to the terminal");
+			return false;
+		}
+		if (!shell_process_alive (cur_bp)) {
+			minibuf_error ("Speech input needs a program running in the terminal");
+			return false;
+		}
+	} else if (buffer_warn_if_readonly (cur_bp))
 		return false;
-	if (shell_char_mode (cur_bp) || preview_showing (cur_bp)) {
+	else if (preview_showing (cur_bp)) {
 		minibuf_error ("Speech input cannot go into this buffer");
 		return false;
 	}
@@ -869,6 +935,12 @@ speech_init (void)
 		       "Start recording speech, to insert as text; typed again, stop and\n"
 		       "insert what was said where point was when recording started, in the\n"
 		       "buffer it started in, as one change to undo. C-g cancels.\n"
+		       "Started in a terminal in char mode, send the text to that terminal\n"
+		       "session, as if pasted (not as editor text, so it is not undone with\n"
+		       "undo), and nothing after it: type RET yourself. Programs started in\n"
+		       "the session, such as an editor run from the shell, are not tracked.\n"
+		       "If the session has ended or been restarted, or the terminal is in\n"
+		       "line mode or gone, nothing is sent and the text is put in the kill ring.\n"
 		       "Chinese, English and a mix of them are understood.\n"
 		       "This runs `speech-program' (xzile-speech, built with `make speech'),\n"
 		       "with the speech model in ~/.xzile.d/speech, which the first use offers\n"
