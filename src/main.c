@@ -378,6 +378,7 @@ main (int argc, char **argv)
 	registers_init ();
 	search_init ();
 	shell_init ();
+	speech_init ();
 	theme_init ();
 	undo_init ();
 	variables_init ();

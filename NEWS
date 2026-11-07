@@ -4,6 +4,14 @@ GNU Zile NEWS                                         -*- outline -*-
 
 ** New features
 
+  Speech input: C-x C-d (speech-input) records until typed again, then
+  inserts what was said, in Chinese, English or both, where point was,
+  as one change to undo; C-g cancels. A panel shows the microphone's
+  level as a live waveform, in the terminal and the window. Speech is
+  recognised on the machine by the helper xzile-speech (make speech),
+  with whisper.cpp, on the GPU with Metal on Apple Silicon, and the
+  whisper large-v3-turbo model, which the first use offers to download.
+
   A graphical version, xzile-gui, for Linux and macOS (make gui): the
   same editor in a window with anti-aliased fonts, truecolor themes
   (xzile-dark and xzile-light), a modern status bar, mouse selection

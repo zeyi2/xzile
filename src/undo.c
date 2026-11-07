@@ -46,32 +46,50 @@ undo_save (Buffer *bp, enum UndoType type, size_t o, size_t osize, size_t size)
 }
 
 void
+undo_start_sequence_in (Buffer *bp)
+{
+	if (bp != NULL)
+		undo_save (bp, UNDO_START_SEQUENCE, buffer_pt (bp), 0, 0);
+}
+
+static void
+end_sequence (Buffer *bp, bool restart)
+{
+	Undo *l = bp->last_undop;
+	if (l != NULL) {
+		if (l->type == UNDO_START_SEQUENCE) {
+			/* Drop the empty sequence. */
+			bp->last_undop = l->next;
+			if (bp->next_undop == l)
+				bp->next_undop = l->next;
+			free (l);
+		} else
+			undo_save (bp, UNDO_END_SEQUENCE, 0, 0, 0);
+	}
+
+	/* Update list pointer */
+	if (restart)
+		bp->next_undop = bp->last_undop;
+}
+
+void
 undo_start_sequence (void)
 {
-	if (cur_bp != NULL)
-		undo_save (cur_bp, UNDO_START_SEQUENCE, buffer_pt (cur_bp), 0, 0);
+	undo_start_sequence_in (cur_bp);
 }
 
 void
 undo_end_sequence (void)
 {
-	if (cur_bp != NULL) {
-		Undo *l = cur_bp->last_undop;
-		if (l != NULL) {
-			if (l->type == UNDO_START_SEQUENCE) {
-				/* Drop the empty sequence. */
-				cur_bp->last_undop = l->next;
-				if (cur_bp->next_undop == l)
-					cur_bp->next_undop = l->next;
-				free (l);
-			} else
-				undo_save (cur_bp, UNDO_END_SEQUENCE, 0, 0, 0);
-		}
+	if (cur_bp != NULL)
+		end_sequence (cur_bp, last_command () != lisp_func_find ("undo"));
+}
 
-		/* Update list pointer */
-		if (last_command () != lisp_func_find ("undo"))
-			cur_bp->next_undop = cur_bp->last_undop;
-	}
+void
+undo_end_sequence_in (Buffer *bp)
+{
+	if (bp != NULL)
+		end_sequence (bp, true);
 }
 
 void

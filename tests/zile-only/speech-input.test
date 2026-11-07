@@ -1,0 +1,464 @@
+#!/bin/sh
+# speech-input: its panel, and the text it inserts, with a fake helper
+#
+# Copyright (c) 2026 Zeyi2 <zeyi2@nekoarch.cc>
+#
+# This file is part of XZile.
+#
+# XZile is free software; you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 3, or (at your option)
+# any later version.
+#
+# XZile is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, see <https://www.gnu.org/licenses/>.
+
+# Run by run-tests.sh with XZILE set. The editor is copied, so that a
+# fake xzile-speech can be put next to it; the fake speaks the helper's
+# protocol (see speech_helper.c) as $FAKE_MODE says, with lines of
+# other output mixed in, and notes how it was run and signalled. The
+# editor runs on a pseudo-terminal made by Python, which reads what the
+# editor draws and types the keys; without python3 the test is skipped.
+# Prints why on failure.
+
+set -u
+
+command -v python3 >/dev/null 2>&1 || exit 0
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/xzile-speech.XXXXXX") || exit 1
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/bin" "$work/home"
+cp "$XZILE" "$work/bin/xzile" || exit 1
+
+cat > "$work/bin/xzile-speech" <<'EOF'
+#!/bin/sh
+echo "run $1" >> "$FAKE_LOG"
+if [ "$1" = download ]; then
+	trap 'echo hup >> "$FAKE_LOG"; rm -f "$2.part"; exit 1' HUP
+	trap '' PIPE
+	echo "@xzs state downloading"
+	i=0
+	while [ $i -lt "${FAKE_STEPS:-10}" ]; do
+		echo "@xzs bytes $((i * 100000000)) 1624555275"
+		echo "@xzs progress $((i * 6))"
+		echo "% Total    % Received (curl noise)"
+		sleep 0.1
+		i=$((i + 1))
+	done
+	mkdir -p "${2%/*}" && echo model > "$2"
+	echo "@xzs state verifying"
+	echo "@xzs progress 50"
+	echo "@xzs done"
+	exit 0
+fi
+echo "ggml_metal_init: found device (noise for the log)"
+echo "more noise, on stderr" >&2
+case $FAKE_MODE in
+error) echo "curl: (7) the last line before the error"; echo "@xzs error No microphone: test device"; exit 1 ;;
+crash) echo "Abort trap: the model blew up"; exit 3 ;;
+esac
+stop=0
+trap 'stop=1; echo usr1 >> "$FAKE_LOG"' USR1
+[ "$FAKE_MODE" = late ] && trap 'echo hup >> "$FAKE_LOG"' HUP && trap '' PIPE
+echo "@xzs state recording"
+ms=0
+while [ $stop = 0 ]; do
+	ms=$((ms + 50))
+	level=$((ms / 50 * 37 % 100))
+	# A silent microphone gives zeros, until FAKE_SOUND_AT if set.
+	[ "$FAKE_MODE" = silent ] && [ $ms -lt "${FAKE_SOUND_AT:-999999}" ] && level=0
+	echo "@xzs level $level $ms"
+	[ $ms = 200 ] && echo "@xzs ready"
+	[ $ms = 1500 ] && [ "$FAKE_MODE" = silent ] && echo "@xzs silent"
+	sleep 0.05
+	if [ "$FAKE_MODE" = late ] && [ $ms -ge 1500 ]; then
+		echo "@xzs text LATE" 2>/dev/null
+		echo "late text sent" >> "$FAKE_LOG"
+		exit 0
+	fi
+done
+echo "@xzs state transcribing"
+echo "@xzs progress 40"
+sleep "${FAKE_DELAY:-0.2}"
+if [ "$FAKE_MODE" = empty ]; then
+	echo "@xzs empty"
+else
+	echo "@xzs text ${FAKE_TEXT:-Hello 世界}"
+fi
+echo "text sent" >> "$FAKE_LOG"
+sleep "${FAKE_EXIT_DELAY:-0}"
+case $FAKE_MODE in
+text-error) echo "@xzs error Transcription failed: test"; exit 1 ;;
+text-crash) echo "Segmentation fault: after the text"; kill -SEGV $$ ;;
+esac
+exit 0
+EOF
+chmod +x "$work/bin/xzile-speech"
+
+cat > "$work/drive.py" <<'PY'
+import fcntl, os, pty, re, select, shutil, signal, struct, sys, termios, time
+import unicodedata
+
+work = sys.argv[1]
+editor = work + '/bin/xzile'
+log = work + '/log'
+model = work + '/home/.xzile.d/speech/ggml-large-v3-turbo.bin'
+failed = []
+
+class Screen:
+    def __init__(self, rows, cols):
+        self.rows, self.cols = rows, cols
+        self.cells = [[' '] * cols for _ in range(rows)]
+        self.y = self.x = 0
+        self.pending = ''
+
+    def feed(self, text):
+        text = self.pending + text
+        self.pending = ''
+        i = 0
+        while i < len(text):
+            c = text[i]
+            if c == '\x1b':
+                m = re.compile(r'\x1b\[([?0-9;]*)([A-Za-z])').match(text, i)
+                if not m:
+                    if len(text) - i < 16:
+                        self.pending = text[i:]
+                        return
+                    i += 1
+                    continue
+                p, f = m.group(1), m.group(2)
+                if f == 'H':
+                    a = (p.split(';') + ['1', '1'])[:2] if p else ['1', '1']
+                    self.y, self.x = int(a[0] or 1) - 1, int(a[1] or 1) - 1
+                elif f == 'J':
+                    self.cells = [[' '] * self.cols for _ in range(self.rows)]
+                elif f == 'K' and 0 <= self.y < self.rows:
+                    for k in range(self.x, self.cols):
+                        self.cells[self.y][k] = ' '
+                i = m.end()
+                continue
+            i += 1
+            if c == '\r':
+                self.x = 0
+            elif c >= ' ' and 0 <= self.y < self.rows and 0 <= self.x < self.cols:
+                self.cells[self.y][self.x] = c
+                self.x += 1
+                if unicodedata.east_asian_width(c) in 'WF' and self.x < self.cols:
+                    self.cells[self.y][self.x] = ''
+                    self.x += 1
+
+    def text(self):
+        return '\n'.join(''.join(r).rstrip() for r in self.cells)
+
+class Editor:
+    def __init__(self, name, mode='text', rows=24, cols=80, files=('a.txt',), env=None):
+        self.name = name
+        self.scr = Screen(rows, cols)
+        e = dict(os.environ, HOME=work + '/home', TERM='xterm-256color', FAKE_LOG=log,
+                 FAKE_MODE=mode, LANG='C.UTF-8', LC_ALL='C.UTF-8')
+        e.update(env or {})
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.chdir(work)
+            os.execve(editor, [editor, '--no-init-file'] + list(files), e)
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
+        self.pump(1)
+
+    def pump(self, secs):
+        end = time.time() + secs
+        while True:
+            left = end - time.time()
+            if left <= 0:
+                return True
+            if select.select([self.fd], [], [], left)[0]:
+                try:
+                    d = os.read(self.fd, 65536)
+                except OSError:
+                    return False
+                if not d:
+                    return False
+                self.scr.feed(d.decode('utf-8', 'replace'))
+
+    def keys(self, s, secs=0.4):
+        os.write(self.fd, s.encode())
+        self.pump(secs)
+
+    def shows(self, what):
+        return what in self.scr.text()
+
+    def wait_for(self, what, secs=5):
+        end = time.time() + secs
+        while time.time() < end:
+            if self.shows(what):
+                return True
+            self.pump(0.1)
+        return False
+
+    def check(self, ok, why):
+        if not ok:
+            failed.append('%s: %s\n--- the screen:\n%s' % (self.name, why, self.scr.text()))
+        return ok
+
+    def expect(self, what, why=None, secs=5):
+        return self.check(self.wait_for(what, secs), why or 'no %r on the screen' % what)
+
+    def absent(self, what, why=None):
+        return self.check(not self.shows(what), why or '%r on the screen' % what)
+
+    def quit(self):
+        # Save nothing; end the editor and anything it left running.
+        try:
+            os.kill(self.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        self.pump(0.5)
+        try:
+            os.waitpid(self.pid, 0)
+        except OSError:
+            pass
+        os.close(self.fd)
+
+def reset(text='first line\nsecond line\n'):
+    for f in ('a.txt', 'b.txt'):
+        with open(os.path.join(work, f), 'w') as fh:
+            fh.write(text)
+    if os.path.exists(log):
+        os.remove(log)
+
+def content(f='a.txt'):
+    with open(os.path.join(work, f)) as fh:
+        return fh.read()
+
+def logged():
+    return open(log).read().split('\n') if os.path.exists(log) else []
+
+def have_model(present):
+    if present:
+        os.makedirs(os.path.dirname(model), exist_ok=True)
+        with open(model, 'w') as fh:
+            fh.write('model\n')
+    elif os.path.exists(model):
+        os.remove(model)
+
+BLOCKS = set('▁▂▃▄▅▆▇█')
+
+def wave_cells(ed):
+    return sum(1 for r in ed.scr.cells for c in r if c in BLOCKS)
+
+have_model(True)
+
+# Record, see the live panel, stop, and get the text where point was
+# when recording began, in one undo step; noise is neither inserted
+# nor shown.
+reset()
+ed = Editor('record')
+ed.keys('\x05')                           # C-e: end of the first line
+ed.keys('\x18\x04', 1.2)                  # C-x C-d
+ed.expect('Listening')
+ed.expect('C-x C-d insert')
+ed.expect('C-g cancel')
+def wave_rows(ed):
+    return [''.join(c for c in r if c in BLOCKS) for r in ed.scr.cells]
+before = wave_rows(ed)
+n = sum(len(r) for r in before)
+ed.check(n > 20, 'the waveform shows only %d bar cells' % n)
+ed.check(len(set(''.join(before))) > 3, 'the bars are all alike: %r' % before)
+ed.pump(0.6)
+ed.check(wave_rows(ed) != before, 'the waveform did not follow the levels heard')
+ed.absent('noise')
+ed.keys('\x0e\x01', 0.3)                  # Go on editing: C-n C-a
+ed.keys('\x18\x04', 0.1)                  # Stop.
+ed.expect('Transcribing')
+ed.check(wave_cells(ed) > 20, 'the waveform went when transcribing')
+ed.check(ed.wait_for('first line Hello 世界'), 'the text was not inserted at the start point')
+ed.absent('Transcribing', 'the panel stayed')
+ed.absent('noise')
+ed.keys('x')                              # Point stayed where it was moved.
+ed.keys('\x18\x13', 0.5)                  # C-x C-s
+ed.check(content() == 'first line Hello 世界\nxsecond line\n', 'saved %r' % content())
+ed.keys('\x18u\x18u\x18\x13', 0.5)        # Undo "x", then the text.
+ed.check(content() == 'first line\nsecond line\n', 'one undo did not remove the text: %r' % content())
+ed.check('usr1' in logged(), 'the helper was not told to stop')
+ed.quit()
+
+# C-g cancels: nothing is inserted, even what the helper says after.
+reset()
+ed = Editor('cancel', mode='late')
+ed.keys('\x18\x04', 0.8)
+ed.expect('Listening')
+ed.keys('\x07', 0.3)
+ed.expect('Cancelled speech input')
+ed.absent('Listening', 'the panel stayed after C-g')
+ed.pump(2)
+ed.absent('LATE', 'text came after cancelling')
+ed.keys('\x18\x13', 0.5)
+ed.check(content() == 'first line\nsecond line\n', 'cancelled speech changed the file: %r' % content())
+ed.check('hup' in logged(), 'the helper was not ended by cancelling')
+ed.quit()
+
+# The text goes to the buffer recording began in, even if another is
+# current; if that buffer is killed, nothing is inserted, and the text
+# is in the kill ring.
+reset()
+ed = Editor('other buffer', files=('a.txt', 'b.txt'))
+ed.keys('\x18ba.txt\r', 0.5)              # Start in a.txt.
+ed.keys('\x18\x04', 0.8)
+ed.keys('\x18bb.txt\r', 0.5)              # Stop in b.txt.
+ed.keys('\x18\x04', 1)
+ed.keys('\x18\x13\x18ba.txt\r\x18\x13', 0.5)
+ed.check(content('a.txt') == 'Hello 世界first line\nsecond line\n', 'a.txt is %r' % content('a.txt'))
+ed.check(content('b.txt') == 'first line\nsecond line\n', 'b.txt changed: %r' % content('b.txt'))
+ed.keys('\x18\x04', 0.8)                  # Again in a.txt, then kill it.
+ed.keys('\x18ka.txt\r', 0.5)
+ed.keys('\x18\x04', 1)
+ed.expect('in the kill ring')
+ed.keys('\x18bb.txt\r\x19\x18\x13', 0.5)  # C-y in b.txt.
+ed.check(content('b.txt') == 'Hello 世界first line\nsecond line\n',
+         'the text was not in the kill ring: %r' % content('b.txt'))
+ed.quit()
+
+# A target made read-only meanwhile is not changed.
+reset()
+ed = Editor('read-only')
+ed.keys('\x18\x04', 0.8)
+ed.keys('\x18\x11', 0.3)                  # C-x C-q
+ed.keys('\x18\x04', 1)
+ed.expect('read-only')
+ed.keys('\x18\x11\x18\x13', 0.5)
+ed.check(content() == 'first line\nsecond line\n', 'a read-only buffer changed: %r' % content())
+ed.quit()
+
+# Text that comes while a command runs waits until it is done, so
+# that it is its own undo step.
+reset()
+ed = Editor('pending', env={'FAKE_DELAY': '0.5', 'FAKE_EXIT_DELAY': '0.5'})
+ed.keys('\x18\x04', 0.8)
+ed.keys('\x18\x04', 0.1)
+ed.keys('\x1bx', 1.5)                     # M-x, reading a command meanwhile.
+ed.expect('Inserting when the command running is done')
+ed.keys('end-of-buffer\r', 0.5)
+ed.absent('Transcribed')
+ed.keys('\x18\x13', 0.5)
+ed.check(content() == 'Hello 世界first line\nsecond line\n', 'saved %r' % content())
+ed.keys('\x18u\x18\x13', 0.5)
+ed.check(content() == 'first line\nsecond line\n', 'undo left %r' % content())
+ed.quit()
+
+# Text is only inserted once the helper has exited successfully: not
+# while it still runs, nor if it then fails or crashes.
+for mode, why in (('text-error', 'Transcription failed: test'), ('text-crash', 'killed by signal')):
+    reset()
+    ed = Editor(mode, mode=mode, env={'FAKE_EXIT_DELAY': '1.5', 'FAKE_TEXT': 'UNSAFE'})
+    ed.keys('\x18\x04', 0.8)
+    ed.keys('\x18\x04', 0.1)
+    end = time.time() + 3
+    while 'text sent' not in logged() and time.time() < end:
+        ed.pump(0.1)
+    ed.pump(0.5)
+    ed.check('text sent' in logged(), 'the helper sent no text')
+    ed.absent('UNSAFE', 'the text was inserted before the helper exited')
+    ed.expect('Transcribing', 'the panel did not wait for the helper')
+    ed.expect(why, secs=4)
+    ed.absent('UNSAFE', 'the text was inserted although the helper failed')
+    ed.keys('\x07\x18\x13', 0.5)
+    ed.check(content() == 'first line\nsecond line\n', 'a failed helper changed the file: %r' % content())
+    ed.keys('\x19', 0.3)                 # C-y: nor is it in the kill ring.
+    ed.absent('UNSAFE', 'the text of a failed helper was in the kill ring')
+    ed.quit()
+
+# Nothing heard; a silent microphone.
+reset()
+ed = Editor('empty', mode='empty')
+ed.keys('\x18\x04', 0.8)
+ed.keys('\x18\x04', 1)
+ed.expect('heard nothing')
+ed.absent('Transcribing')
+ed.quit()
+# When sound then comes, as once the microphone is allowed, the panel
+# says to speak again, and the waveform follows it.
+ed = Editor('silent', mode='silent', env={'FAKE_SOUND_AT': '3000'})
+ed.keys('\x18\x04', 0.2)
+ed.expect('No sound')
+bars = set(''.join(wave_rows(ed)))
+ed.check(bars <= {'▁'}, 'the waveform of a silent microphone is not flat: %r' % bars)
+ed.expect('Speak now', 'the panel kept saying there is no sound', secs=6)
+ed.absent('No sound', 'the panel kept saying there is no sound')
+ed.pump(0.5)
+bars = set(''.join(wave_rows(ed)))
+ed.check(len(bars) > 3, 'the waveform did not follow the sound: %r' % bars)
+ed.keys('\x07', 0.3)
+ed.quit()
+
+# Errors are shown, with what the helper said, until the next command,
+# which still runs; C-g dismisses them too.
+reset()
+ed = Editor('error', mode='error')
+ed.keys('\x18\x04', 1)
+ed.expect('Speech input failed')
+ed.expect('No microphone: test device')
+ed.absent('noise')
+ed.keys('\x05', 0.4)                      # C-e
+ed.absent('Speech input failed', 'the error stayed after a command')
+ed.keys('!\x18\x13', 0.5)
+ed.check(content() == 'first line!\nsecond line\n', 'the key after the error: %r' % content())
+ed.quit()
+ed = Editor('crash', mode='crash')
+ed.keys('\x18\x04', 1)
+ed.expect('Speech input failed')
+ed.expect('exited with code 3: Abort trap: the model blew up')
+ed.keys('\x07', 0.4)
+ed.absent('Speech input failed', 'C-g did not dismiss the error')
+ed.absent('Quit', 'C-g said Quit as well')
+ed.quit()
+
+# A narrow, short screen gets a strip instead of the panel.
+reset()
+ed = Editor('narrow', rows=8, cols=26)
+ed.keys('\x18\x04', 1.2)
+strip = ''.join(ed.scr.cells[6])
+ed.check('●' in strip and sum(c in BLOCKS for c in strip) > 3, 'no strip: %r' % strip)
+ed.absent('Listening', 'the panel did not fit, but was drawn')
+ed.keys('\x07', 0.3)
+ed.check('●' not in ''.join(ed.scr.cells[6]), 'the strip stayed')
+ed.quit()
+
+# Without the model, it asks first; downloading goes on while editing,
+# shows how far it got, and can be cancelled.
+have_model(False)
+reset()
+ed = Editor('download', env={'FAKE_STEPS': '15'})
+ed.keys('\x18\x04', 0.5)
+ed.expect('Download the speech model (1.6 GB) to ~/.xzile.d/speech? (y or n)')
+ed.keys('n', 0.5)
+ed.check('run download' not in logged(), 'downloaded when told not to')
+ed.keys('\x18\x04', 0.5)
+ed.keys('y', 0.6)
+ed.expect('Downloading the speech model')
+ed.keys('typing', 0.3)
+ed.expect('MB of 1.6 GB')
+ed.absent('Received', 'download noise shown')
+ed.expect('The speech model is ready: type C-x C-d to speak', secs=6)
+ed.check(os.path.exists(model), 'no model after the download')
+ed.keys('\x18\x13', 0.5)
+ed.check(content() == 'typingfirst line\nsecond line\n', 'editing while downloading: %r' % content())
+have_model(False)
+ed.keys('\x18\x04', 0.5)
+ed.keys('y', 0.8)
+ed.keys('\x07', 0.5)
+ed.expect('Cancelled the download')
+ed.pump(0.5)
+ed.check('hup' in logged(), 'the download was not stopped: %r' % logged())
+ed.quit()
+
+print('\n\n'.join(failed))
+sys.exit(1 if failed else 0)
+PY
+
+errors=$(python3 "$work/drive.py" "$work" 2>&1)
+[ $? -eq 0 ] || { printf '%s\n' "$errors"; exit 1; }
+exit 0

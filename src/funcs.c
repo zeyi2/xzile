@@ -631,7 +631,8 @@ F_keyboard_quit (long uniarg, Args *args)
 	(void) uniarg;
 	(void) args;
 	cur_bp->mark_active = false;
-	minibuf_error ("Quit");
+	if (!speech_cancel ())
+		minibuf_error ("Quit");
 	return false;
 }
 

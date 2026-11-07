@@ -91,6 +91,7 @@ CORE_OBJS = \
 	src/search.o \
 	src/selectors.o \
 	src/shell.o \
+	src/speech.o \
 	src/syntax.o \
 	src/term_minibuf.o \
 	src/term_redisplay.o \
@@ -141,6 +142,23 @@ HTML_PREVIEW_MACOS = HTML_PREVIEW_SRC=modes/html_preview_macos.m \
 	'HTML_PREVIEW_CFLAGS=-fobjc-arc -Wall -Wextra -Wno-unused-parameter' \
 	'HTML_PREVIEW_LIBS=-framework Cocoa -framework WebKit'
 
+# Speech input: the helper xzile-speech, which speech-input runs, is
+# built by `make speech' (never by `make' or `make check') from
+# src/speech_helper.c, linked statically with a pinned whisper.cpp
+# release that src/build-whisper.sh fetches, checks and builds with
+# CMake in build/speech. It reads the microphone with AudioQueue on
+# macOS, where whisper.cpp uses Metal, and with SDL2 on Linux.
+CXX = c++
+CMAKE = cmake
+WHISPER_VERSION = 1.9.5
+WHISPER_SHA256 = ff1a9053feb509ff9d7729703355541ae9690073a6b1c40eb692c962e0dc1720
+SPEECH_BUILD = build/speech
+WHISPER_SRC = $(SPEECH_BUILD)/whisper.cpp-$(WHISPER_VERSION)
+SPEECH_CFLAGS = $(WARN_CFLAGS) `$(PKG_CONFIG) --cflags sdl2`
+SPEECH_LIBS = `$(PKG_CONFIG) --libs sdl2` -lm -ldl
+SPEECH_MACOS = 'SPEECH_CFLAGS=-Wall -Wextra -Wno-unused-parameter' \
+	'SPEECH_LIBS=-framework AudioToolbox -framework CoreFoundation -framework Foundation -framework Metal -framework MetalKit -framework Accelerate'
+
 ESTR_TEST_OBJS = src/estr-test.o src/estr.o src/util.o
 LAYOUT_TEST_OBJS = src/layout-test.o src/layout.o src/estr.o src/util.o
 TUI_TEST_OBJS = src/tui-test.o src/tui.o src/screen.o src/utf8.o src/util.o
@@ -157,7 +175,7 @@ GUI_RENDER_OBJS = modes/image_decode.o modes/pdf_render.o
 
 $(OBJS) src/gui.o $(GUI_MODE_OBJS) $(GUI_RENDER_OBJS) src/estr-test.o src/layout-test.o src/tui-test.o modes/preview-test.o: src/xzile.h
 src/screen.o src/term.o src/gui.o src/tui.o modes/gui_preview.o: src/screen.h
-src/tui.o src/term_redisplay.o src/picker.o src/window.o src/bind.o src/term.o src/gui.o src/tui-test.o: src/tui.h
+src/tui.o src/term_redisplay.o src/picker.o src/window.o src/bind.o src/term.o src/gui.o src/tui-test.o src/speech.o: src/tui.h
 modes/image.o modes/image_probe.o modes/pdf.o modes/preview.o modes/preview_view.o: modes/preview.h
 $(GUI_MODE_OBJS) $(GUI_RENDER_OBJS) modes/preview-test.o: modes/preview.h
 src/gui.o modes/gui_preview.o: modes/gui_preview.h
@@ -191,6 +209,22 @@ src/xzile-html-preview: $(HTML_PREVIEW_SRC) Makefile
 	$(CC) $(ZILE_CPPFLAGS) $(CPPFLAGS) $(HTML_PREVIEW_CFLAGS) $(CFLAGS) \
 		$(LDFLAGS) -o $@ $(HTML_PREVIEW_SRC) $(HTML_PREVIEW_LIBS) $(LIBS)
 
+speech:
+	@case "`uname -s`" in \
+	Darwin) $(MAKE) $(SPEECH_MACOS) src/xzile-speech ;; \
+	*) $(MAKE) src/xzile-speech ;; \
+	esac
+
+$(SPEECH_BUILD)/whisper-libs: src/build-whisper.sh
+	CMAKE="$(CMAKE)" CC="$(CC)" CXX="$(CXX)" sh src/build-whisper.sh $(SPEECH_BUILD) $(WHISPER_VERSION) $(WHISPER_SHA256)
+
+src/xzile-speech: src/speech_helper.c $(SPEECH_BUILD)/whisper-libs
+	$(CC) $(ZILE_CPPFLAGS) -DWHISPER_CPP_VERSION=\"$(WHISPER_VERSION)\" -I$(WHISPER_SRC)/include \
+		-I$(WHISPER_SRC)/ggml/include $(CPPFLAGS) $(SPEECH_CFLAGS) $(PTHREAD_FLAGS) $(CFLAGS) \
+		-c -o src/speech_helper.o src/speech_helper.c
+	$(CXX) $(PTHREAD_FLAGS) $(LDFLAGS) -o $@ src/speech_helper.o `cat $(SPEECH_BUILD)/whisper-libs` \
+		$(SPEECH_LIBS) $(LIBS)
+
 src/variables.o src/mkdotzile: src/tbl_vars.h
 
 .SUFFIXES: .c .o
@@ -222,6 +256,11 @@ check: src/xzile src/estr-test src/layout-test src/tui-test modes/preview-test
 	modes/preview-test
 	XZILE=src/xzile sh tests/run-tests.sh
 
+# Real speech recognition with xzile-speech and the downloaded model
+# (which it does not download), on whisper.cpp's sample recording.
+check-speech: speech
+	XZILE_SPEECH=src/xzile-speech WHISPER_SAMPLES=$(WHISPER_SRC)/samples sh tests/speech/real-inference.sh
+
 # Keyboard, input method and mouse tests of xzile-gui, with SDL events
 # injected by LD_PRELOAD (Linux) and SDL's dummy video driver. They need
 # the GUI libraries, so `make check' does not run them.
@@ -242,27 +281,41 @@ install-gui: gui
 		$(INSTALL) -m 755 src/xzile-html-preview $(DESTDIR)$(bindir)/$(PACKAGE)-html-preview ;; \
 	esac
 
+# The speech helper goes beside xzile and xzile-gui, where speech-input
+# looks first.
+install-speech: speech
+	$(INSTALL) -d $(DESTDIR)$(bindir)
+	$(INSTALL) -m 755 src/xzile-speech $(DESTDIR)$(bindir)/$(PACKAGE)-speech
+
 # A macOS application bundle for xzile-gui, using the SDL2 libraries
 # it was built against. The HTML preview helper goes beside it, where
-# html-preview looks first.
+# html-preview looks first; so does the speech helper, if `make speech'
+# has built it (`make speech app').
 app: gui
 	rm -rf XZile.app
 	mkdir -p XZile.app/Contents/MacOS XZile.app/Contents/Resources
 	cp src/xzile-gui XZile.app/Contents/MacOS/$(PACKAGE)-gui
 	cp src/xzile-html-preview XZile.app/Contents/MacOS/$(PACKAGE)-html-preview
+	if [ -f src/xzile-speech ]; then cp src/xzile-speech XZile.app/Contents/MacOS/$(PACKAGE)-speech; fi
 	cp pic/XZile.icns XZile.app/Contents/Resources/XZile.icns
 	sed 's/@VERSION@/$(VERSION)/g' Info.plist.in > XZile.app/Contents/Info.plist
 
 uninstall:
 	rm -f $(DESTDIR)$(bindir)/$(PACKAGE) $(DESTDIR)$(man1dir)/$(PACKAGE).1
 	rm -f $(DESTDIR)$(bindir)/$(PACKAGE)-gui $(DESTDIR)$(datarootdir)/applications/$(PACKAGE).desktop
-	rm -f $(DESTDIR)$(bindir)/$(PACKAGE)-html-preview
+	rm -f $(DESTDIR)$(bindir)/$(PACKAGE)-html-preview $(DESTDIR)$(bindir)/$(PACKAGE)-speech
 	rm -rf $(DESTDIR)$(docdir)
 
 clean:
-	rm -f src/*.o src/xzile src/xzile-gui src/xzile-html-preview src/estr-test src/layout-test src/tui-test
+	rm -f src/*.o src/xzile src/xzile-gui src/xzile-html-preview src/xzile-speech
+	rm -f src/estr-test src/layout-test src/tui-test
 	rm -f modes/*.o modes/preview-test
 	rm -f src/mkdotzile src/dotzile.sample
 	rm -rf XZile.app
 
-.PHONY: all gui check check-gui install install-gui app uninstall clean
+# whisper.cpp, as fetched and built by `make speech'.
+clean-speech:
+	rm -rf $(SPEECH_BUILD)
+
+.PHONY: all gui speech check check-gui check-speech install install-gui install-speech app uninstall \
+	clean clean-speech

@@ -795,6 +795,44 @@ draw_tooltip (void)
 	SDL_RenderSetClipRect (renderer, NULL);
 }
 
+/* The waveform of speech input, over the blank cells the panel left
+   for it: a bar for each level heard, the latest on the right, fading
+   to the left, in the accent colour while recording. */
+static void
+draw_speech_wave (void)
+{
+	SpeechWave w;
+	if (!speech_wave (&w) || w.y + w.rows > phys_rows || w.x + w.cols > phys_cols)
+		return;
+	Attr a;
+	Rgb fg, bg;
+	shown_colors (w.y, w.x, &a, &fg, &bg);
+	Rgb accent = fg;
+	apply_face_over (FACE_TUI_KEY, &a, &accent, &bg);
+	if (!w.live)
+		accent = rgb_mix (accent, bg, 45);
+
+	int x0 = pad + (int) w.x * cell_w, y0 = pad + (int) w.y * cell_h;
+	int width = (int) w.cols * cell_w, height = (int) w.rows * cell_h;
+	int bar = MAX (2, (int) lround (3 * scale)), gap = MAX (1, (int) lround (2 * scale));
+	int step = bar + gap, nbars = (width + gap) / step;
+	int left = x0 + (width - (nbars * step - gap)) / 2;
+	int room = height - MAX (2, cell_h / 3);
+	for (int i = 0; i < nbars; i++) {
+		long k = (long) w.nlevels - nbars + i;
+		int level = k >= 0 ? w.levels[k] : 0;
+		int h = bar + (room - bar) * level / 100;
+		int x = left + i * step, y = y0 + (height - h) / 2;
+		set_color (rgb_mix (k >= 0 ? accent : rgb_mix (accent, bg, 35), bg, 35 + 65 * (i + 1) / nbars), 255);
+		/* Rounded ends, a pixel in at the top and bottom. */
+		if (bar >= 3 && h >= 3) {
+			fill (x + 1, y, bar - 2, h);
+			fill (x, y + 1, bar, h - 2);
+		} else
+			fill (x, y, bar, h);
+	}
+}
+
 static size_t
 cell_width (size_t y, size_t x)
 {
@@ -844,6 +882,7 @@ render (void)
 
 	/* Images and PDF pages, which are drawn over blank cells. */
 	gui_preview_draw (phys, phys_rows, phys_cols);
+	draw_speech_wave ();
 
 	/* Text. */
 	for (size_t y = 0; y < phys_rows; y++)

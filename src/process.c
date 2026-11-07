@@ -35,6 +35,7 @@
 #include <sys/wait.h>
 #ifdef __APPLE__
 #include <libproc.h>
+#include <mach-o/dyld.h>
 #endif
 
 /* Read at most this much output in one go before redisplaying. */
@@ -609,4 +610,86 @@ process_run (const char *const *argv, const char *const *env,
 		if (errno != EINTR)
 			return -1;
 	return WIFEXITED (status) ? WEXITSTATUS (status) : 128 + (WIFSIGNALED (status) ? WTERMSIG (status) : 0);
+}
+
+/* Helper programs. */
+
+static bool
+is_executable (const char *path)
+{
+	return file_is_regular (path) && access (path, X_OK) == 0;
+}
+
+/* The file of this program, with symbolic links resolved, or NULL. */
+static char *
+self_path (void)
+{
+#ifdef __APPLE__
+	char small[1024];
+	uint32_t size = sizeof small;
+	char *buf = small;
+	if (_NSGetExecutablePath (buf, &size) != 0) {
+		/* `size' is now the length needed. */
+		buf = xmalloc (size);
+		if (_NSGetExecutablePath (buf, &size) != 0) {
+			free (buf);
+			return NULL;
+		}
+	}
+	char *real = realpath (buf, NULL);
+	char *path = real != NULL ? xstrdup (real) : xstrdup (buf);
+	free (real);
+	if (buf != small)
+		free (buf);
+	return path;
+#else
+	char self[4096];
+	ssize_t n = readlink ("/proc/self/exe", self, sizeof self - 1);
+	if (n <= 0)
+		return NULL;
+	self[n] = '\0';
+	return xstrdup (self);
+#endif
+}
+
+char *
+process_find_helper (const char *variable)
+{
+	const char *name = get_variable (variable);
+	if (name == NULL || *name == '\0' || strcmp (name, "nil") == 0)
+		return NULL;
+	if (strchr (name, '/') != NULL) {
+		char *path = expand_path (name);
+		if (path != NULL && is_executable (path))
+			return path;
+		free (path);
+		return NULL;
+	}
+
+	char *self = self_path ();
+	if (self != NULL) {
+		char *dir = path_dirname (self);
+		char *path = path_join (dir, name);
+		free (dir);
+		free (self);
+		if (is_executable (path))
+			return path;
+		free (path);
+	}
+
+	const char *env = getenv ("PATH");
+	char *dirs = xstrdup (env != NULL ? env : "/usr/local/bin:/usr/bin:/bin");
+	char *found = NULL;
+	for (char *dir = dirs, *end; found == NULL && dir != NULL; dir = end) {
+		end = strchr (dir, ':');
+		if (end != NULL)
+			*end++ = '\0';
+		char *path = path_join (*dir != '\0' ? dir : ".", name);
+		if (is_executable (path))
+			found = path;
+		else
+			free (path);
+	}
+	free (dirs);
+	return found;
 }

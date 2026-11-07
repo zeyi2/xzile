@@ -346,6 +346,15 @@ set_this_command (LispFunc *cmd)
 	this_command_fn = cmd;
 }
 
+/* How many commands are running, one inside another. */
+static int command_depth;
+
+bool
+command_running (void)
+{
+	return command_depth > 0;
+}
+
 bool
 call_command (LispFunc *f, long uniarg, Args *args)
 {
@@ -359,7 +368,9 @@ call_command (LispFunc *f, long uniarg, Args *args)
 
 	/* Execute the command. */
 	this_command_fn = f;
+	command_depth++;
 	bool ok = f->func (uniarg, args);
+	command_depth--;
 	last_command_fn = this_command_fn;
 
 	/* Only add keystrokes if we were already in macro defining mode
@@ -370,6 +381,8 @@ call_command (LispFunc *f, long uniarg, Args *args)
 	undo_end_sequence ();
 	lastflag = thisflag;
 
+	if (command_depth == 0)
+		speech_after_command ();
 	return ok;
 }
 
@@ -565,6 +578,7 @@ static const struct {
 	{ "\\M-!", "shell-command" },
 	{ "\\M-|", "shell-command-on-region" },
 	{ "\\C-x{", "shrink-window-horizontally" },
+	{ "\\C-x\\C-d", "speech-input" },
 	{ "\\C-x2", "split-window" },
 	{ "\\C-x3", "split-window-right" },
 	{ "\\C-x(", "start-kbd-macro" },

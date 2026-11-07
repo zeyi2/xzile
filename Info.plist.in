@@ -20,6 +20,8 @@
 	<string>@VERSION@</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>10.13</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>XZile listens while you dictate with speech-input, and turns what you say into text on this Mac.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>LSApplicationCategoryType</key>

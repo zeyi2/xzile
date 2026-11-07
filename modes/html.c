@@ -31,9 +31,6 @@
 #include <signal.h>
 #include <unistd.h>
 #include <sys/wait.h>
-#ifdef __APPLE__
-#include <mach-o/dyld.h>
-#endif
 
 /* The preview window of a buffer. */
 struct Html {
@@ -235,91 +232,9 @@ open_in_browser (const char *program, const char *path)
 #endif
 
 static bool
-is_executable (const char *path)
-{
-	return file_is_regular (path) && access (path, X_OK) == 0;
-}
-
-/* The file of this program, with symbolic links resolved, or NULL. */
-static char *
-self_path (void)
-{
-#ifdef __APPLE__
-	char small[1024];
-	uint32_t size = sizeof small;
-	char *buf = small;
-	if (_NSGetExecutablePath (buf, &size) != 0) {
-		/* `size' is now the length needed. */
-		buf = xmalloc (size);
-		if (_NSGetExecutablePath (buf, &size) != 0) {
-			free (buf);
-			return NULL;
-		}
-	}
-	char *real = realpath (buf, NULL);
-	char *path = real != NULL ? xstrdup (real) : xstrdup (buf);
-	free (real);
-	if (buf != small)
-		free (buf);
-	return path;
-#else
-	char self[4096];
-	ssize_t n = readlink ("/proc/self/exe", self, sizeof self - 1);
-	if (n <= 0)
-		return NULL;
-	self[n] = '\0';
-	return xstrdup (self);
-#endif
-}
-
-/* The helper: html-preview-program, found next to this program (so
-   that it works from the build directory) or on PATH. */
-static char *
-find_helper (void)
-{
-	const char *name = get_variable ("html-preview-program");
-	if (name == NULL || *name == '\0' || strcmp (name, "nil") == 0)
-		return NULL;
-	if (strchr (name, '/') != NULL) {
-		char *path = expand_path (name);
-		if (path != NULL && is_executable (path))
-			return path;
-		free (path);
-		return NULL;
-	}
-
-	char *self = self_path ();
-	if (self != NULL) {
-		char *dir = path_dirname (self);
-		char *path = path_join (dir, name);
-		free (dir);
-		free (self);
-		if (is_executable (path))
-			return path;
-		free (path);
-	}
-
-	const char *env = getenv ("PATH");
-	char *dirs = xstrdup (env != NULL ? env : "/usr/local/bin:/usr/bin:/bin");
-	char *found = NULL;
-	for (char *dir = dirs, *end; found == NULL && dir != NULL; dir = end) {
-		end = strchr (dir, ':');
-		if (end != NULL)
-			*end++ = '\0';
-		char *path = path_join (*dir != '\0' ? dir : ".", name);
-		if (is_executable (path))
-			found = path;
-		else
-			free (path);
-	}
-	free (dirs);
-	return found;
-}
-
-static bool
 start_html_preview (Buffer *bp)
 {
-	char *helper = find_helper ();
+	char *helper = process_find_helper ("html-preview-program");
 	if (helper == NULL) {
 #ifdef __APPLE__
 		/* Never the browser: it would not follow the file, nor close

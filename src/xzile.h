@@ -475,6 +475,11 @@ bool process_reap (void);
    or -1 if it could not be run. Thread-safe. */
 int process_run (const char *const *argv, const char *const *env,
 		 const char *input, size_t input_len, StrBuf *out, StrBuf *err);
+/* The helper program the variable `variable' names: a file if the name
+   has a slash, else found next to this program (so that helpers work
+   from the build directory, and in XZile.app), or on PATH. NULL if the
+   variable is nil or empty, or the program is not found. */
+char *process_find_helper (const char *variable);
 
 /* Redisplay (term_redisplay.c). */
 void term_redisplay (void);
@@ -751,6 +756,10 @@ void set_mark (void);
 
 void undo_start_sequence (void);
 void undo_end_sequence (void);
+/* Make what is changed in `bp' between these one undo step, the next
+   to be undone, when it changes outside a command. */
+void undo_start_sequence_in (Buffer *bp);
+void undo_end_sequence_in (Buffer *bp);
 void undo_save_block_in (Buffer *bp, size_t o, size_t osize, size_t size);
 void undo_set_unchanged (Undo *l);
 void undo_free_all (Buffer *bp);
@@ -1073,6 +1082,8 @@ void keymap_bind (Binding *map, const char *keystr, const char *func_name);
 void keymap_set_default (Binding *map, const char *func_name);
 void get_key_sequence (KeyVec *keys);
 LispFunc *get_function_by_keys (const KeyVec *keys);
+/* Whether a command is being run (the minibuffer may be reading). */
+bool command_running (void);
 /* Run command `name' when the mouse event being handled is done with. */
 void run_command_after_click (const char *name);
 Keystroke binding_completion (const char *a);
@@ -1321,6 +1332,29 @@ void pdf_mode_init (void);
 void html_after_visit (Buffer *bp);
 void html_free (Buffer *bp);
 void html_mode_init (void);
+
+/*--------------------------------------------------------------------------
+ * Speech input (speech.c).
+ *--------------------------------------------------------------------------*/
+
+void speech_init (void);
+/* Cancel speech input, or dismiss its error; returns false if there
+   was none. */
+bool speech_cancel (void);
+/* Called when a command, and any it ran, is done. */
+void speech_after_command (void);
+
+/* The waveform the speech panel drew in the last redisplay, for
+   xzile-gui to paint in pixels over the blank cells it left there:
+   those cells, and the levels heard (0 to 100, every 50 ms), oldest
+   first. `live' is false once recording has stopped. */
+typedef struct {
+	size_t y, x, rows, cols;
+	const unsigned char *levels;
+	size_t nlevels;
+	bool live;
+} SpeechWave;
+bool speech_wave (SpeechWave *w);
 
 /* Markdown, edited as source with a live preview of the lines that
    point is not on (modes/markdown.c). */

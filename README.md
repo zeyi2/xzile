@@ -223,6 +223,71 @@ quotes are drawn as paragraphs. Rendered table cells keep the
 width they have in the source, so a table is drawn aligned once
 `C-c C-a` has aligned its text. Nothing is rendered in a browser and
 there is no separate preview buffer.
+
+### Speech input
+
+`C-x C-d` (`speech-input`) turns speech into text, in `xzile` and the
+window alike: type it, speak, and type it again. What was said is
+inserted where point was when you started, in the buffer you started
+in, as one change that `C-x u` undoes. `C-g` (or `M-x speech-cancel`)
+cancels, and nothing is inserted. Chinese, English and a mix of the
+two are understood; other languages are not tried, as a short phrase
+is easily taken for another language.
+
+While you speak, a panel above the bottom status line shows the
+microphone's level as a moving waveform: block characters in the
+terminal, smooth bars in the window. It then shows whether the model
+is still loading or the speech is being transcribed. You can go on
+editing all the while; the text still goes to its place. If that
+buffer has been killed or made read-only, nothing is inserted and the
+text is put in the kill ring instead. A recording stops by itself
+after 5 minutes. A recording too quiet to hold speech inserts nothing,
+nor does audio that whisper itself takes for no speech; any text it
+does recognise is kept, however short. The text is inserted only once
+the helper has finished successfully: if it fails or crashes, nothing
+is. On a narrow or short screen the panel becomes one line.
+
+Recognition is done on your machine by whisper.cpp, with one model,
+whisper large-v3-turbo (1.6 GB, multilingual). On an Apple Silicon Mac
+it runs on the GPU with Metal; elsewhere on the CPU, which is much
+slower. The work is done by the helper `xzile-speech`, so the editor
+itself still needs only the C library:
+
+```bash
+make speech            # fetches and builds whisper.cpp, then src/xzile-speech
+make install-speech    # installs it beside xzile
+make speech app        # macOS: XZile.app with the helper inside it
+make check-speech      # real recognition tests, once the model is downloaded
+make clean-speech      # removes the whisper.cpp build in build/speech
+```
+
+`make speech` needs CMake, a C++ compiler and curl, and on Linux
+SDL2's headers (`libsdl2-dev`), which it reads the microphone with. On
+macOS it uses AudioQueue and Metal, which come with the system: no
+Homebrew or Python is needed to build or run it. It downloads the
+pinned whisper.cpp release (checked against its SHA-256) into
+`build/speech`, which git ignores, and links it into the helper
+statically. `make` and `make check` never download anything.
+
+The first `speech-input` asks before downloading the model to
+`~/.xzile.d/speech/ggml-large-v3-turbo.bin`. The download runs in the
+background while you edit (`C-g` cancels it); it is pinned to a commit
+of the model's repository on Hugging Face, saved under a temporary
+name, and kept only once its size and SHA-256 checksum are right. The
+editor looks for `speech-program` (`xzile-speech`) next to itself, then
+on `PATH`. To get the model by hand, run
+`xzile-speech download ~/.xzile.d/speech/ggml-large-v3-turbo.bin`.
+
+On macOS the first recording makes the system ask whether the terminal
+(or XZile.app) may use the microphone. If it was refused, the panel
+says that it hears no sound: allow it in System Settings, Privacy &
+Security, Microphone, and start again.
+
+The helper can be tried without the editor or a microphone:
+`xzile-speech transcribe MODEL FILE.wav` transcribes a WAV file, and
+with `XZILE_SPEECH_FILE=FILE.wav` set, `speech-input` (and
+`xzile-speech record MODEL`) plays that file as if it were the
+microphone, in real time, stopping at its end.
 ### Remote files over SSH
 
 `C-x C-f` and `C-x d` can open files and directories on other
