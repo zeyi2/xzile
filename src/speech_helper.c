@@ -887,7 +887,9 @@ cmd_record (const char *model)
 	if (replay == NULL)
 		capture_stop ();
 	free (replay);
-	return finish ();
+	int status = finish ();
+	whisper_free (ctx);
+	return status;
 }
 
 static int
@@ -906,7 +908,9 @@ cmd_transcribe (const char *model, const char *wav)
 	nsamples = n;
 	say ("state loading");
 	load_model ((void *) model);
-	return finish ();
+	int status = finish ();
+	whisper_free (ctx);
+	return status;
 }
 
 
