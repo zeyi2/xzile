@@ -50,6 +50,21 @@ It runs
 the whisper large-v3-turbo model, which the first use offers to
 download.
 .PP
+C, C++, Objective-C and Python files get completion, definitions,
+references and renames from
+.BR clangd (1)
+or
+.BR pyright-langserver ,
+when found on
+.BR PATH ,
+with the closest directory holding \fI.git\fR as the project root.
+Completion pops up as you type; TAB inserts the candidate selected,
+Up and Down move and C-g closes it.
+M-. (\fBlsp-find-definition\fR) goes to a definition,
+M-? (\fBlsp-find-references\fR) lists references,
+M-, (\fBlsp-pop-back\fR) goes back, and
+F2 (\fBlsp-rename\fR) renames in every file, leaving them unsaved.
+See README.md for details and limits..PP
 In the file picker of \fBfind-file\fR (C-x C-f) and \fBdired\fR (C-x d),
 M-l chooses a location: this machine, or another reached with
 .BR ssh (1)

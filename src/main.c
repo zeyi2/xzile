@@ -72,6 +72,7 @@ zile_exit (int reason)
 		remote_shutdown ();
 	}
 
+	lsp_shutdown (reason == EXIT_SUCCESS);
 	process_kill_all ();
 	debug_shutdown ();
 	exit (reason);
@@ -379,6 +380,7 @@ main (int argc, char **argv)
 	search_init ();
 	shell_init ();
 	speech_init ();
+	lsp_init ();
 	theme_init ();
 	undo_init ();
 	variables_init ();

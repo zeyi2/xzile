@@ -1,0 +1,57 @@
+# The completion popup of a language server: tests/lsp/fake-server.py
+# runs as clangd (see lsp-complete.lsp). It pops up by itself as a C
+# file is typed in; Down selects the second candidate and TAB inserts
+# it. A click on a candidate inserts that one. The C file is saved and
+# its text yanked here.
+down x ctrl
+up x ctrl
+down f ctrl
+up f ctrl
+sleep 300
+text lsp-complete.c
+down Return
+up Return
+sleep 1500
+text p
+sleep 60
+text r
+sleep 60
+text i
+sleep 800
+down Down
+up Down
+sleep 200
+down Tab
+up Tab
+sleep 300
+down Return
+up Return
+text pri
+sleep 800
+click .+2 .
+sleep 300
+down Return
+up Return
+sleep 200
+down x ctrl
+up x ctrl
+down s ctrl
+up s ctrl
+sleep 300
+down x ctrl
+up x ctrl
+down h
+text h
+down w alt
+text w
+up w alt
+down x ctrl
+up x ctrl
+down b
+text b
+sleep 300
+down Return
+up Return
+sleep 300
+down y ctrl
+up y ctrl

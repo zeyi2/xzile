@@ -613,6 +613,9 @@ inq_unread (const unsigned char *bytes, size_t n)
 	inq_n += n;
 }
 
+/* Whether read_byte waits for the first byte of a key. */
+static bool key_start;
+
 /* Returns true if a subprocess changed state. */
 static bool
 handle_signal_wakeup (void)
@@ -689,6 +692,10 @@ read_byte (int delay)
 			input_eof = true;
 		if (!(fds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
 			if (delay >= 0 && monotonic_ms () >= deadline)
+				return CODE_NONE;
+			/* Answers from language servers are acted on between
+			   keys, not inside an escape sequence. */
+			if (delay >= 0 && key_start && lsp_wants_idle ())
 				return CODE_NONE;
 			continue;
 		}
@@ -919,7 +926,9 @@ decode_escape (void)
 static unsigned
 read_code (int delay)
 {
+	key_start = true;
 	unsigned c = read_byte (delay);
+	key_start = false;
 	if (c == 033)
 		return decode_escape ();
 	return c;

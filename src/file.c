@@ -317,14 +317,67 @@ buffers_check_disk (bool all)
 	return warned != NULL || reverted > 0;
 }
 
+/* Whether the visited file has changed on disk since it was last read
+   or written, to differ from the buffer. */
+bool
+buffer_disk_conflict (Buffer *bp)
+{
+	return buffer_disk_changed (bp) && !buffer_matches_disk (bp);
+}
+
+/* A new buffer visiting the file `filename', with its text `es', or
+   empty if `es' is NULL. */
+static Buffer *
+visit_new (const char *filename, Estr *es)
+{
+	Buffer *bp;
+	if (es != NULL) {
+		bp = buffer_new (es);
+		bp->readonly = !check_writable (filename);
+	} else
+		bp = buffer_new (NULL);
+	buffer_set_names (bp, filename);
+	free (bp->dir);
+	bp->dir = path_dirname (bp->filename);
+
+	/* Reset undo history. */
+	undo_free_all (bp);
+	bp->modified = false;
+	html_after_visit (bp);
+	markdown_after_visit (bp);
+	lsp_after_visit (bp);
+	return bp;
+}
+
+static Buffer *
+buffer_of_file (const char *filename)
+{
+	for (Buffer *bp = head_bp; bp != NULL; bp = bp->next)
+		if (bp->filename != NULL && strcmp (bp->filename, filename) == 0)
+			return bp;
+	return NULL;
+}
+
+Buffer *
+find_file_noselect (const char *filename)
+{
+	Buffer *bp = buffer_of_file (filename);
+	if (bp != NULL)
+		return bp;
+	if (!file_is_regular (filename))
+		return NULL;
+	Estr *es = estr_from_file (filename);
+	if (es == NULL)
+		return NULL;
+	bp = visit_new (filename, es);
+	buffer_note_disk (bp);
+	return bp;
+}
+
 bool
 find_file (const char *filename)
 {
-	Buffer *bp;
-	for (bp = head_bp; bp != NULL; bp = bp->next)
-		if (bp->filename != NULL && strcmp (bp->filename, filename) == 0)
-			break;
-
+	Buffer *bp = buffer_of_file (filename);
 	if (bp == NULL) {
 		if (file_is_dir (filename))
 			return dired (filename);
@@ -334,23 +387,8 @@ find_file (const char *filename)
 		}
 
 		bp = preview_visit (filename);
-		if (bp == NULL) {
-			Estr *es = estr_from_file (filename);
-			if (es != NULL) {
-				bp = buffer_new (es);
-				bp->readonly = !check_writable (filename);
-			} else
-				bp = buffer_new (NULL);
-			buffer_set_names (bp, filename);
-			free (bp->dir);
-			bp->dir = path_dirname (bp->filename);
-
-			/* Reset undo history. */
-			undo_free_all (bp);
-			bp->modified = false;
-			html_after_visit (bp);
-			markdown_after_visit (bp);
-		}
+		if (bp == NULL)
+			bp = visit_new (filename, estr_from_file (filename));
 		buffer_note_disk (bp);
 	}
 
@@ -724,8 +762,7 @@ write_buffer (Buffer *bp, bool needname, bool confirm, const char *name0, const 
 			ok = false;
 	}
 
-	if (ans == 1 && bp->filename != NULL && strcmp (name, bp->filename) == 0 &&
-	    buffer_disk_changed (bp) && !buffer_matches_disk (bp)) {
+	if (ans == 1 && bp->filename != NULL && strcmp (name, bp->filename) == 0 && buffer_disk_conflict (bp)) {
 		ans = minibuf_read_yesno ("%s has changed since visited or saved.  Save anyway? (yes or no) ",
 					  bp->name);
 		if (ans < 0)
@@ -737,8 +774,10 @@ write_buffer (Buffer *bp, bool needname, bool confirm, const char *name0, const 
 	}
 
 	if (ans == 1) {
-		if (bp->filename == NULL || strcmp (name, bp->filename) != 0)
+		if (bp->filename == NULL || strcmp (name, bp->filename) != 0) {
 			buffer_set_names (bp, name);
+			lsp_buffer_renamed (bp);
+		}
 		bp->needname = false;
 		bp->temporary = false;
 		bp->nosave = false;
@@ -748,6 +787,7 @@ write_buffer (Buffer *bp, bool needname, bool confirm, const char *name0, const 
 			bp->modified = false;
 			buffer_note_disk (bp);
 			undo_set_unchanged (bp->last_undop);
+			lsp_buffer_saved (bp);
 		} else
 			ok = false;
 	}

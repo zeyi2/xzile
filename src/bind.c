@@ -229,6 +229,7 @@ get_key_sequence (KeyVec *keys)
 	for (bool all = false;; all = true) {
 		if (buffers_check_disk (all) && (thisflag & FLAG_NEED_RESYNC))
 			window_resync (cur_wp);
+		lsp_idle ();
 		key = getkey (term_input_eof () ? GETKEY_DEFAULT : 1000);
 		if (key != KBD_NOKEY)
 			break;
@@ -381,8 +382,10 @@ call_command (LispFunc *f, long uniarg, Args *args)
 	undo_end_sequence ();
 	lastflag = thisflag;
 
-	if (command_depth == 0)
+	if (command_depth == 0) {
 		speech_after_command ();
+		lsp_after_command ();
+	}
 	return ok;
 }
 
@@ -431,7 +434,11 @@ get_and_run_command (void)
 		return;
 	}
 
-	f = get_function_by_keys (&keys);
+	/* The completion popup takes the keys that move in it. */
+	if (keys.n == 1)
+		f = lsp_popup_command (keys.v[0]);
+	if (f == NULL)
+		f = get_function_by_keys (&keys);
 	if (f == NULL && keys.n == 1 && KBD_IS_MOUSE (keys.v[0])) {
 		kv_free (&keys);
 		return;
@@ -505,6 +512,11 @@ static const struct {
 	{ "\\C-hv", "describe-variable" },
 	{ "\\F1v", "describe-variable" },
 	{ "\\C-x\\C-l", "downcase-region" },
+	{ "\\M-\\TAB", "lsp-complete" },
+	{ "\\M-.", "lsp-find-definition" },
+	{ "\\M-?", "lsp-find-references" },
+	{ "\\M-,", "lsp-pop-back" },
+	{ "\\F2", "lsp-rename" },
 	{ "\\M-l", "downcase-word" },
 	{ "\\C-x,", "duplicate-line" },
 	{ "\\C-x)", "end-kbd-macro" },

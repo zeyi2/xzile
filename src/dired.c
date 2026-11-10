@@ -627,6 +627,7 @@ update_visiting_buffers (const char *from, const char *to)
 			free (bp->dir);
 			bp->dir = path_dirname (bp->filename);
 			free (name);
+			lsp_buffer_renamed (bp);
 		}
 }
 

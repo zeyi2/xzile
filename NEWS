@@ -4,6 +4,15 @@ GNU Zile NEWS                                         -*- outline -*-
 
 ** New features
 
+  Language servers: C, C++, Objective-C and Python files get
+  completion, definitions, references and renames from clangd and
+  pyright-langserver, found on PATH, with the closest directory
+  holding .git as the project root, and one server per program and
+  root. Completion pops up as you type, with each candidate's kind and
+  detail; M-. goes to a definition, M-? lists references, M-, goes
+  back and F2 renames in every file, refusing a rename it cannot apply
+  whole and leaving the files unsaved. Servers run in threads of
+  their own, so the editor never waits for them.
   Speech input: C-x C-d (speech-input) records until typed again, then
   inserts what was said, in Chinese, English or both, where point was,
   as one change to undo; C-g cancels. In a terminal in char mode, the

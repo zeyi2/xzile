@@ -27,7 +27,9 @@
 # the default, C, is what an app started from Finder or a desktop menu
 # gets. If there is a TEST.hover, the links the pointer hovered, as the
 # "hover" debug log gives them (see update_hover in gui.c), must match
-# its lines, each a shell pattern, in turn.
+# its lines, each a shell pattern, in turn. If there is a TEST.lsp,
+# tests/lsp/fake-server.py runs as clangd and pyright-langserver, with
+# TEST.lsp as its configuration (skipped without python3).
 # SDL's dummy video driver is used unless SDL_VIDEODRIVER is set,
 # so no display is needed. Set XZILE_GUI to the editor to test (default:
 # src/xzile-gui). The events are injected with LD_PRELOAD, so this runs
@@ -47,7 +49,11 @@ trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 ${CC:-cc} -shared -fPIC `${PKG_CONFIG:-pkg-config} --cflags sdl2` -o "$work/sdl-inject.so" \
 	"$srcdir/tests/gui/sdl-inject.c" -ldl || exit 1
-mkdir "$work/home"
+mkdir "$work/home" "$work/bin"
+for prog in clangd pyright-langserver; do
+	printf '#!/bin/sh\nexec python3 "%s" %s "$@"\n' "$srcdir/tests/lsp/fake-server.py" $prog > "$work/bin/$prog"
+	chmod +x "$work/bin/$prog"
+done
 
 # Whether the lines of the hover log $2, without their times, match the
 # patterns on the lines of $1.
@@ -73,6 +79,17 @@ run_test () {
 	input_file=$test.orig-input
 	[ -e "$input_file" ] || input_file=$srcdir/tests/test.input
 	locales=$(sed -n 's/^# locales: *//p' "$test.events")
+	path=$PATH
+	lsp_config=
+	if [ -e "$test.lsp" ]; then
+		if ! command -v python3 >/dev/null 2>&1; then
+			echo "SKIP: $name: no python3"
+			return 0
+		fi
+		path=$work/bin:$PATH
+		# The server runs in another directory.
+		lsp_config=$(cd "$(dirname "$test")" && pwd)/$name.lsp
+	fi
 	for loc in ${locales:-C}; do
 		case $loc in
 			*UTF-8 | *utf8)
@@ -91,6 +108,7 @@ run_test () {
 		} > "$work/events"
 		errors=$(env -u LANG -u LC_CTYPE HOME="$work/home" LC_ALL=$loc \
 			XZILE_DEBUG=${hover_log:+hover} XZILE_DEBUG_LOG="$hover_log" \
+			PATH="$path" FAKE_LSP_CONFIG="$lsp_config" \
 			XZ_INJECT="$work/events" LD_PRELOAD="$work/sdl-inject.so" \
 			timeout 30 "$editor" --no-init-file "$edit_file" 2>&1 >/dev/null)
 		status=$?

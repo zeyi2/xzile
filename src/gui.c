@@ -1077,6 +1077,8 @@ use_utf8_ctype (void)
 			return;
 }
 
+static void wake_window (void);
+
 void
 term_init (void)
 {
@@ -1113,6 +1115,7 @@ term_init (void)
 			 "Use `%s' to edit in a terminal.\n", program_name, SDL_GetError (), PACKAGE);
 		exit (EXIT_FAILURE);
 	}
+	lsp_set_waker (wake_window);
 
 	window = SDL_CreateWindow (PACKAGE_NAME, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 960, 640,
 				   SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_HIDDEN);
@@ -1831,6 +1834,18 @@ handle_event (const SDL_Event *ev)
 	}
 }
 
+/* SDL cannot wait on descriptors: language server threads wake the
+   window with an event of no meaning (SDL_PushEvent may be called
+   from any thread), and the descriptors are then polled. */
+static void
+wake_window (void)
+{
+	SDL_Event ev;
+	memset (&ev, 0, sizeof ev);
+	ev.type = SDL_USEREVENT;
+	SDL_PushEvent (&ev);
+}
+
 /* Serve subprocesses without waiting. Returns true if any produced
    output or changed state. */
 static bool
@@ -1880,6 +1895,9 @@ read_key (int delay)
 			redisplay_after_output ();
 			continue;
 		}
+		/* Answers from language servers are acted on between keys. */
+		if (delay >= 0 && lsp_wants_idle ())
+			return KBD_NOKEY;
 
 		int64_t now = monotonic_ms ();
 		if (bell_until != 0 && now >= bell_until) {

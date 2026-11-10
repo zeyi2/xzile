@@ -417,6 +417,7 @@ buffer_replace_estr (Buffer *bp, size_t del, EstrView es)
 
 	/* Insert `newlen' chars, and adjust raw point position. */
 	estr_replace (bp->text, pt, es);
+	lsp_buffer_changed (bp, pt, del, bp->text->text + pt, newlen);
 	bp->pt_ += newlen;
 	bp->goalc = buffer_calculate_goalc (bp, bp->pt_);
 
@@ -804,6 +805,7 @@ buffer_free (Buffer *bp)
 {
 	/* Detach any markers still pointing here; they may be owned
 	   elsewhere (e.g. the mark ring). */
+	lsp_free (bp);
 	Marker *own_mark = bp->mark;
 	for (Marker *m = bp->markers, *next; m != NULL; m = next) {
 		next = m->next;

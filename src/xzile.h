@@ -468,6 +468,9 @@ void process_kill_all (void);
 struct pollfd;
 size_t process_poll_fds (struct pollfd *fds, size_t max);
 bool process_handle_events (const struct pollfd *fds, size_t n);
+/* Another descriptor to wait on with those of the processes: when it
+   can be read, `fn' is called, and returns whether to redisplay. */
+void process_watch_fd (int fd, bool (*fn) (void));
 bool process_reap (void);
 /* Run `argv' (found on PATH) and wait for it, feeding it `input' if not
    NULL and collecting its standard output and error (either may be
@@ -575,6 +578,7 @@ typedef struct Markdown Markdown;
 typedef struct Mode Mode;
 typedef struct CommentStyle CommentStyle;
 typedef struct Remote Remote;
+typedef struct LspDoc LspDoc;
 
 typedef struct Marker {
 	struct Marker *next;	/* Used to chain all markers in the buffer. */
@@ -648,6 +652,7 @@ struct Buffer {
 	Html *html;		/* HTML preview window state, or NULL. */
 	Markdown *markdown;	/* Markdown live preview state, or NULL. */
 	char *mode_label;	/* Mode line name overriding the highlighter's. */
+	LspDoc *lsp;		/* Language server state, or NULL. */
 
 	const Mode *highlighter;
 	int *syntax_states;	/* Parser state at the start of each line. */
@@ -1161,9 +1166,13 @@ void killring_init (void);
 char *expand_path (const char *path);
 char *compact_path (const char *path);
 bool find_file (const char *filename);
+/* The buffer visiting `filename', read without being shown if there is
+   none; NULL if it is not a file that can be read. */
+Buffer *find_file_noselect (const char *filename);
 bool find_file_remote (Remote *r, const char *path);
 bool find_file_for_link (Window *from, Remote *r, const char *path, bool *is_dir);
 void buffer_note_disk (Buffer *bp);
+bool buffer_disk_conflict (Buffer *bp);
 bool buffers_check_disk (bool all);
 int write_to_disk (Buffer *bp, const char *filename, mode_t mode);
 bool file_copy (const char *from, const char *to);
@@ -1358,6 +1367,35 @@ typedef struct {
 	bool live;
 } SpeechWave;
 bool speech_wave (SpeechWave *w);
+
+/*--------------------------------------------------------------------------
+ * Language servers (lsp.c).
+ *--------------------------------------------------------------------------*/
+
+void lsp_init (void);
+/* Stop the servers: asking them to exit, and waiting a little, if
+   `graceful'; killing what is left. */
+void lsp_shutdown (bool graceful);
+/* For xzile-gui: called, from any thread, when there is news for the
+   command loop, to wake it. */
+void lsp_set_waker (void (*fn) (void));
+/* A file was visited in `bp', or the buffer is given another name. */
+void lsp_after_visit (Buffer *bp);
+void lsp_buffer_renamed (Buffer *bp);
+void lsp_buffer_saved (Buffer *bp);
+/* `del' bytes at `off' were replaced by `len' bytes of `text'. */
+void lsp_buffer_changed (Buffer *bp, size_t off, size_t del, const char *text, size_t len);
+void lsp_free (Buffer *bp);
+/* Called when a command, and any it ran, is done. */
+void lsp_after_command (void);
+/* Called by the command loop before it waits for a key: does what
+   answers from servers asked for. */
+void lsp_idle (void);
+/* Whether that is wanted: a frontend waiting for a key stops waiting. */
+bool lsp_wants_idle (void);
+/* The command a key runs while the completion popup is shown, or NULL
+   if it is typed as usual. */
+LispFunc *lsp_popup_command (Keystroke key);
 
 /* Markdown, edited as source with a live preview of the lines that
    point is not on (modes/markdown.c). */

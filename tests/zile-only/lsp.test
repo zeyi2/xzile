@@ -1,0 +1,39 @@
+#!/bin/sh
+# Language servers: completion, definitions, references and renames,
+# with fake servers
+#
+# Copyright (c) 2026 Zeyi2 <zeyi2@nekoarch.cc>
+#
+# This file is part of XZile.
+#
+# XZile is free software; you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 3, or (at your option)
+# any later version.
+#
+# XZile is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, see <https://www.gnu.org/licenses/>.
+
+# Run by run-tests.sh with XZILE set. tests/lsp/drive.py runs the
+# editor on a pseudo-terminal, reads what it draws and types the keys,
+# with tests/lsp/fake-server.py as clangd and pyright-langserver on
+# PATH (see both). Without python3 the test is skipped. Arguments, if
+# any, name the tests of drive.py to run. Prints why on failure.
+
+set -u
+
+command -v python3 >/dev/null 2>&1 || exit 0
+
+srcdir=$(cd "$(dirname "$0")/../.." && pwd)
+work=$(mktemp -d "${TMPDIR:-/tmp}/xzile-lsp.XXXXXX") || exit 1
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/bin" || exit 1
+
+errors=$(python3 "$srcdir/tests/lsp/drive.py" "$work" "$XZILE" "$srcdir/tests/lsp/fake-server.py" "$@" 2>&1)
+[ $? -eq 0 ] || { printf '%s\n' "$errors"; exit 1; }
+exit 0

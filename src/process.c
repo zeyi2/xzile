@@ -333,10 +333,31 @@ process_kill_all (void)
 		process_signal (p, SIGHUP);
 }
 
+typedef struct {
+	int fd;
+	bool (*fn) (void);
+} Watch;
+
+static Watch watches[4];
+static size_t nwatches;
+
+void
+process_watch_fd (int fd, bool (*fn) (void))
+{
+	if (nwatches < sizeof watches / sizeof watches[0])
+		watches[nwatches++] = (Watch) { fd, fn };
+}
+
 size_t
 process_poll_fds (struct pollfd *fds, size_t max)
 {
 	size_t n = 0;
+	for (size_t i = 0; i < nwatches && n < max; i++) {
+		fds[n].fd = watches[i].fd;
+		fds[n].events = POLLIN;
+		fds[n].revents = 0;
+		n++;
+	}
 	for (Process *p = processes; p != NULL && n < max; p = p->next)
 		if (p->fd >= 0) {
 			fds[n].fd = p->fd;
@@ -392,6 +413,15 @@ process_handle_events (const struct pollfd *fds, size_t n)
 	bool any = false;
 	for (size_t i = 0; i < n; i++) {
 		if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR)))
+			continue;
+		bool watched = false;
+		for (size_t k = 0; k < nwatches && !watched; k++)
+			if (watches[k].fd == fds[i].fd) {
+				watched = true;
+				if (watches[k].fn ())
+					any = true;
+			}
+		if (watched)
 			continue;
 		Process *p;
 		for (p = processes; p != NULL && p->fd != fds[i].fd; p = p->next)

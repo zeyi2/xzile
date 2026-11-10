@@ -307,6 +307,117 @@ The helper can be tried without the editor or a microphone:
 with `XZILE_SPEECH_FILE=FILE.wav` set, `speech-input` (and
 `xzile-speech record MODEL`) plays that file as if it were the
 microphone, in real time, stopping at its end.
+
+### Language servers
+
+C, C++, Objective-C and Python files get completion, definitions,
+references and renames from a language server: `clangd` for `.c`,
+`.h`, `.cc`, `.cpp`, `.cxx`, `.hpp`, `.m`, `.mm` and the like, and
+`pyright-langserver --stdio` for `.py` and `.pyi`. Install them
+yourself (for example `apt install clangd` and `npm install -g
+pyright`); XZile never installs anything. There is nothing to
+configure. Remote files are not sent to a server.
+
+- Completion pops up by itself as you type a word, or a character
+  the server names as a trigger (such as `.`, `->` or `::` for
+  clangd). The popup shows a letter for the kind of each candidate on
+  the left (`f` function, `v` variable, `.` field, `S` struct, `k`
+  keyword, `M` module...) and its detail, such as a type, on the
+  right. Typing goes on as usual and narrows the list: candidates
+  that start with what you typed come first, then those that contain
+  its letters in order, ignoring case. `Down` and `Up` (or `M-n` and
+  `M-p`) move, `PageDown` and `PageUp` move by a page, `TAB` inserts
+  the one selected, and `RET` inserts it once you have moved the
+  selection (before that, `RET` is a newline). `C-g` closes the popup
+  for this word. In the window, and in a terminal with the mouse, a
+  click inserts a candidate and the wheel scrolls. `M-TAB`
+  (`lsp-complete`, also `ESC TAB`, as some desktops take `M-TAB`)
+  asks for completions at point and says when there are none.
+- `M-.` (`lsp-find-definition`) goes to the definition of the name at
+  point; with several, you choose one in a picker. `M-?`
+  (`lsp-find-references`) lists the references in a picker, as
+  `file:line:column: text`, and goes to the one chosen. `M-,`
+  (`lsp-pop-back`) goes back to where you were, for up to 64 jumps.
+- `F2` (`lsp-rename`) asks for a new name for the name at point and
+  renames it in every file the server says it is used in, visiting
+  the files not visited yet. The buffers changed are left unsaved:
+  nothing is written to disk until you save them. In each buffer the
+  rename is one change, which `C-x u` undoes.
+- `M-x lsp-restart` stops the server of the current buffer and starts
+  it again, and `M-x lsp-describe` lists the servers running, their
+  project roots, and the state of each buffer.
+
+The server for a file is found on `PATH` when the file is visited.
+Its project root is the closest directory above the file holding
+`.git`, as a directory or, for a linked work tree or a submodule, as
+a file. A file in no repository is opened on its own, with no root.
+There is one server for each program and root: a project with C and
+Python files runs both servers, and two repositories run two of
+each. If the program is not on `PATH`, visiting and typing say
+nothing; a command such as `M-.` then says
+`clangd, the language server for C, C++ and Objective-C, is not on
+PATH`, and each command looks again, so a server installed meanwhile
+is found. If a server crashes, that is said once, with the last line
+it wrote to its standard error; the next command starts it again.
+
+Nothing waits for a server. Each one runs in a thread of its own,
+which starts it, writes to it and reads its answers; the editor gives
+it copies of the text and takes its answers between keys. Only the
+latest request of each kind is answered: completion waits 30 ms for
+more typing. Once a list has come, typing filters it, and the server
+is asked again only if it said the list was incomplete, or when you
+delete a character. An answer that comes after the buffer or
+point has changed is dropped (definitions, references and renames say
+so). An answer that comes while you are in the minibuffer or a picker
+waits until you leave it. A request not answered in 10 seconds is
+given up; for definitions, references and renames, that is said.
+When you exit, servers are asked to shut down, and killed, with any
+process they started, after 1.5 seconds.
+
+Limits:
+
+- A buffer over 8 MB is not sent, so it has no server (commands say
+  it is too large). Otherwise its whole text is sent once, when it is
+  opened, and after that only what changed, collected over each
+  command, unless more than 1 MB of changed text or 4096 changes pile
+  up unsent, when the whole text is sent once instead.
+- While a server starts, its thread keeps a copy of each buffer's
+  text, with the changes made, and opens the buffers in the server,
+  with the text they have then, once it is ready; a definition,
+  references or a rename asked for meanwhile waits for it (only the
+  latest). While a server has more than 1 MB it has not read yet,
+  changes are made in that copy, and the whole text is sent once it
+  has caught up, so a server that reads slowly gets one text, not
+  every change. With 64 MB not read, the server is given up, saying
+  it stopped reading.
+- Should a server's thread itself fall behind, with more than 1 MB of
+  changes it has not taken, the editor sends the whole text instead,
+  which takes the place of the text waiting. Changes are never
+  dropped: with 64 MB or 10000 jobs waiting, the server is stopped,
+  saying it fell too far behind, and the next command starts it
+  again.
+- The popup keeps the first 200 candidates and shows 10 rows at a
+  time. Labels and details are cut at 48 and 40 columns.
+- XZile tells servers it does not take snippets; if one sends a
+  snippet anyway, its placeholders are inserted as plain text.
+  Completions that replace a range (`textEdit`, the insert range of an
+  `insertReplaceEdit`) and add imports or other text elsewhere
+  (`additionalTextEdits`) are applied as one change; one whose edits
+  overlap is not inserted.
+- Positions are counted in UTF-16 code units, as the protocol says;
+  lines may end in LF, CRLF or CR.
+- A rename is checked whole before any buffer changes, and refused,
+  with nothing changed, if it would create, rename or delete files,
+  if its edits overlap or fall outside a file, if a buffer it
+  changes is read-only, has changed since the rename was asked for,
+  has a file that changed on disk since it was visited or saved, or
+  is not the version the server renamed, or if a file is over 8 MB or
+  cannot be read.
+- References and definitions keep the first 2000 locations.
+
+With `XZILE_DEBUG=lsp` (and `XZILE_DEBUG_LOG=FILE`), the messages
+exchanged with servers (cut short) and what they write to their
+standard error are logged.
 ### Remote files over SSH
 
 `C-x C-f` and `C-x d` can open files and directories on other
