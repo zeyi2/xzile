@@ -224,6 +224,59 @@ width they have in the source, so a table is drawn aligned once
 `C-c C-a` has aligned its text. Nothing is rendered in a browser and
 there is no separate preview buffer.
 
+### Archives
+
+Visiting a `.tar`, `.tar.gz` or `.tgz`, `.tar.bz2`, `.tar.xz`,
+`.tar.zst` or `.zip` file (and `.7z` or `.rar` where `7z` is
+installed) lists it in a read-only buffer in Archive mode, in `xzile`
+and the window alike: each entry's mode, size, date and name, after a
+line with the number of files, their total size and where `Z` would
+extract them. The listing comes from the system's `tar`, `unzip -Z` or
+`7z`, run without a shell. If the tool is not installed, the file is
+visited as it is; so is one the tool cannot read, with its error.
+
+| Key | Command | |
+|-----|---------|-|
+| `Z` | `archive-extract` | extract the archive beside it |
+| `g` | `archive-revert` | list it again |
+| `n` `p` | `next-line`, `previous-line` | move |
+| `q` | `quit-window` | bury the buffer |
+
+In Dired, `Z` extracts the archives marked or at point, and `c`
+(`archive-compress`) makes an archive of the files marked or at point,
+asking for its name, `NAME.tar.gz` by default. The suffix says what
+kind: `.zip`, `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`,
+`.tar.zst` or `.7z`. Elsewhere, `M-x archive-compress` asks for the
+file first. An archive is written beside its name and renamed into
+place once complete; replacing an existing file is asked about first.
+Links are stored as links, and names such as `-n` or `a*` are given
+to the tools as names, not options or patterns.
+
+Extracting is careful of what an archive may hold:
+
+- An archive whose entries are all in one directory is extracted as
+  that directory; any other, into a new directory named after the
+  archive (`notes.tar.gz` into `notes/`). Nothing is overwritten: when
+  the name is taken, `-2`, `-3`... is added to it.
+- An archive is refused whole if its listing has an absolute name, a
+  `..`, a link pointing outside (or out of the one directory), an
+  entry that would be written through a link, a hard link to
+  something outside, or a device or FIFO. The listing marks these `!`.
+- An archive whose listed sizes add up to more than `archive-max-size`
+  (`1G`), or of more entries than `archive-max-entries` (10000), is
+  extracted only if you answer `yes`. Set either to nil for no limit.
+- It is extracted into a private directory beside the archive, checked
+  again before it is renamed into place: links must point inside,
+  through no other link, files may not be hard links to files outside,
+  and they may not add up to more than was listed. If anything is
+  wrong, nothing is left. Owners are not restored, modes follow your
+  umask, and variables that change what the tools do (`TAR_OPTIONS`,
+  `UNZIP`, `ZIPOPT` and the like) are cleared for them.
+
+Single members cannot be viewed or extracted, nor archives changed in
+place, and remote archives are visited as files. zip and 7z listings
+do not say where links point, so those links are checked once
+extracted. A `.rar` needs a 7-Zip that reads RAR, and cannot be made.
 ### Speech input
 
 `C-x C-d` (`speech-input`) turns speech into text, in `xzile` and the

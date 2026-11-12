@@ -820,6 +820,7 @@ buffer_free (Buffer *bp)
 	preview_free (bp);
 	html_free (bp);
 	markdown_free (bp);
+	archive_free (bp);
 	free (bp->mode_label);
 	undo_free_all (bp);
 	if (bp->vars != NULL)

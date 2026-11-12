@@ -515,10 +515,54 @@ cloexec_pipe (int fds[2])
 	return true;
 }
 
+/* The signals that programs run by process_run start with by default. */
+static const int run_default_sigs[] = { SIGPIPE, SIGINT, SIGQUIT, SIGTSTP, SIGCHLD, SIGWINCH, SIGHUP, SIGTERM };
+
+/* Start `argv' in `dir', as posix_spawnp would, which cannot change
+   directory portably. The editor has threads, so the child calls only
+   async-signal-safe functions: the program is found beforehand. A
+   directory that cannot be entered exits 127, as a program that cannot
+   be run. Returns 0 or an errno value. */
+static int
+spawn_in (pid_t *pid, const char *dir, const char *const *argv, char **envp, int in, int out, int err)
+{
+	char *path = process_find_program (argv[0]);
+	if (path == NULL)
+		return ENOENT;
+	sigset_t none;
+	sigemptyset (&none);
+	pid_t p = fork ();
+	if (p == 0) {
+		setsid ();
+		for (size_t i = 0; i < sizeof run_default_sigs / sizeof run_default_sigs[0]; i++)
+			signal (run_default_sigs[i], SIG_DFL);
+		sigprocmask (SIG_SETMASK, &none, NULL);
+		if (in < 0)
+			in = open ("/dev/null", O_RDONLY);
+		if (in < 0 || dup2 (in, 0) < 0 || dup2 (out, 1) < 0 || dup2 (err, 2) < 0 || chdir (dir) != 0)
+			_exit (127);
+		execve (path, (char *const *) argv, envp);
+		_exit (127);
+	}
+	int saved = errno;
+	free (path);
+	if (p < 0)
+		return saved;
+	*pid = p;
+	return 0;
+}
+
 /* Thread-safe: may be called from several threads at once. */
 int
 process_run (const char *const *argv, const char *const *env,
 	     const char *input, size_t input_len, StrBuf *out, StrBuf *err)
+{
+	return process_run_in (NULL, argv, env, input, input_len, out, err);
+}
+
+int
+process_run_in (const char *dir, const char *const *argv, const char *const *env,
+		const char *input, size_t input_len, StrBuf *out, StrBuf *err)
 {
 	int in_pipe[2] = { -1, -1 }, out_pipe[2] = { -1, -1 }, err_pipe[2] = { -1, -1 };
 	if (!cloexec_pipe (out_pipe) || !cloexec_pipe (err_pipe) ||
@@ -543,9 +587,8 @@ process_run (const char *const *argv, const char *const *env,
 	sigset_t mask, def;
 	sigemptyset (&mask);
 	sigemptyset (&def);
-	int sigs[] = { SIGPIPE, SIGINT, SIGQUIT, SIGTSTP, SIGCHLD, SIGWINCH, SIGHUP, SIGTERM };
-	for (size_t i = 0; i < sizeof sigs / sizeof sigs[0]; i++)
-		sigaddset (&def, sigs[i]);
+	for (size_t i = 0; i < sizeof run_default_sigs / sizeof run_default_sigs[0]; i++)
+		sigaddset (&def, run_default_sigs[i]);
 	posix_spawnattr_setsigmask (&attr, &mask);
 	posix_spawnattr_setsigdefault (&attr, &def);
 	short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
@@ -557,7 +600,9 @@ process_run (const char *const *argv, const char *const *env,
 
 	char **envp = make_environment (env);
 	pid_t pid;
-	int rc = posix_spawnp (&pid, argv[0], &fa, &attr, (char *const *) argv, envp);
+	int rc = dir != NULL
+		? spawn_in (&pid, dir, argv, envp, input != NULL ? in_pipe[0] : -1, out_pipe[1], err_pipe[1])
+		: posix_spawnp (&pid, argv[0], &fa, &attr, (char *const *) argv, envp);
 	free (envp);
 	posix_spawn_file_actions_destroy (&fa);
 	posix_spawnattr_destroy (&attr);
@@ -706,7 +751,14 @@ process_find_helper (const char *variable)
 			return path;
 		free (path);
 	}
+	return process_find_program (name);
+}
 
+char *
+process_find_program (const char *name)
+{
+	if (strchr (name, '/') != NULL)
+		return is_executable (name) ? xstrdup (name) : NULL;
 	const char *env = getenv ("PATH");
 	char *dirs = xstrdup (env != NULL ? env : "/usr/local/bin:/usr/bin:/bin");
 	char *found = NULL;

@@ -1,0 +1,14 @@
+archive.d:
+arc.tar.gz
+src
+top
+top.tar.gz
+
+archive.d/top:
+a.txt
+top/
+top/a.txt
+Here is a sample file.
+It has several lines.
+
+And more than one paragraph.

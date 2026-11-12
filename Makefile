@@ -110,9 +110,12 @@ CORE_OBJS = \
 	src/winhist.o \
 	$(MODE_OBJS)
 
-# The image, PDF, HTML and Markdown modes, in modes/. These need only
-# the C library; what draws images and PDFs is in xzile-gui alone.
+# The archive, image, PDF, HTML and Markdown modes, in modes/. These
+# need only the C library (archives are read and written by tar, unzip
+# and zip, or 7z); what draws images and PDFs is in xzile-gui alone.
 MODE_OBJS = \
+	modes/archive.o \
+	modes/archive_list.o \
 	modes/html.o \
 	modes/markdown.o \
 	modes/image.o \
@@ -166,6 +169,7 @@ ESTR_TEST_OBJS = src/estr-test.o src/estr.o src/util.o
 LAYOUT_TEST_OBJS = src/layout-test.o src/layout.o src/estr.o src/util.o
 TUI_TEST_OBJS = src/tui-test.o src/tui.o src/screen.o src/utf8.o src/util.o
 PREVIEW_TEST_OBJS = modes/preview-test.o modes/preview_view.o modes/image_probe.o src/util.o
+ARCHIVE_TEST_OBJS = modes/archive-test.o modes/archive_list.o src/util.o
 LSP_TEST_OBJS = src/lsp-test.o src/lsp_json.o src/lsp_worker.o src/utf8.o src/util.o
 
 DOCS = AUTHORS FAQ NEWS README.md src/dotzile.sample
@@ -177,7 +181,7 @@ src/xzile: $(OBJS)
 
 GUI_RENDER_OBJS = modes/image_decode.o modes/pdf_render.o
 
-$(OBJS) src/gui.o $(GUI_MODE_OBJS) $(GUI_RENDER_OBJS) src/estr-test.o src/layout-test.o src/tui-test.o modes/preview-test.o src/lsp-test.o: src/xzile.h
+$(OBJS) src/gui.o $(GUI_MODE_OBJS) $(GUI_RENDER_OBJS) src/estr-test.o src/layout-test.o src/tui-test.o modes/preview-test.o modes/archive-test.o src/lsp-test.o: src/xzile.h
 src/screen.o src/term.o src/gui.o src/tui.o modes/gui_preview.o: src/screen.h
 src/tui.o src/term_redisplay.o src/picker.o src/window.o src/bind.o src/term.o src/gui.o src/tui-test.o src/speech.o src/lsp.o: src/tui.h
 src/lsp.o src/lsp_json.o src/lsp_worker.o src/lsp-test.o: src/lsp.h
@@ -185,6 +189,7 @@ modes/image.o modes/image_probe.o modes/pdf.o modes/preview.o modes/preview_view
 $(GUI_MODE_OBJS) $(GUI_RENDER_OBJS) modes/preview-test.o: modes/preview.h
 src/gui.o modes/gui_preview.o: modes/gui_preview.h
 modes/gui_preview.o $(GUI_RENDER_OBJS): modes/gui_render.h
+modes/archive.o modes/archive_list.o modes/archive-test.o: modes/archive.h
 
 gui: src/xzile-gui
 	@case "`uname -s`" in \
@@ -254,14 +259,18 @@ src/tui-test: $(TUI_TEST_OBJS)
 modes/preview-test: $(PREVIEW_TEST_OBJS)
 	$(CC) $(LDFLAGS) -o $@ $(PREVIEW_TEST_OBJS) $(LIBS)
 
+modes/archive-test: $(ARCHIVE_TEST_OBJS)
+	$(CC) $(LDFLAGS) -o $@ $(ARCHIVE_TEST_OBJS) $(LIBS)
+
 src/lsp-test: $(LSP_TEST_OBJS)
 	$(CC) $(PTHREAD_FLAGS) $(LDFLAGS) -o $@ $(LSP_TEST_OBJS) $(LIBS)
 
-check: src/xzile src/estr-test src/layout-test src/tui-test modes/preview-test src/lsp-test
+check: src/xzile src/estr-test src/layout-test src/tui-test modes/preview-test modes/archive-test src/lsp-test
 	src/estr-test
 	src/layout-test
 	src/tui-test
 	modes/preview-test
+	modes/archive-test
 	src/lsp-test
 	XZILE=src/xzile sh tests/run-tests.sh
 
@@ -318,7 +327,7 @@ uninstall:
 clean:
 	rm -f src/*.o src/xzile src/xzile-gui src/xzile-html-preview src/xzile-speech
 	rm -f src/estr-test src/layout-test src/tui-test src/lsp-test
-	rm -f modes/*.o modes/preview-test
+	rm -f modes/*.o modes/preview-test modes/archive-test
 	rm -f src/mkdotzile src/dotzile.sample
 	rm -rf XZile.app
 

@@ -303,6 +303,21 @@ read_file (const char *path, char **out, size_t *len)
 	return true;
 }
 
+void
+format_size (unsigned long long n, char *buf, size_t size)
+{
+	static const char units[] = "KMGTP";
+	if (n < 1024) {
+		snprintf (buf, size, "%llu", n);
+		return;
+	}
+	double v = (double) n;
+	size_t u = 0;
+	for (v /= 1024; v >= 1024 && u + 1 < sizeof units - 1; v /= 1024)
+		u++;
+	snprintf (buf, size, v < 10 ? "%.1f%c" : "%.0f%c", v, units[u]);
+}
+
 int64_t
 monotonic_ms (void)
 {

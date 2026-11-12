@@ -1,0 +1,244 @@
+#!/bin/sh
+# Archives: listing them, extracting them safely, and making them
+#
+# Copyright (c) 2026 Zeyi2 <zeyi2@nekoarch.cc>
+#
+# This file is part of XZile.
+#
+# XZile is free software; you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 3, or (at your option)
+# any later version.
+#
+# XZile is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, see <https://www.gnu.org/licenses/>.
+
+# Run by run-tests.sh with XZILE set. Archives are made with tar, and
+# with zip, 7z and BSD tar where installed; malicious ones with Python's
+# tarfile and zipfile. Steps whose tools are missing are skipped.
+# Prints why on failure.
+
+set -u
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/xzile-archive.XXXXXX") || exit 1
+trap 'chmod -R u+rwx "$work" 2>/dev/null; rm -rf "$work"' EXIT
+H=$work/home
+x=$work/x
+mkdir "$H" "$x"
+
+fail () {
+	printf '%s\n' "$*"
+	exit 1
+}
+
+have () {
+	command -v "$1" >/dev/null 2>&1
+}
+
+# Run the editor in $x on the Lisp `$1', then quit.
+edit () {
+	printf '%s\n(execute-kbd-macro "\\C-x\\C-c")\n' "$1" > "$work/keys.el"
+	errors=$(cd "$x" && HOME=$H "$XZILE" --no-init-file --load "$work/keys.el" </dev/null 2>&1 >/dev/null)
+	[ $? -eq 0 ] || fail "$1: exit status: $errors"
+	[ -z "$errors" ] || fail "$1: output on stderr: $errors"
+}
+
+# Visit the archive `$1' in $x, type `$2' there, then quit.
+visit () {
+	edit "(find-file \"$x/$1\")
+(execute-kbd-macro \"$2\")"
+}
+
+# Copy the listing of the archive `$1' to $work/listing.
+listing () {
+	rm -f "$work/listing"
+	visit "$1" "\\C-xh\\M-w\\C-x\\C-f\\C-a\\C-k$work/listing\\r\\C-y\\C-x\\C-s"
+	[ -f "$work/listing" ] || fail "$1: no listing"
+}
+
+# What is in $x and above it, to see that nothing was extracted.
+snapshot () {
+	(cd "$work" && find . | LC_ALL=C sort)
+}
+
+mkdir -p "$work/src/top/sub"
+printf 'a\n' > "$work/src/top/a.txt"
+printf 'b\n' > "$work/src/top/sub/b.txt"
+ln -s a.txt "$work/src/top/link"
+tar -czf "$x/top.tar.gz" -C "$work/src" top || fail "tar failed"
+tar -cf "$x/loose.tar" -C "$work/src/top" a.txt link sub || fail "tar failed"
+
+# 1. Visiting an archive lists it, read-only, with its sizes; what Z
+# would extract to is said.
+listing top.tar.gz
+grep -q "^  $x/top.tar.gz:\$" "$work/listing" || fail "step 1: no header: $(cat "$work/listing")"
+grep -q "Z extracts its directory top/" "$work/listing" || fail "step 1: $(cat "$work/listing")"
+grep -q '^  -rw-r--r-- *2 .* top/sub/b.txt$' "$work/listing" || fail "step 1: $(cat "$work/listing")"
+grep -q ' top/link -> a.txt$' "$work/listing" || fail "step 1: $(cat "$work/listing")"
+listing loose.tar
+grep -q "Z extracts it into a new directory loose/" "$work/listing" || fail "step 1: $(cat "$work/listing")"
+
+# 2. Z extracts an archive with one top directory as that directory,
+# and never over one: another name is found.
+visit top.tar.gz 'Z'
+diff -r "$work/src/top" "$x/top" >/dev/null || fail "step 2: top is not as archived"
+[ -L "$x/top/link" ] || fail "step 2: top/link is not a link"
+visit top.tar.gz 'Z'
+diff -r "$work/src/top" "$x/top-2" >/dev/null || fail "step 2: top-2 is not as archived"
+
+# 3. Other archives go into a new directory named after them.
+edit '(archive-extract "loose.tar")'
+diff -r "$work/src/top" "$x/loose" >/dev/null || fail "step 3: loose is not as archived"
+edit '(archive-extract "loose.tar")'
+[ -f "$x/loose-2/sub/b.txt" ] || fail "step 3: no loose-2"
+
+# 4. In Dired, Z extracts the archive at point or marked, and c makes
+# one of the files, named as asked (here as offered: loose.tar.gz).
+edit "(dired \"$x\")
+(execute-kbd-macro \"%m^top\\\\.tar\\\\.gz\$\\rZ\")"
+[ -f "$x/top-3/a.txt" ] || fail "step 4: Dired did not extract top.tar.gz"
+edit "(dired \"$x\")
+(execute-kbd-macro \"%m^loose\$\\rc\\r\")"
+[ "$(tar -tzf "$x/loose.tar.gz" | LC_ALL=C sort | tr '\n' ' ')" = 'loose/ loose/a.txt loose/link loose/sub/ loose/sub/b.txt ' ] ||
+	fail "step 4: loose.tar.gz holds: $(tar -tzf "$x/loose.tar.gz")"
+
+# 5. Names are given to the tools as names: neither options nor
+# patterns. An archive made over another is asked about first.
+printf 'n\n' > "$x/-n"
+printf 's\n' > "$x/st*r"
+printf 'x\n' > "$x/stXr"
+edit '(archive-compress "dash.tar.bz2" "-n")'
+[ "$(tar -tjf "$x/dash.tar.bz2")" = '-n' ] || fail "step 5: dash.tar.bz2 holds: $(tar -tjf "$x/dash.tar.bz2")"
+cp "$x/dash.tar.bz2" "$work/dash.before"
+edit "(dired \"$x\")
+(execute-kbd-macro \"%m^st\\\\*r\\rc\\C-a\\C-k$x/dash.tar.bz2\\rno\\r\")"
+cmp -s "$x/dash.tar.bz2" "$work/dash.before" || fail "step 5: dash.tar.bz2 was overwritten"
+edit "(dired \"$x\")
+(execute-kbd-macro \"%m^st\\\\*r\\rc\\C-a\\C-k$x/dash.tar.bz2\\ryes\\r\")"
+[ "$(tar -tjf "$x/dash.tar.bz2")" = 'st*r' ] || fail "step 5: dash.tar.bz2 holds: $(tar -tjf "$x/dash.tar.bz2")"
+
+# 6. An archive bigger than archive-max-size, or of more entries than
+# archive-max-entries, is extracted only if you say so.
+head -c 3145728 /dev/zero > "$work/zeros"
+tar -czf "$x/bomb.tar.gz" -C "$work" zeros
+mkdir "$work/many"
+i=0
+while [ $i -lt 30 ]; do
+	: > "$work/many/f$i"
+	i=$((i + 1))
+done
+tar -czf "$x/many.tar.gz" -C "$work/many" .
+before=$(snapshot)
+edit "(setq archive-max-size \"1M\")
+(find-file \"$x/bomb.tar.gz\")
+(execute-kbd-macro \"Zno\\r\")"
+edit "(setq archive-max-entries \"20\")
+(find-file \"$x/many.tar.gz\")
+(execute-kbd-macro \"Zno\\r\")"
+[ "$(snapshot)" = "$before" ] || fail "step 6: extracted though told not to"
+edit "(setq archive-max-size \"1M\")
+(find-file \"$x/bomb.tar.gz\")
+(execute-kbd-macro \"Zyes\\r\")"
+[ "$(wc -c < "$x/bomb/zeros")" -eq 3145728 ] || fail "step 6: bomb was not extracted when told to"
+edit "(setq archive-max-entries \"20\")
+(find-file \"$x/many.tar.gz\")
+(execute-kbd-macro \"Zyes\\r\")"
+[ -f "$x/many/f29" ] || fail "step 6: many was not extracted when told to"
+
+# 7. Archives that would write outside, or links pointing out, are
+# refused whole, and nothing is extracted.
+if have python3; then
+	python3 - "$x" "$work" <<'PY' || fail "step 7: python3 failed"
+import io, os, sys, tarfile, zipfile
+x, work = sys.argv[1], sys.argv[2]
+def tar(name, members):
+    with tarfile.open(os.path.join(x, name), 'w:gz') as t:
+        for path, kind, arg in members:
+            ti = tarfile.TarInfo(path)
+            if kind == 'f':
+                ti.size = len(arg)
+                t.addfile(ti, io.BytesIO(arg))
+                continue
+            ti.type = {'d': tarfile.DIRTYPE, 'l': tarfile.SYMTYPE, 'h': tarfile.LNKTYPE,
+                       'p': tarfile.FIFOTYPE}[kind]
+            ti.mode = 0o755
+            if arg is not None:
+                ti.linkname = arg
+            t.addfile(ti)
+tar('dotdot.tar.gz', [('ok.txt', 'f', b'ok\n'), ('../escaped', 'f', b'evil\n')])
+tar('deep.tar.gz', [('top/', 'd', None), ('top/../../escaped', 'f', b'evil\n')])
+tar('abs.tar.gz', [(work + '/escaped', 'f', b'evil\n')])
+tar('linkdir.tar.gz', [('link', 'l', '..'), ('link/escaped', 'f', b'evil\n')])
+tar('linkout.tar.gz', [('top/', 'd', None), ('top/passwd', 'l', '/etc/passwd')])
+tar('linkup.tar.gz', [('top/', 'd', None), ('top/up', 'l', '..')])
+tar('linkvia.tar.gz', [('a/', 'd', None), ('a/b/', 'd', None), ('a/b/d', 'l', '..'),
+                       ('a/l', 'l', 'b/d/../..')])
+tar('hard.tar.gz', [('top/', 'd', None), ('top/h', 'h', '../../etc/passwd')])
+tar('fifo.tar.gz', [('top/', 'd', None), ('top/p', 'p', None)])
+with zipfile.ZipFile(os.path.join(x, 'dotdot.zip'), 'w') as z:
+    z.writestr('ok.txt', 'ok\n')
+    z.writestr('../escaped', 'evil\n')
+with zipfile.ZipFile(os.path.join(x, 'backslash.zip'), 'w') as z:
+    z.writestr('a\\..\\..\\escaped', 'evil\n')
+PY
+	before=$(snapshot)
+	for a in dotdot.tar.gz deep.tar.gz abs.tar.gz linkdir.tar.gz linkout.tar.gz linkup.tar.gz \
+		linkvia.tar.gz hard.tar.gz fifo.tar.gz dotdot.zip backslash.zip; do
+		case $a in *.zip) have unzip || continue ;; esac
+		visit "$a" 'Z'
+		[ "$(snapshot)" = "$before" ] || fail "step 7: $a was extracted: $(snapshot)"
+	done
+	listing dotdot.tar.gz
+	grep -q '^! .* \.\./escaped$' "$work/listing" || fail "step 7: ../escaped is not marked: $(cat "$work/listing")"
+	grep -q '^  .* ok.txt$' "$work/listing" || fail "step 7: ok.txt is marked: $(cat "$work/listing")"
+	grep -q '1 unsafe, marked' "$work/listing" || fail "step 7: $(cat "$work/listing")"
+fi
+
+# 8. zip archives, with links kept as links; unzip and 7z take `*' in
+# an archive's name as a pattern, which here must match only itself.
+if have zip && have unzip; then
+	edit "(dired \"$x\")
+(execute-kbd-macro \"%m^top\$\\rc\\C-a\\C-k$x/top.zip\\r\")"
+	unzip -Z -s "$x/top.zip" | grep -q '^l.* top/link$' || fail "step 8: top.zip: $(unzip -Z -s "$x/top.zip")"
+	edit '(archive-compress "stars.zip" "st*r")'
+	[ "$(unzip -Z -1 "$x/stars.zip")" = 'st*r' ] || fail "step 8: stars.zip holds: $(unzip -Z -1 "$x/stars.zip")"
+	mkdir "$work/decoy"
+	(cd "$work" && zip -q -r "$x/wX1.zip" decoy)
+	cp "$x/top.zip" "$x/w*[1].zip"
+	edit '(archive-extract "w*[1].zip")'
+	diff -r "$work/src/top" "$x/top-4" >/dev/null || fail "step 8: top-4 is not as zipped"
+	[ ! -e "$x/decoy" ] || fail "step 8: wX1.zip was extracted too"
+fi
+
+# 9. 7z archives.
+if have 7z; then
+	edit '(archive-compress "top.7z" "top")'
+	edit '(archive-extract "top.7z")'
+	diff -r "$work/src/top" "$x/top-5" >/dev/null || fail "step 9: top-5 is not as archived"
+fi
+
+# 10. BSD tar's listings, as on macOS.
+if have bsdtar; then
+	mkdir "$work/bin"
+	ln -s "$(command -v bsdtar)" "$work/bin/tar"
+	PATH=$work/bin:$PATH
+	listing top.tar.gz
+	grep -q ' top/link -> a.txt$' "$work/listing" || fail "step 10: $(cat "$work/listing")"
+	visit top.tar.gz 'Z'
+	ls "$x" | grep -q '^top-[0-9]*$' || fail "step 10: BSD tar did not extract top.tar.gz"
+	if have python3; then
+		before=$(snapshot)
+		visit dotdot.tar.gz 'Z'
+		[ "$(snapshot)" = "$before" ] || fail "step 10: dotdot.tar.gz was extracted"
+	fi
+fi
+
+# Nothing is left of the directories made on the way.
+leftover=$(find "$work" -name '.xzile-*')
+[ -z "$leftover" ] || fail "left over: $leftover"
+exit 0

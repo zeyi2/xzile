@@ -367,6 +367,7 @@ main (int argc, char **argv)
 	pdf_mode_init ();
 	html_mode_init ();
 	markdown_mode_init ();
+	archive_mode_init ();
 	selectors_init ();
 	eval_init ();
 	file_init ();
@@ -451,7 +452,7 @@ main (int argc, char **argv)
 			break;
 		case ARG_FILE:
 			ok = find_file (arg);
-			if (ok && cur_bp->dired == NULL)
+			if (ok && cur_bp->dired == NULL && cur_bp->archive == NULL)
 				funcall_n ("goto-line", cmd_args[i].line);
 			break;
 		}

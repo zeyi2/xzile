@@ -53,6 +53,19 @@ GNU Zile NEWS                                         -*- outline -*-
   C-c C-a aligns a pipe table, C-c C-s b/i/c wrap the region, and
   C-c C-x C-x toggles a task box.
 
+  Archives: visiting a .tar, .tar.gz, .tgz, .tar.bz2, .tar.xz,
+  .tar.zst or .zip file, or a .7z or .rar one where 7z is installed,
+  lists it read-only (Archive mode), from what the system's tar, unzip
+  or 7z say, run without a shell. Z (archive-extract) extracts it
+  beside it: as its one top directory, or into a new directory named
+  after it, never over an existing name. Archives with absolute names,
+  `..', links pointing outside, or devices are refused whole, and
+  those bigger than archive-max-size (1G) or of more entries than
+  archive-max-entries (10000) are extracted only if confirmed; what was
+  extracted is checked again before it is moved into place. In Dired,
+  Z extracts the archives marked or at point, and c (archive-compress)
+  makes a .zip, .tar.gz, .tar.bz2, .tar.xz, .tar.zst or .7z archive of
+  the files, asking before replacing one.
   Dired, a directory editor as in Emacs. Open it with C-x d (dired),
   C-x C-j (dired-jump), or by visiting a directory. In a Dired buffer:
 
@@ -66,6 +79,7 @@ GNU Zile NEWS                                         -*- outline -*-
     M           chmod (octal or u+x)      + create directory
     k           hide lines                w         copy file names
     s           sort by name or date      q         bury the buffer
+    Z           extract archives          c         compress into an archive
 
   Terminals: M-x shell runs your login shell ($SHELL) in a terminal
   emulator, so the shell's line editing, completion, prompts and

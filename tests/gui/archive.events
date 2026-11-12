@@ -1,0 +1,78 @@
+# Archives in the window: visiting one lists it, and Z there extracts
+# it as its top directory; in Dired, c makes an archive of the file at
+# point, named as offered. What was made is then listed in the file.
+down x alt
+text x
+up x alt
+sleep 200
+text shell-command
+down Return
+up Return
+sleep 300
+text mkdir -p archive.d/src/top
+text  && echo a >
+text  archive.d/src/top/a.txt
+text  && tar -czf
+text  archive.d/arc.tar.gz
+text  -C archive.d/src top
+down Return
+up Return
+sleep 500
+down x ctrl
+up x ctrl
+down f ctrl
+up f ctrl
+sleep 300
+text archive.d/arc.tar.gz
+down Return
+up Return
+sleep 800
+text Z
+sleep 800
+text q
+sleep 300
+down x ctrl
+up x ctrl
+down d
+text d
+sleep 300
+text archive.d
+down Return
+up Return
+sleep 800
+text %m
+sleep 200
+text ^top$
+down Return
+up Return
+sleep 300
+text c
+sleep 300
+down Return
+up Return
+sleep 800
+down x ctrl
+up x ctrl
+down b
+text b
+sleep 300
+text archive.txt
+down Return
+up Return
+sleep 300
+down u ctrl
+up u ctrl
+down x alt
+text x
+up x alt
+sleep 200
+text shell-command
+down Return
+up Return
+sleep 300
+text ls archive.d archive.d/top;
+text  tar -tzf
+text  archive.d/top.tar.gz
+down Return
+up Return
+sleep 800

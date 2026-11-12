@@ -116,21 +116,6 @@ format_time (time_t t, char *buf, size_t size)
 		snprintf (buf, size, "%s %2d  %4d", mon, tm.tm_mday, tm.tm_year + 1900);
 }
 
-static void
-format_size (unsigned long long n, char *buf, size_t size)
-{
-	static const char units[] = "KMGTP";
-	if (n < 1024) {
-		snprintf (buf, size, "%llu", n);
-		return;
-	}
-	double v = (double) n;
-	size_t u = 0;
-	for (v /= 1024; v >= 1024 && u + 1 < sizeof units - 1; v /= 1024)
-		u++;
-	snprintf (buf, size, v < 10 ? "%.1f%c" : "%.0f%c", v, units[u]);
-}
-
 static char *
 user_name (uid_t uid)
 {
@@ -497,6 +482,21 @@ static char *
 entry_path (Buffer *bp, const char *name)
 {
 	return path_join (bp->dired->dir, name);
+}
+
+bool
+dired_target_files (Buffer *bp, StrVec *paths)
+{
+	StrVec names = { NULL, 0, 0 };
+	if (bp->dired == NULL || !target_entries (bp, &names))
+		return false;
+	for (size_t i = 0; i < names.n; i++) {
+		char *path = entry_path (bp, names.v[i]);
+		sv_push (paths, path);
+		free (path);
+	}
+	sv_clear (&names);
+	return true;
 }
 
 
@@ -1685,6 +1685,8 @@ init_dired_map (void)
 		{ "s", "dired-sort-toggle" },
 		{ "%m", "dired-mark-files-regexp" },
 		{ "%d", "dired-flag-files-regexp" },
+		{ "c", "archive-compress" },
+		{ "Z", "archive-extract" },
 		{ "q", "quit-window" },
 	};
 	dired_map = keymap_new ();

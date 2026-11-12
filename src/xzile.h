@@ -97,6 +97,8 @@ bool file_exists (const char *path);
 bool file_is_regular (const char *path);
 bool file_is_dir (const char *path);
 bool read_file (const char *path, char **out, size_t *len);
+/* `n' bytes as ls -h shows them, such as "980", "1.5K" or "12M". */
+void format_size (unsigned long long n, char *buf, size_t size);
 int64_t monotonic_ms (void);
 
 typedef struct {
@@ -478,6 +480,12 @@ bool process_reap (void);
    or -1 if it could not be run. Thread-safe. */
 int process_run (const char *const *argv, const char *const *env,
 		 const char *input, size_t input_len, StrBuf *out, StrBuf *err);
+/* Likewise, in the directory `dir', unless it is NULL. */
+int process_run_in (const char *dir, const char *const *argv, const char *const *env,
+		    const char *input, size_t input_len, StrBuf *out, StrBuf *err);
+/* The program `name', as a file if it has a slash, else on PATH; NULL
+   if it is not found. */
+char *process_find_program (const char *name);
 /* The helper program the variable `variable' names: a file if the name
    has a slash, else found next to this program (so that helpers work
    from the build directory, and in XZile.app), or on PATH. NULL if the
@@ -575,6 +583,7 @@ typedef struct Magit Magit;
 typedef struct Preview Preview;
 typedef struct Html Html;
 typedef struct Markdown Markdown;
+typedef struct Archive Archive;
 typedef struct Mode Mode;
 typedef struct CommentStyle CommentStyle;
 typedef struct Remote Remote;
@@ -651,6 +660,7 @@ struct Buffer {
 	Preview *preview;	/* Image or PDF preview state, or NULL. */
 	Html *html;		/* HTML preview window state, or NULL. */
 	Markdown *markdown;	/* Markdown live preview state, or NULL. */
+	Archive *archive;	/* Archive listing state, or NULL. */
 	char *mode_label;	/* Mode line name overriding the highlighter's. */
 	LspDoc *lsp;		/* Language server state, or NULL. */
 
@@ -1253,6 +1263,10 @@ bool dired_follow_link (size_t o);
    at offset `lo' of `bp', with its file in `*target' (to free) and
    what a click does in `*kind'; false if there is none. */
 bool dired_link_at (Buffer *bp, size_t lo, size_t i, LinkSpan *span, char **target, enum LinkKind *kind);
+/* The files a Dired command acts on, as absolute paths: those marked,
+   or else the one on point's line; false, having said why, if there
+   are none. */
+bool dired_target_files (Buffer *bp, StrVec *paths);
 void dired_free (Buffer *bp);
 void dired_init (void);
 
@@ -1344,6 +1358,15 @@ void pdf_mode_init (void);
 void html_after_visit (Buffer *bp);
 void html_free (Buffer *bp);
 void html_mode_init (void);
+
+/* Archives, listed in a read-only buffer, and extracted and created
+   with the system's tools (modes/archive.c). */
+
+/* A buffer listing the archive `filename', or NULL if it is not one
+   (by its name), or cannot be listed, having said why. */
+Buffer *archive_visit (const char *filename);
+void archive_free (Buffer *bp);
+void archive_mode_init (void);
 
 /*--------------------------------------------------------------------------
  * Speech input (speech.c).
