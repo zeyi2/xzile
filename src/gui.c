@@ -996,16 +996,35 @@ configured_font_size (void)
 	return v != NULL && parse_long (v, &n) && n > 0 ? (double) n : DEFAULT_FONT_SIZE;
 }
 
+/* Use the configured font size plus `z', within the sizes allowed. */
 static void
 set_zoom (double z)
 {
-	double size = configured_font_size () + z;
-	if (size < MIN_FONT_SIZE || size > MAX_FONT_SIZE)
-		return;
-	zoom = z;
+	double base = configured_font_size ();
+	double size = fmin (fmax (base + z, MIN_FONT_SIZE), MAX_FONT_SIZE);
+	zoom = size - base;
 	font_size = size;
 	load_fonts ();
 	pending_resize = true;
+}
+
+/* Zoom by `steps' font sizes. A touchpad or a high-resolution wheel
+   gives fractions of a step, many times a second: they add up, and
+   the fonts are loaded again only when the size changes. */
+static void
+zoom_by (double steps)
+{
+	static double acc;
+	if ((acc > 0 && steps < 0) || (acc < 0 && steps > 0))
+		acc = 0;
+	acc += steps;
+	double n = trunc (acc);
+	if (n == 0)
+		return;
+	acc -= n;
+	double size = fmin (fmax (font_size + n, MIN_FONT_SIZE), MAX_FONT_SIZE);
+	if (size != font_size)
+		set_zoom (zoom + (size - font_size));
 }
 
 /* Follow changes to the gui-font and gui-font-size variables. */
@@ -1109,6 +1128,11 @@ term_init (void)
 	SDL_SetHint (SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR, "0");
 #ifdef SDL_HINT_IME_SHOW_UI
 	SDL_SetHint (SDL_HINT_IME_SHOW_UI, "1");
+#endif
+#ifdef SDL_HINT_TRACKPAD_IS_TOUCH_ONLY
+	/* Otherwise SDL drops the touches of a Mac's trackpad, and with
+	   them pinches. Its pointer, clicks and scrolling are unchanged. */
+	SDL_SetHint (SDL_HINT_TRACKPAD_IS_TOUCH_ONLY, "1");
 #endif
 	if (SDL_Init (SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0 || TTF_Init () != 0) {
 		fprintf (stderr, "%s: cannot open a window: %s\n"
@@ -1302,6 +1326,8 @@ static size_t mouse_y, mouse_x;
 static bool mouse_down;
 static int shell_button;	/* The button (1-3) pressed in a program reading the mouse. */
 static float wheel_acc;
+static double pinch_dist;	/* How far the fingers have spread in this pinch, */
+static bool pinching;		/* and whether that has made it a pinch. */
 static bool suppress_text;	/* The last event was a key down that was handled. */
 static bool composing;		/* An input method has uncommitted text. */
 static Keystroke altgr_key = KBD_NOKEY;	/* A Right Alt key waiting for its text, */
@@ -1378,8 +1404,8 @@ command_key (SDL_Keycode sym, bool shift)
 	case SDLK_f: push_keys ("\\C-s"); break;
 	case SDLK_w: push_keys ("\\C-x0"); break;
 	case SDLK_q: push_keys ("\\C-x\\C-c"); break;
-	case SDLK_EQUALS: case SDLK_PLUS: case SDLK_KP_PLUS: set_zoom (zoom + 1); break;
-	case SDLK_MINUS: case SDLK_KP_MINUS: set_zoom (zoom - 1); break;
+	case SDLK_EQUALS: case SDLK_PLUS: case SDLK_KP_PLUS: zoom_by (1); break;
+	case SDLK_MINUS: case SDLK_KP_MINUS: zoom_by (-1); break;
 	case SDLK_0: case SDLK_KP_0: set_zoom (0); break;
 	default: break;
 	}
@@ -1613,6 +1639,46 @@ grid_pixels (int wx, int wy, double *px, double *py)
 	*py = (double) wy * scale - pad;
 }
 
+/* A pinch zooms as Ctrl and the wheel do, at the pointer. SDL gives
+   the change in the fingers' distance from their centre, as a fraction
+   of the touchpad or screen: PINCH_STEP of it is a font size, and
+   PINCH_DOUBLE doubles a preview. Two fingers moved together, as to
+   scroll, change it by less than PINCH_START. */
+#define PINCH_START 0.01
+#define PINCH_STEP 0.03
+#define PINCH_DOUBLE 0.12
+
+static void
+pinch (const SDL_MultiGestureEvent *ev)
+{
+	double d = ev->dDist;
+	pinch_dist += d;
+	if (!pinching) {
+		if (fabs (pinch_dist) < PINCH_START)
+			return;
+		pinching = true;
+		d = pinch_dist;
+	}
+	int wx, wy;
+	if (SDL_GetTouchDeviceType (ev->touchId) == SDL_TOUCH_DEVICE_DIRECT) {
+		/* On a touch screen, between the fingers. */
+		int w, h;
+		SDL_GetWindowSize (window, &w, &h);
+		wx = (int) (ev->x * w);
+		wy = (int) (ev->y * h);
+	} else
+		SDL_GetMouseState (&wx, &wy);
+	size_t cy, cx;
+	pixel_to_cell (wx, wy, &cy, &cx);
+	if (preview_at (cy, cx)) {
+		double px, py;
+		grid_pixels (wx, wy, &px, &py);
+		if (preview_pointer_zoom (cy, cx, px, py, pow (2, d / PINCH_DOUBLE)))
+			redisplay_after_output ();
+	} else
+		zoom_by (d / PINCH_STEP);
+}
+
 static void
 handle_event (const SDL_Event *ev)
 {
@@ -1756,11 +1822,12 @@ handle_event (const SDL_Event *ev)
 		break;
 	}
 	case SDL_MOUSEWHEEL: {
+		/* In notches, fractions of one from a touchpad or a
+		   high-resolution wheel, and already in the direction the
+		   system scrolls: SDL_MOUSEWHEEL_FLIPPED says the system has
+		   reversed them for "natural" scrolling, which turning them
+		   back would undo. */
 		float dy = ev->wheel.preciseY, dx = ev->wheel.preciseX;
-		if (ev->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {
-			dy = -dy;
-			dx = -dx;
-		}
 		int wx, wy;
 		SDL_GetMouseState (&wx, &wy);
 		size_t cy, cx;
@@ -1780,18 +1847,30 @@ handle_event (const SDL_Event *ev)
 			break;
 		}
 		if (mod & (KMOD_CTRL | KMOD_GUI)) {
-			if (dy != 0)
-				set_zoom (zoom + (dy > 0 ? 1 : -1));
+			zoom_by (dy);
 			break;
 		}
 		mouse_y = cy;
 		mouse_x = cx;
+		/* Turning back does not first use up the last part notch. */
+		if ((wheel_acc > 0 && dy < 0) || (wheel_acc < 0 && dy > 0))
+			wheel_acc = 0;
 		for (wheel_acc += dy; wheel_acc >= 1; wheel_acc -= 1)
 			queue_push (KBD_WHEEL_UP);
 		for (; wheel_acc <= -1; wheel_acc += 1)
 			queue_push (KBD_WHEEL_DOWN);
 		break;
 	}
+	case SDL_FINGERDOWN:
+	case SDL_FINGERUP:
+		/* Each finger put down or lifted starts a pinch afresh. */
+		pinch_dist = 0;
+		pinching = false;
+		break;
+	case SDL_MULTIGESTURE:
+		if (ev->mgesture.numFingers == 2)
+			pinch (&ev->mgesture);
+		break;
 	case SDL_WINDOWEVENT:
 		switch (ev->window.event) {
 		case SDL_WINDOWEVENT_SIZE_CHANGED:

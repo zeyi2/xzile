@@ -31,10 +31,19 @@
  *   move ROW COL      SDL_MOUSEMOTION there with no button down
  *   release ROW COL   SDL_MOUSEBUTTONUP of the left button
  *   click ROW COL     press then release
+ *   wheel ROW COL DX DY [MODS] [flipped]
+ *                     SDL_MOUSEWHEEL with the pointer on a cell, of DX
+ *                     and DY notches (fractions too, as a touchpad
+ *                     gives); flipped marks it SDL_MOUSEWHEEL_FLIPPED,
+ *                     as with "natural" scrolling. MODS are held for it.
+ *   finger            SDL_FINGERDOWN on a touchpad
+ *   pinch DIST        SDL_MULTIGESTURE of two fingers on it, spreading
+ *                     by DIST (or closing, if negative)
  *   leave             SDL_WINDOWEVENT_LEAVE: the pointer left the window
  *   cursor NAME       check that the mouse pointer shown is the system
  *                     cursor NAME: arrow, ibeam, hand, sizens or sizewe
  *   sample NAME ROW COL  note how the cell looks in the last frame shown
+ *   size NAME         note the size of a cell, for same and differ
  *   same NAME NAME    check that two cells noted looked the same
  *   differ NAME NAME  check that they did not
  * A failed check is reported, and makes the editor exit with status 1.
@@ -66,6 +75,8 @@ static SDL_Rect cursor = { PAD, PAD, 8, 16 };
 static SDL_Event pending;	/* The release of a click. */
 static int have_pending;
 static int failures;
+static int pointer_set, pointer_x, pointer_y;	/* Where the last mouse event was. */
+static Uint16 wheel_mod;	/* Held for the wheel event just given. */
 
 static SDL_Renderer *renderer;
 static Uint32 *frame;		/* The last frame presented, in ARGB8888. */
@@ -185,6 +196,9 @@ mouse_event (SDL_Event *ev, const char *cmd, char *arg)
 	if (col != NULL)
 		*col++ = '\0';
 	int x = cell_pixel (col, cursor.x, cursor.w), y = cell_pixel (arg, cursor.y, cursor.h);
+	pointer_set = 1;
+	pointer_x = x;
+	pointer_y = y;
 	if (strcmp (cmd, "drag") == 0 || strcmp (cmd, "move") == 0) {
 		ev->type = SDL_MOUSEMOTION;
 		ev->motion.state = cmd[0] == 'd' ? SDL_BUTTON_LMASK : 0;
@@ -204,6 +218,37 @@ mouse_event (SDL_Event *ev, const char *cmd, char *arg)
 		pending.button.state = SDL_RELEASED;
 		have_pending = 1;
 	}
+}
+
+/* "ROW COL DX DY [MODS] [flipped]" */
+static void
+wheel_event (SDL_Event *ev, char *arg)
+{
+	char *row = arg != NULL ? strtok (arg, " ") : NULL, *col = strtok (NULL, " ");
+	char *dx = strtok (NULL, " "), *dy = strtok (NULL, " "), *rest = strtok (NULL, "");
+	if (dy == NULL) {
+		fprintf (stderr, "sdl-inject: wheel needs ROW COL DX DY\n");
+		return;
+	}
+	char mods[256] = "";
+	int flipped = 0;
+	for (char *tok = rest != NULL ? strtok (rest, " ") : NULL; tok != NULL; tok = strtok (NULL, " "))
+		if (strcmp (tok, "flipped") == 0)
+			flipped = 1;
+		else
+			snprintf (mods, sizeof mods, "%s", tok);
+	pointer_set = 1;
+	pointer_x = cell_pixel (col, cursor.x, cursor.w);
+	pointer_y = cell_pixel (row, cursor.y, cursor.h);
+	wheel_mod = parse_mods (mods);
+	ev->type = SDL_MOUSEWHEEL;
+	ev->wheel.preciseX = (float) atof (dx);
+	ev->wheel.preciseY = (float) atof (dy);
+	ev->wheel.x = (Sint32) ev->wheel.preciseX;
+	ev->wheel.y = (Sint32) ev->wheel.preciseY;
+	ev->wheel.direction = flipped ? SDL_MOUSEWHEEL_FLIPPED : SDL_MOUSEWHEEL_NORMAL;
+	ev->wheel.mouseX = pointer_x;
+	ev->wheel.mouseY = pointer_y;
 }
 
 /* Fill `ev' with the next scripted event; 0 if none is due. */
@@ -238,6 +283,7 @@ next_event (SDL_Event *ev)
 		if (arg != NULL)
 			*arg++ = '\0';
 		memset (ev, 0, sizeof *ev);
+		wheel_mod = 0;
 		if (strcmp (line, "sleep") == 0) {
 			resume_at = SDL_GetTicks () + (Uint32) atoi (arg != NULL ? arg : "0");
 			continue;
@@ -264,6 +310,18 @@ next_event (SDL_Event *ev)
 			   strcmp (line, "move") == 0 || strcmp (line, "release") == 0 ||
 			   strcmp (line, "click") == 0) {
 			mouse_event (ev, line, arg);
+		} else if (strcmp (line, "wheel") == 0) {
+			wheel_event (ev, arg);
+		} else if (strcmp (line, "finger") == 0) {
+			ev->type = SDL_FINGERDOWN;
+			ev->tfinger.touchId = 1;
+			ev->tfinger.x = ev->tfinger.y = 0.5f;
+		} else if (strcmp (line, "pinch") == 0) {
+			ev->type = SDL_MULTIGESTURE;
+			ev->mgesture.touchId = 1;
+			ev->mgesture.numFingers = 2;
+			ev->mgesture.dDist = (float) atof (arg != NULL ? arg : "0");
+			ev->mgesture.x = ev->mgesture.y = 0.5f;
 		} else if (strcmp (line, "leave") == 0) {
 			ev->type = SDL_WINDOWEVENT;
 			ev->window.event = SDL_WINDOWEVENT_LEAVE;
@@ -279,6 +337,14 @@ next_event (SDL_Event *ev)
 			*cell++ = '\0';
 			snprintf (samples[nsamples].name, sizeof samples[nsamples].name, "%s", arg);
 			samples[nsamples++].hash = cell_hash (cell);
+			continue;
+		} else if (strcmp (line, "size") == 0) {
+			if (arg == NULL || nsamples == (int) (sizeof samples / sizeof samples[0])) {
+				check (0, line, arg);
+				continue;
+			}
+			snprintf (samples[nsamples].name, sizeof samples[nsamples].name, "%s", arg);
+			samples[nsamples++].hash = (Uint32) cursor.w << 16 | (Uint32) cursor.h;
 			continue;
 		} else if (strcmp (line, "same") == 0 || strcmp (line, "differ") == 0) {
 			char *b = arg != NULL ? strchr (arg, ' ') : NULL;
@@ -305,6 +371,33 @@ SDL_PollEvent (SDL_Event *ev)
 		real = (int (*) (SDL_Event *)) dlsym (RTLD_NEXT, "SDL_PollEvent");
 	SDL_Event tmp;
 	return next_event (ev != NULL ? ev : &tmp) || real (ev);
+}
+
+/* The pointer and modifiers of the scripted events, which SDL itself
+   does not see. */
+Uint32
+SDL_GetMouseState (int *x, int *y)
+{
+	static Uint32 (*real) (int *, int *);
+	if (real == NULL)
+		real = (Uint32 (*) (int *, int *)) dlsym (RTLD_NEXT, "SDL_GetMouseState");
+	Uint32 buttons = real (x, y);
+	if (pointer_set) {
+		if (x != NULL)
+			*x = pointer_x;
+		if (y != NULL)
+			*y = pointer_y;
+	}
+	return buttons;
+}
+
+SDL_Keymod
+SDL_GetModState (void)
+{
+	static SDL_Keymod (*real) (void);
+	if (real == NULL)
+		real = (SDL_Keymod (*) (void)) dlsym (RTLD_NEXT, "SDL_GetModState");
+	return (SDL_Keymod) (real () | wheel_mod);
 }
 
 void

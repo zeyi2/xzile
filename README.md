@@ -58,7 +58,8 @@ What the window adds to the terminal editor:
 - Themes `xzile-dark` (the default) and `xzile-light`; switch with
   `M-x load-theme`. The `cursor` face sets the cursor colour.
 - Click to move point and select a window, drag to select, and scroll
-  the window under the pointer with the wheel.
+  the window under the pointer with the wheel or a touchpad, in the
+  direction the system scrolls ("natural" scrolling included).
 - Click a `FILE:LINE[:COL]` reference in a terminal or `*compilation*`
   to visit that place in the window on the left (a sole window is
   split side by side for it), or a name in Dired to visit that file
@@ -77,7 +78,10 @@ What the window adds to the terminal editor:
 - Kills and yanks use the system clipboard; middle-click pastes.
 - Command (macOS) or Super shortcuts: ⌘C copy, ⌘X cut, ⌘V paste,
   ⌘Z undo, ⌘S save, ⌘O open, ⌘F search, ⌘A select all, ⌘W close
-  window, ⌘Q quit, and ⌘= ⌘- ⌘0 (or Ctrl and the wheel) to zoom.
+  window, ⌘Q quit, and ⌘= ⌘- ⌘0 (or Ctrl and the wheel, or a pinch)
+  to zoom, a font size a notch. Pinches come from a Mac's trackpad and
+  from touch screens; SDL2 does not report a Linux touchpad's, so use
+  Ctrl and two fingers there.
 - Option/Alt is Meta, as in a terminal.
 
 The font is the best monospace font installed (JetBrains Mono, Fira
@@ -105,7 +109,8 @@ show the visited file as a preview; `C-c C-c` switches a text file,
 such as an SVG, between its preview and its text. In a preview:
 
 - `+` `-` zoom, `0` resets, `1` shows actual size, `W` `H` `P` fit
-  the width, height or page; Ctrl and the wheel zoom at the pointer.
+  the width, height or page; Ctrl and the wheel, or a pinch, zoom at
+  the pointer.
 - The arrows (or `C-f` `C-b` `C-n` `C-p`), the wheel and dragging move
   around. Shift and the wheel move sideways.
 - In a PDF, `n` `p` (PageDown, PageUp) turn pages, `SPC` and `DEL`

@@ -1,0 +1,40 @@
+# Ctrl and the wheel, and a pinch, zoom the text a font size for each
+# notch or PINCH_STEP, however many events a touchpad splits it into;
+# Command-minus zooms out by one again.
+sleep 200
+size start
+wheel 2 0 0 0.25 ctrl
+wheel 2 0 0 0.25 ctrl
+wheel 2 0 0 0.25 ctrl
+wheel 2 0 0 0.25 ctrl
+sleep 300
+size wheeled
+differ start wheeled
+down - gui
+sleep 300
+size back
+same start back
+# Two fingers moved together, as to scroll, do not zoom.
+move 2 0
+finger
+pinch 0.005
+pinch -0.004
+pinch 0.004
+sleep 300
+size scrolled
+same start scrolled
+# 0.078 is 2.6 steps: two in, then two out again.
+finger
+pinch 0.008
+pinch 0.07
+sleep 300
+size pinched
+differ start pinched
+down - gui
+sleep 300
+size one
+differ start one
+down - gui
+sleep 300
+size two
+same start two

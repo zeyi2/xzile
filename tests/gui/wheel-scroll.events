@@ -1,0 +1,13 @@
+# Wheel and touchpad scrolling, three lines a notch. Fractions of a
+# notch add up; turning back starts afresh, not from what was left of
+# the last notch; and flipped ("natural") amounts are already in the
+# direction the system scrolls, so they are taken as they come.
+wheel 2 0 0 0.75
+wheel 2 0 0 -1
+sleep 200
+wheel 2 0 0 -0.5 flipped
+wheel 2 0 0 -0.5 flipped
+sleep 300
+click 0 0
+sleep 200
+text X
