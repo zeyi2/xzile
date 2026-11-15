@@ -1,0 +1,62 @@
+# Pictures that a program in M-x term shows with the Kitty graphics
+# protocol are drawn in their cells, scaled to fill them: 1 by 2 RGB
+# pixels (red over blue) at columns 0-7, a 1 by 2 PNG (green over
+# yellow) at 11-18 and 2 by 1 zlib-compressed RGBA pixels (white, then
+# transparent) at 23-30, each over 6 rows. Once 3 lines have scrolled
+# off the top, the lower halves are left, and nothing is drawn above
+# the window.
+down x alt
+text x
+up x alt
+sleep 200
+text term
+down Return
+up Return
+sleep 300
+down a ctrl
+up a ctrl
+down k ctrl
+up k ctrl
+text sh -c "printf '\033[H\033[2J\03
+text 3_Ga=T,f=24,s=1,v=2,c=8,r=6;/wA
+text AAAD/\a\033[1;12H\033_Ga=T,f=10
+text 0,c=8,r=6,C=1;iVBORw0KGgoAAAANS
+text UhEUgAAAAEAAAACCAIAAAAW4yFwAAAA
+text EElEQVR42mNg+M/A8P8/AwAK/QL+JeW
+text O7QAAAABJRU5ErkJggg==\a\033[1;2
+text 4H\033_Ga=T,f=32,o=z,s=2,v=1,c=
+text 8,r=6,C=1;eNr7////fwYgAAAZ7gP9\
+text a\033[10;1H'; read x; printf '\
+text 033[999;1H\n\n\n'; read y"
+down Return
+up Return
+sleep 1500
+pixel 1 3 ff0000
+pixel 4 3 0000ff
+pixel 1 14 00ff00
+pixel 4 14 ffff00
+pixel 2 24 ffffff
+pixel 2 29 17191e
+pixel 2 9 17191e
+pixel 7 3 17191e
+down Return
+up Return
+sleep 1000
+pixel -1 3 17191e
+pixel 0 3 0000ff
+pixel 2 3 0000ff
+pixel 3 3 17191e
+pixel 0 14 ffff00
+pixel 0 24 ffffff
+# End the program, and go back to the file.
+down Return
+up Return
+sleep 500
+down x ctrl
+up x ctrl
+down b
+text b
+sleep 300
+down Return
+up Return
+sleep 300

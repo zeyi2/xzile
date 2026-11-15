@@ -113,6 +113,11 @@ void sb_addc (StrBuf *sb, char c);
 void sb_addf (StrBuf *sb, const char *fmt, ...) PRINTF_LIKE (2, 3);
 char *sb_take (StrBuf *sb);
 void sb_free (StrBuf *sb);
+/* Base64 (RFC 4648), appended to `sb'; and decoded, ignoring white
+   space and missing padding, as `*len' bytes to free, or NULL if `s'
+   is not base64. */
+void sb_add_base64 (StrBuf *sb, const void *data, size_t n);
+unsigned char *base64_decode (const char *s, size_t n, size_t *len);
 
 /* A vector of owned strings; optionally kept sorted and unique. */
 typedef struct {
@@ -316,7 +321,11 @@ typedef struct {
 	int color_count;
 	bool truecolor;		/* Colours may be VCOLOR_RGB values. */
 	bool gui;		/* A graphical window rather than a terminal. */
+	int graphics;		/* TERM_GRAPHICS_*: how it shows pictures. */
 } TerminalCapabilities;
+
+/* Graphics protocols of terminals, for pictures (see termimg.c). */
+enum { TERM_GRAPHICS_NONE, TERM_GRAPHICS_KITTY, TERM_GRAPHICS_ITERM2 };
 
 #define TERM_COLOR_UNSPECIFIED -2
 #define TERM_COLOR_DEFAULT -1
@@ -348,7 +357,7 @@ void term_clrtoeol (void);
 void term_refresh (void);
 void term_clear (void);
 void term_addch (char c);
-/* `n' blank cells, which xzile-gui may cover with a preview. */
+/* `n' blank cells, which xzile-gui may cover with a preview or a picture. */
 void term_add_picture (size_t n);
 void term_addstr (const char *s);
 void term_addnstr (const char *s, size_t n);
@@ -376,6 +385,8 @@ bool term_mouse_position (size_t *y, size_t *x);
 /* The rows each of the last wheel keys scrolls: WHEEL_LINES for a
    notch, fewer for a touchpad that scrolls finer. */
 int term_wheel_lines (void);
+/* The size of a character cell in pixels, or 8 by 16 if unknown. */
+void term_cell_pixels (int *w, int *h);
 
 /*--------------------------------------------------------------------------
  * Terminal emulator (vterm.c).
@@ -394,6 +405,7 @@ enum {
 	VATTR_REVERSE = 16,
 	VATTR_INVISIBLE = 32,
 	VATTR_STRIKE = 64,
+	VATTR_IMAGE = 128,	/* Part of a picture: see vterm_image_cell. */
 };
 
 typedef struct {
@@ -411,8 +423,12 @@ typedef struct {
 typedef void (*VTermWriteFn) (const char *s, size_t len, void *data);
 /* Called for OSC sequences, e.g. code 7 with the working directory. */
 typedef void (*VTermOscFn) (int code, const char *text, void *data);
+/* Called before a picture is read from the file `path' that the
+   program named (Kitty graphics, t=f or t=t); returns whether it may. */
+typedef bool (*VTermGraphicsFn) (const char *path, void *data);
 
-VTerm *vterm_new (int rows, int cols, VTermWriteFn write, VTermOscFn osc_fn, void *data);
+VTerm *vterm_new (int rows, int cols, VTermWriteFn write, VTermOscFn osc_fn, VTermGraphicsFn graphics_fn,
+		  void *data);
 void vterm_free (VTerm *t);
 void vterm_write (VTerm *t, const char *s, size_t len);
 void vterm_resize (VTerm *t, int rows, int cols);
@@ -436,6 +452,67 @@ size_t vterm_scrollback_len (const VTerm *t);
 /* How many lines have ever scrolled off the top of the main screen. */
 size_t vterm_scrolled (const VTerm *t);
 const VCell *vterm_scrollback_line (const VTerm *t, size_t i, size_t *len);
+/* The size of a character cell in pixels, for pictures and reports;
+   returns whether it changed. */
+bool vterm_set_cell_size (VTerm *t, int w, int h);
+/* The character a cell shows as text: a picture's cells are blank but
+   for its first row, which says "[image N: WxH FORMAT]". */
+uint32_t vterm_cell_char (const VTerm *t, const VCell *c);
+
+/* A cell of a picture that the program showed, with the Kitty graphics
+   protocol or iTerm2's OSC 1337 File=inline=1. */
+typedef struct {
+	uint32_t serial;	/* Unique to the image, among all terminals. */
+	int format;		/* enum ImageFormat; IMAGE_UNKNOWN for pixels. */
+	int raw;		/* 24 or 32 for RGB or RGBA pixels, or 0. */
+	bool zlib;		/* The pixels are compressed. */
+	long width, height;	/* In pixels. */
+	int rows, cols;		/* The cells the picture covers. */
+	int row, col;		/* This one's, among them. */
+} VImageCell;
+bool vterm_image_cell (const VTerm *t, const VCell *c, VImageCell *ic);
+/* The bytes of the image `serial' as sent, or NULL if it is gone. */
+const unsigned char *vterm_image_data (uint32_t serial, size_t *len);
+/* Show the image `data' in the lines above the cursor, as large as
+   it is but within the screen. Returns NULL, or why it cannot. */
+const char *vterm_show_image (VTerm *t, const unsigned char *data, size_t len);
+
+/*--------------------------------------------------------------------------
+ * Pictures in terminal buffers, shown by the terminal or by xzile-gui
+ * (termimg.c).
+ *--------------------------------------------------------------------------*/
+
+/* How xzile-gui draws pictures itself (gui_preview.c); NULL in the
+   terminal build, where the terminal xzile runs in draws them. */
+typedef struct {
+	/* Whether the image of `ic' can be drawn: until it fails to decode,
+	   which starts the first time this is asked. */
+	bool (*can_draw) (const VImageCell *ic);
+	/* Draw the image of `ic' over the cells `x0' to `x1' (exclusive)
+	   of screen row `y', for the picture whose top left cell is at
+	   `oy', `ox' on the screen, which may be off it. */
+	void (*place) (const VImageCell *ic, long oy, long ox, size_t y, size_t x0, size_t x1);
+	/* Forget what was placed, before the windows are drawn again. */
+	void (*clear) (void);
+} TermImgBackend;
+
+extern const TermImgBackend *termimg_backend;
+
+/* The protocol used in a terminal, TERM_GRAPHICS_*: as
+   `terminal-graphics' says; TERM_GRAPHICS_NONE in xzile-gui. */
+int termimg_protocol (void);
+void termimg_begin_frame (void);
+/* Find the pictures shown in `rows' by `cols' cells of `vt' drawn
+   at `y', `x' on the screen; then termimg_shown says whether a cell
+   is covered by one, rather than drawn as text. */
+void termimg_scan (const VTerm *vt, size_t y, size_t x, int rows, int cols);
+bool termimg_shown (const VTerm *vt, int y, int x);
+/* For term_refresh: before drawing the cells, with `cleared' if the
+   screen was, and `invalidate' to draw an area again; then after. */
+void termimg_prepare (bool cleared, void (*invalidate) (size_t y, size_t x, size_t rows, size_t cols));
+void termimg_finish (StrBuf *sb);
+/* Whether Kitty pictures have been sent, to delete on leaving. */
+bool termimg_kitty_used (void);
 
 void term_set_vattr (const VAttr *a);
 void term_set_cursor_visible (bool visible);

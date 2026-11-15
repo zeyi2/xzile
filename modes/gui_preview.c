@@ -79,7 +79,11 @@ typedef struct {
 struct PreviewDoc {
 	PreviewDoc *next;
 	enum PreviewKind kind;
-	char *path;
+	char *path;		/* NULL for a picture in a terminal. */
+	uint32_t serial;	/* Of that picture's image (vterm_image_data). */
+	int raw;		/* Its format, if pixels: see VImageCell. */
+	bool zlib;
+	long raw_w, raw_h;
 	unsigned gen;		/* Results of older generations are dropped. */
 	int refs;		/* The owner's, and one per job. */
 	bool closed;
@@ -118,6 +122,8 @@ struct Job {
 	long page;
 	int w, h;
 	PdfFile *pdf;		/* For JOB_FREE_PDF. */
+	unsigned char *data;	/* A copy of a terminal's image. */
+	size_t len;
 
 	/* Results. */
 	char *error;
@@ -163,6 +169,18 @@ typedef struct {
 static Place *places;
 static size_t nplaces, places_cap;
 
+/* Pictures in terminal buffers: the cells of the screen that show
+   part of one, and where all of it would be. */
+typedef struct {
+	PreviewDoc *doc;
+	long oy, ox;		/* The picture's top left cell, perhaps off the screen. */
+	int rows, cols;		/* The picture's cells. */
+	size_t y, x, nrows, ncols;	/* The cells that show it. */
+} TermPlace;
+
+static TermPlace *term_places;
+static size_t nterm_places, term_places_cap;
+
 
 /*--------------------------------------------------------------------------
  * Workers.
@@ -172,6 +190,11 @@ static void
 load (Job *j)
 {
 	PreviewDoc *d = j->doc;
+	if (d->serial != 0) {
+		j->error = image_decode_data (j->data, j->len, d->raw, d->zlib, d->raw_w, d->raw_h,
+					      max_tex_w, max_tex_h, &j->img);
+		return;
+	}
 	if (d->kind == PREVIEW_IMAGE) {
 		j->error = image_decode (d->path, max_tex_w, max_tex_h, &j->img);
 		return;
@@ -307,6 +330,7 @@ job_free (Job *j)
 	free (j->error);
 	free (j->page_w);
 	free (j->page_h);
+	free (j->data);
 	free (j);
 }
 
@@ -570,8 +594,23 @@ trim_textures (void)
 static void
 start_load (PreviewDoc *d)
 {
+	Job *j = new_job (JOB_LOAD, d, 0);
+	if (d->serial != 0) {
+		/* The terminal may free the image while it is decoded. */
+		size_t len;
+		const unsigned char *data = vterm_image_data (d->serial, &len);
+		if (data == NULL) {
+			doc_unref (d);
+			job_free (j);
+			set_failed (d, xstrdup ("the image is gone"));
+			return;
+		}
+		j->data = xmalloc (MAX (len, 1));
+		memcpy (j->data, data, len);
+		j->len = len;
+	}
 	d->loading = true;
-	submit (new_job (JOB_LOAD, d, 0));
+	submit (j);
 }
 
 static bool
@@ -705,15 +744,17 @@ draw_checker (const SDL_FRect *dst, const SDL_Rect *area)
 	SDL_RenderSetClipRect (renderer, area);
 }
 
+/* Draw the image of `d' at `dst', within `area'; with `backdrop', on a
+   chequerboard where it is transparent. */
 static void
-draw_image (PreviewDoc *d, const SDL_FRect *dst, const SDL_Rect *area)
+draw_image (PreviewDoc *d, const SDL_FRect *dst, const SDL_Rect *area, bool backdrop)
 {
 	/* The smallest level of detail at least as large as shown. */
 	int level = 0;
 	while (level + 1 < d->nmips && d->mips[level + 1].w >= dst->w && d->mips[level + 1].h >= dst->h)
 		level++;
 	Tex *t = &d->mips[level];
-	if (d->alpha)
+	if (d->alpha && backdrop)
 		draw_checker (dst, area);
 	/* Show the pixels of a much enlarged image as such. */
 	SDL_SetTextureScaleMode (t->tex, dst->w >= 3.0f * (float) t->w ? SDL_ScaleModeNearest : SDL_ScaleModeLinear);
@@ -760,15 +801,17 @@ request_pages (PreviewDoc *d, long page, const SDL_FRect *dst, double page_scale
 	}
 }
 
-/* The parts of the place still covered by picture cells: other things,
-   such as a picker, may have been drawn over it since. Runs of cells
-   in a row, each joined to the same run in the row above. */
+/* The parts of the `prows' by `pcols' cells at `py', `px' still covered
+   by picture cells: other things, such as a picker, may have been drawn
+   over them since. Runs of cells in a row, each joined to the same run
+   in the row above. */
 static size_t
-picture_rects (const Place *p, const Cell *cells, size_t rows, size_t cols, SDL_Rect **rects, size_t *cap)
+picture_rects (size_t py, size_t px, size_t prows, size_t pcols, const Cell *cells, size_t rows, size_t cols,
+	       SDL_Rect **rects, size_t *cap)
 {
-	size_t n = 0, xend = MIN (p->x + p->cols, cols);
-	for (size_t y = p->y; y < p->y + p->rows && y < rows; y++)
-		for (size_t x = p->x; x < xend;) {
+	size_t n = 0, xend = MIN (px + pcols, cols);
+	for (size_t y = py; y < py + prows && y < rows; y++)
+		for (size_t x = px; x < xend;) {
 			if (!(cells[y * cols + x].attr.flags & ATTR_PICTURE)) {
 				x++;
 				continue;
@@ -819,7 +862,7 @@ draw_place (Place *p, const Cell *cells, size_t rows, size_t cols)
 	/* preview.c says why in its place. */
 	if (d->kind == PREVIEW_PDF && page_error (d, page) != NULL)
 		return;
-	size_t n = picture_rects (p, cells, rows, cols, &rects, &cap);
+	size_t n = picture_rects (p->y, p->x, p->rows, p->cols, cells, rows, cols, &rects, &cap);
 	for (size_t i = 0; i < n; i++) {
 		SDL_Rect *clip = &rects[i];
 		SDL_RenderSetClipRect (renderer, clip);
@@ -832,7 +875,7 @@ draw_place (Place *p, const Cell *cells, size_t rows, size_t cols)
 			SDL_SetRenderDrawBlendMode (renderer, SDL_BLENDMODE_NONE);
 		}
 		if (d->kind == PREVIEW_IMAGE)
-			draw_image (d, &dst, clip);
+			draw_image (d, &dst, clip, true);
 		else
 			draw_page (d, page, &dst);
 	}
@@ -840,14 +883,37 @@ draw_place (Place *p, const Cell *cells, size_t rows, size_t cols)
 		request_pages (d, page, &dst, r.scale);
 }
 
+/* A picture in a terminal, scaled to fill its cells, as Kitty does. */
+static void
+draw_term_place (TermPlace *p, const Cell *cells, size_t rows, size_t cols)
+{
+	static SDL_Rect *rects;
+	static size_t cap;
+	PreviewDoc *d = p->doc;
+	d->used = frame;
+	if (d->state == PREVIEW_READY && d->nmips == 0 && !d->loading)
+		start_load (d);
+	if (d->state != PREVIEW_READY || d->nmips == 0)
+		return;
+	SDL_FRect dst = { (float) (pad + p->ox * cell_w), (float) (pad + p->oy * cell_h),
+			  (float) (p->cols * cell_w), (float) (p->rows * cell_h) };
+	size_t n = picture_rects (p->y, p->x, p->nrows, p->ncols, cells, rows, cols, &rects, &cap);
+	for (size_t i = 0; i < n; i++) {
+		SDL_RenderSetClipRect (renderer, &rects[i]);
+		draw_image (d, &dst, &rects[i], false);
+	}
+}
+
 void
 gui_preview_draw (const Cell *cells, size_t rows, size_t cols)
 {
-	if (nplaces == 0)
+	if (nplaces == 0 && nterm_places == 0)
 		return;
 	frame++;
 	for (size_t i = 0; i < nplaces; i++)
 		draw_place (&places[i], cells, rows, cols);
+	for (size_t i = 0; i < nterm_places; i++)
+		draw_term_place (&term_places[i], cells, rows, cols);
 	SDL_RenderSetClipRect (renderer, NULL);
 	/* Pages flicked past need not be rendered, or kept. */
 	for (size_t i = 0; i < nplaces; i++)
@@ -901,6 +967,11 @@ b_close (PreviewDoc *d)
 		if (places[i].doc != d)
 			places[k++] = places[i];
 	nplaces = k;
+	k = 0;
+	for (size_t i = 0; i < nterm_places; i++)
+		if (term_places[i].doc != d)
+			term_places[k++] = term_places[i];
+	nterm_places = k;
 	for (PreviewDoc **dp = &docs; *dp != NULL; dp = &(*dp)->next)
 		if (*dp == d) {
 			*dp = d->next;
@@ -986,6 +1057,86 @@ static const PreviewBackend backend = {
 	b_supports, b_open, b_close, b_reload, b_info, b_place, b_clear, b_cell_pixels, b_describe,
 };
 
+
+/*--------------------------------------------------------------------------
+ * Pictures in terminal buffers (termimg_backend). Each image is decoded
+ * once, by the workers, as a document of its own, whose textures are
+ * kept within TEXTURE_BUDGET with those of previews; it is closed once
+ * the terminal has dropped the image.
+ *--------------------------------------------------------------------------*/
+
+static PreviewDoc *
+term_doc (uint32_t serial)
+{
+	for (PreviewDoc *d = docs; d != NULL; d = d->next)
+		if (d->serial == serial)
+			return d;
+	return NULL;
+}
+
+static bool
+t_can_draw (const VImageCell *ic)
+{
+	PreviewDoc *d = term_doc (ic->serial);
+	if (d == NULL) {
+		size_t len;
+		if (!image_decode_supported () || (ic->raw == 0 && ic->format == IMAGE_UNKNOWN) ||
+		    vterm_image_data (ic->serial, &len) == NULL)
+			return false;
+		d = xzalloc (sizeof (PreviewDoc));
+		d->kind = PREVIEW_IMAGE;
+		d->serial = ic->serial;
+		d->raw = ic->raw;
+		d->zlib = ic->zlib;
+		d->raw_w = ic->width;
+		d->raw_h = ic->height;
+		d->gen = 1;
+		d->refs = 1;
+		d->state = PREVIEW_LOADING;
+		d->used = frame;
+		d->next = docs;
+		docs = d;
+		start_load (d);
+	}
+	return d->state != PREVIEW_FAILED;
+}
+
+static void
+t_place (const VImageCell *ic, long oy, long ox, size_t y, size_t x0, size_t x1)
+{
+	PreviewDoc *d = term_doc (ic->serial);
+	if (d == NULL || x1 <= x0)
+		return;
+	/* Join the run to the one above it. */
+	for (size_t i = 0; i < nterm_places; i++) {
+		TermPlace *p = &term_places[i];
+		if (p->doc == d && p->oy == oy && p->ox == ox && p->rows == ic->rows && p->cols == ic->cols &&
+		    p->x == x0 && p->ncols == x1 - x0 && p->y + p->nrows == y) {
+			p->nrows++;
+			return;
+		}
+	}
+	if (nterm_places == term_places_cap) {
+		term_places_cap = term_places_cap ? term_places_cap * 2 : 8;
+		term_places = xrealloc (term_places, term_places_cap * sizeof (TermPlace));
+	}
+	term_places[nterm_places++] = (TermPlace) { d, oy, ox, ic->rows, ic->cols, y, x0, 1, x1 - x0 };
+}
+
+static void
+t_clear (void)
+{
+	nterm_places = 0;
+	for (PreviewDoc *d = docs, *next; d != NULL; d = next) {
+		next = d->next;
+		size_t len;
+		if (d->serial != 0 && vterm_image_data (d->serial, &len) == NULL)
+			b_close (d);
+	}
+}
+
+static const TermImgBackend term_backend = { t_can_draw, t_place, t_clear };
+
 void
 gui_preview_init (SDL_Renderer *r)
 {
@@ -1000,6 +1151,7 @@ gui_preview_init (SDL_Renderer *r)
 	}
 	image_decode_init ();
 	preview_backend = &backend;
+	termimg_backend = &term_backend;
 }
 
 Uint32
@@ -1089,6 +1241,8 @@ gui_preview_shutdown (void)
 
 	gui_preview_reset ();
 	nplaces = 0;
+	nterm_places = 0;
+	termimg_backend = NULL;
 	if (stopped)
 		image_decode_quit ();
 }

@@ -48,6 +48,11 @@ void image_decode_quit (void);
    by `max_h' (0 for no limit). Nothing is decoded unless the size in
    its header can be read, and is within bounds. */
 char *image_decode (const char *path, int max_w, int max_h, DecodedImage *img);
+/* The same, for the `len' bytes of an image file at `data'; or if `raw'
+   is 24 or 32, of `w' by `h' RGB or RGBA pixels, zlib-compressed if
+   `zlib' (as the Kitty graphics protocol sends them). */
+char *image_decode_data (const unsigned char *data, size_t len, int raw, bool zlib, long w, long h,
+			 int max_w, int max_h, DecodedImage *img);
 void image_decoded_free (DecodedImage *img);
 
 /* An open PDF. Poppler is not safe to use from two threads at once:

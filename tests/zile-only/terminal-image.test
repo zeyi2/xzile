@@ -1,0 +1,164 @@
+#!/bin/sh
+# Pictures shown by programs in a terminal buffer
+#
+# Copyright (c) 2026 Zeyi2 <zeyi2@nekoarch.cc>
+#
+# This file is part of XZile.
+#
+# XZile is free software; you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 3, or (at your option)
+# any later version.
+#
+# XZile is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, see <https://www.gnu.org/licenses/>.
+
+# Run by run-tests.sh with XZILE set. The editor runs on a
+# pseudo-terminal made by Python, with 8 by 16 pixel cells, as if in
+# Kitty; a program in M-x term sends a PNG with the Kitty graphics
+# protocol, and the editor's output must upload it, place it on the
+# screen and delete it once the program clears the screen. Without
+# python3 the test is skipped. Prints why on failure.
+
+set -u
+
+command -v python3 >/dev/null 2>&1 || exit 0
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/xzile-image.XXXXXX") || exit 1
+trap 'rm -rf "$work"' EXIT
+H=$work/home
+mkdir "$H"
+: > "$H/.xzile"
+
+fail () {
+	printf '%s\n' "$*"
+	exit 1
+}
+
+# A 2 by 2 PNG on 20 by 1 cells, room for the placeholder, sent as the
+# program's whole output.
+cat > "$work/img.py" <<'PY'
+import base64, struct, sys, zlib
+def chunk(kind, data):
+    body = kind + data
+    return struct.pack('>I', len(data)) + body + struct.pack('>I', zlib.crc32(body))
+rows = b''.join(b'\0' + b'\xff\0\0' * 2 for _ in range(2))
+png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 2, 2, 8, 2, 0, 0, 0))
+       + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))
+sys.stdout.write('\033_Ga=T,f=100,c=20,r=1,q=2;%s\033\\' % base64.b64encode(png).decode())
+sys.stdout.flush()
+PY
+cat > "$work/prog.sh" <<EOF
+python3 '$work/img.py'
+read x
+clear 2>/dev/null || printf '\\033[H\\033[2J'
+read y
+EOF
+
+# Run `sh prog.sh' in M-x term, and write what the editor sent to the
+# screen before Return was typed to before.out, after it to cleared.out,
+# and after quitting to quit.out.
+cat > "$work/drive.py" <<'PY'
+import fcntl, os, pty, select, struct, sys, termios, time
+editor, prog, out = sys.argv[1:4]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(editor, [editor])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 640, 384))
+got = bytearray()
+
+def pump(secs):
+    """Read the editor's output for `secs'; False once it has exited."""
+    end = time.time() + secs
+    while True:
+        left = end - time.time()
+        if left <= 0:
+            return True
+        if select.select([fd], [], [], left)[0]:
+            try:
+                data = os.read(fd, 65536)
+            except OSError:
+                return False
+            if not data:
+                return False
+            got.extend(data)
+
+def keys(s, secs=0.3):
+    os.write(fd, s)
+    pump(secs)
+
+def save(name):
+    with open(os.path.join(out, name), 'wb') as f:
+        f.write(got)
+    del got[:]
+
+pump(1)
+keys(b'\x1bxterm\r\x01\x0b')
+keys(b'sh ' + prog.encode() + b'\r', 1.5)
+save('before.out')
+keys(b'\r', 1)
+save('cleared.out')
+keys(b'\r', 0.5)
+keys(b'\x18\x03', 0.5)
+deadline = time.time() + 10
+while pump(0.5) and time.time() < deadline:
+    pass
+save('quit.out')
+_, status = os.waitpid(pid, 0)
+sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1)
+PY
+
+# Check the output with Python, as it has escapes in it.
+cat > "$work/check.py" <<'PY'
+import os, re, sys
+out, kind = sys.argv[1:3]
+def read(name):
+    with open(os.path.join(out, name), 'rb') as f:
+        return f.read()
+before, cleared, quit = read('before.out'), read('cleared.out'), read('quit.out')
+if kind == 'none':
+    if b'\033_G' in before + cleared + quit:
+        sys.exit('a graphics command was sent without graphics')
+    # Blanks are skipped by moving the cursor.
+    if b'[image 1: 2x2 PNG]' not in re.sub(rb'\033\[\d+;\d+H', b' ', before):
+        sys.exit('no placeholder: %r' % before[-2000:])
+    sys.exit(0)
+up = re.search(rb'\033_Ga=t,i=(\d+),f=100,q=2,m=0;([A-Za-z0-9+/=]+)\033\\', before)
+if not up:
+    sys.exit('no upload: %r' % before[-2000:])
+i = up.group(1)
+place = re.search(rb'\033\[(\d+);(\d+)H\033_Ga=p,i=' + i + rb',p=(\d+),x=0,y=0,w=2,h=2,c=20,r=1,C=1,q=2[^\033]*\033\\', before)
+if not place:
+    sys.exit('no placement: %r' % before[-2000:])
+y, x = int(place.group(1)), int(place.group(2))
+if not (1 <= y <= 22 and 1 <= x <= 80):
+    sys.exit('placed at %d;%d' % (y, x))
+if not re.search(rb'\033_Ga=d,d=i,i=' + i + rb',p=' + place.group(3) + rb',q=2\033\\', cleared):
+    sys.exit('not deleted after clear: %r' % cleared[-2000:])
+if b'\033_Ga=d,d=A,q=2\033\\' not in quit:
+    sys.exit('not all deleted on quitting: %r' % quit[-2000:])
+PY
+
+# run TERM [VAR=VALUE...]: run the editor with that terminal.
+run () {
+	t=$1
+	shift
+	rm -f "$work"/*.out
+	errors=$(cd "$work" && env -u TMUX -u STY -u KITTY_WINDOW_ID -u TERM_PROGRAM -u LC_TERMINAL \
+		HOME=$H TERM=$t "$@" python3 drive.py "$XZILE" "$work/prog.sh" "$work" 2>&1)
+	[ $? -eq 0 ] || fail "editor failed: $errors"
+}
+
+# 1. In Kitty, the picture is uploaded, placed and deleted.
+run xterm-kitty KITTY_WINDOW_ID=1
+errors=$(python3 "$work/check.py" "$work" kitty 2>&1) || fail "kitty: $errors"
+
+# 2. Without graphics, a placeholder is shown instead.
+run xterm-256color
+errors=$(python3 "$work/check.py" "$work" none 2>&1) || fail "no graphics: $errors"
+exit 0

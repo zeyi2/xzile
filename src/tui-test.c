@@ -43,7 +43,7 @@ static int failures;
  * Stubs.
  *--------------------------------------------------------------------------*/
 
-static TerminalCapabilities caps = { true, true, true, true, 256, true, false };
+static TerminalCapabilities caps = { true, true, true, true, 256, true, false, TERM_GRAPHICS_NONE };
 static size_t mouse_y, mouse_x;
 static Keystroke pushed;
 

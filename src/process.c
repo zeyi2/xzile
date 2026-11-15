@@ -96,6 +96,18 @@ exec_child (const char *const *argv, const char *exec_path, const char *dir, con
 	_exit (127);
 }
 
+/* The size of a pseudo-terminal, also in pixels for programs that
+   show pictures. */
+static struct winsize
+pty_size (int rows, int cols)
+{
+	int w, h;
+	term_cell_pixels (&w, &h);
+	struct winsize ws = { (unsigned short) rows, (unsigned short) cols,
+			      (unsigned short) MIN (cols * w, USHRT_MAX), (unsigned short) MIN (rows * h, USHRT_MAX) };
+	return ws;
+}
+
 Process *
 process_start (const char *const *argv, const char *exec_path, const char *dir, bool use_pty,
 	       int rows, int cols, const char *const *env,
@@ -146,7 +158,7 @@ process_start (const char *const *argv, const char *exec_path, const char *dir, 
 #endif
 				tcsetattr (slave, TCSANOW, &t);
 			}
-			struct winsize ws = { (unsigned short) rows, (unsigned short) cols, 0, 0 };
+			struct winsize ws = pty_size (rows, cols);
 			ioctl (slave, TIOCSWINSZ, &ws);
 			dup2 (slave, 0);
 			dup2 (slave, 1);
@@ -269,7 +281,7 @@ void
 process_resize (Process *p, int rows, int cols)
 {
 	if (p != NULL && p->fd >= 0) {
-		struct winsize ws = { (unsigned short) rows, (unsigned short) cols, 0, 0 };
+		struct winsize ws = pty_size (rows, cols);
 		ioctl (p->fd, TIOCSWINSZ, &ws);
 	}
 }

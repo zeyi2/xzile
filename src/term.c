@@ -197,6 +197,9 @@ leave_screen_mode (void)
 	out_str ("\033[0m");
 	out_str (BRACKETED_PASTE_DISABLE);
 	out_str (MOUSE_DISABLE);
+	/* Kitty keeps pictures of the alternate screen for when it comes back. */
+	if (termimg_kitty_used ())
+		out_str ("\033_Ga=d,d=A,q=2\033\\");
 	out_str ("\033[?1l\033>\033[?25h\033[?1049l");
 }
 
@@ -296,6 +299,15 @@ tstp_handler (int signo)
  * Screen buffers.
  *--------------------------------------------------------------------------*/
 
+static int cell_w = 8, cell_h = 16;	/* In pixels. */
+
+void
+term_cell_pixels (int *w, int *h)
+{
+	*w = cell_w;
+	*h = cell_h;
+}
+
 static void
 query_size (size_t *out_rows, size_t *out_cols)
 {
@@ -309,12 +321,19 @@ query_size (size_t *out_rows, size_t *out_cols)
 		c = (size_t) n;
 
 	struct winsize ws;
-	if ((r == 0 || c == 0) &&
-	    (ioctl (TERM_OUT, TIOCGWINSZ, &ws) == 0 || ioctl (TERM_IN, TIOCGWINSZ, &ws) == 0)) {
+	bool have_ws = ioctl (TERM_OUT, TIOCGWINSZ, &ws) == 0 || ioctl (TERM_IN, TIOCGWINSZ, &ws) == 0;
+	if (have_ws) {
 		if (r == 0)
 			r = ws.ws_row;
 		if (c == 0)
 			c = ws.ws_col;
+	}
+	/* Terminals that do not know their pixels say 0. */
+	cell_w = 8;
+	cell_h = 16;
+	if (have_ws && ws.ws_col > 0 && ws.ws_row > 0 && ws.ws_xpixel >= ws.ws_col && ws.ws_ypixel >= ws.ws_row) {
+		cell_w = ws.ws_xpixel / ws.ws_col;
+		cell_h = ws.ws_ypixel / ws.ws_row;
 	}
 
 	*out_rows = MAX (r > 0 ? r : 24, 3);
@@ -343,6 +362,17 @@ detect_capabilities (void)
 	capabilities.has_colors = false;
 	capabilities.supports_default_colors = false;
 	capabilities.color_count = 0;
+
+	/* Pictures, which a multiplexer would not pass on. */
+	const char *program = getenv ("TERM_PROGRAM");
+	capabilities.graphics = TERM_GRAPHICS_NONE;
+	if (getenv ("TMUX") != NULL || getenv ("STY") != NULL)
+		;
+	else if (getenv ("KITTY_WINDOW_ID") != NULL || str_eq (term, "xterm-kitty") || str_eq (term, "xterm-ghostty") ||
+		 str_eq (program, "ghostty") || str_eq (program, "WezTerm"))
+		capabilities.graphics = TERM_GRAPHICS_KITTY;
+	else if (str_eq (program, "iTerm.app") || str_eq (getenv ("LC_TERMINAL"), "iTerm2"))
+		capabilities.graphics = TERM_GRAPHICS_ITERM2;
 
 	if (term == NULL || *term == '\0' || strcmp (term, "dumb") == 0 ||
 	    str_has_prefix (term, "vt") || strstr (term, "-mono") != NULL ||
@@ -451,6 +481,15 @@ cell_eq (const Cell *a, const Cell *b)
 	return attr_eq (a->attr, b->attr) && strcmp (a->ch, b->ch) == 0;
 }
 
+/* Draw cells again, where a picture was. */
+static void
+invalidate (size_t y, size_t x, size_t rows, size_t cols)
+{
+	for (size_t i = y; i < y + rows && i < scr_rows; i++)
+		for (size_t j = x; j < x + cols && j < scr_cols; j++)
+			phys[i * scr_cols + j].attr.flags = UINT_MAX;
+}
+
 /* The RGB value of a colour in the xterm 256-colour palette. */
 static void
 palette_rgb (int c, int *r, int *g, int *b)
@@ -543,6 +582,7 @@ term_refresh (void)
 		for (size_t i = 0; i < scr_rows * scr_cols; i++)
 			screen_blank_cell (&phys[i]);
 	}
+	termimg_prepare (!phys_valid, invalidate);
 
 	Attr attr = { TERM_COLOR_DEFAULT, TERM_COLOR_DEFAULT, 0 };
 	bool attr_known = false;
@@ -577,6 +617,7 @@ term_refresh (void)
 	phys_valid = true;
 
 	sb_add (&sb, "\033[0m");
+	termimg_finish (&sb);
 	sb_addf (&sb, "\033[%zu;%zuH%s", scr_y + 1, scr_x + 1, scr_cursor_visible ? "\033[?25h" : "");
 	write_all_fd (TERM_OUT, sb.s, sb.len);
 	sb_free (&sb);
@@ -854,6 +895,25 @@ decode_escape (void)
 			winch_pending = 1;
 		inq_unread (seq, n);
 		return 033;
+	}
+
+	if (c == '_') {
+		/* An answer to Kitty graphics, APC G ... ST, rather than M-_. */
+		unsigned b = read_byte (ESCAPE_DELAY);
+		if (b != 'G') {
+			if (b <= 0xff)
+				seq[n++] = (unsigned char) b;
+			else if (b == CODE_RESIZE)
+				winch_pending = 1;
+			inq_unread (seq, n);
+			return 033;
+		}
+		for (size_t len = 0; len < 4096 && (b = read_byte (ESCAPE_DELAY)) <= 0xff && b != '\a'; len++)
+			if (b == 033 && (b = read_byte (ESCAPE_DELAY)) == '\\')
+				break;
+		if (b == CODE_RESIZE)
+			winch_pending = 1;
+		return CODE_IGNORE;
 	}
 
 	if (c != '[') {

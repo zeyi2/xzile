@@ -119,6 +119,17 @@ face, with a tooltip in the \fBtooltip\fR face naming the file, the
 line and column, and what a click does.
 A terminal that reports another host by OSC 7, or runs ssh in the
 foreground, refuses such clicks rather than visit a local file.
+.PP
+Pictures that programs in a terminal show with the Kitty graphics
+protocol (\fIkitten icat\fR) or iTerm2's inline images (\fIimgcat\fR)
+are drawn by xzile-gui itself, scaled to the cells they cover.
+In a terminal, they are drawn by the terminal xzile runs in: Kitty,
+Ghostty and WezTerm with the Kitty protocol, iTerm2 with inline images,
+as \fBterminal-graphics\fR says (\fBauto\fR, \fBkitty\fR, \fBiterm2\fR
+or \fBnil\fR), which xzile-gui ignores.
+Elsewhere, under tmux or screen, and in line mode, a picture is shown
+as text such as [image 1: 640x480 PNG].
+\fBshell-show-image\fR shows an image file in the current terminal.
 ssh runs with BatchMode=yes, so keys or an agent are needed and host
 keys are checked; \fBremote-timeout\fR bounds each operation, C-g
 cancels it, and \fBssh-config-file\fR chooses the ssh configuration.

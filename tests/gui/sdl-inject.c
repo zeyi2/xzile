@@ -47,6 +47,9 @@
  *   size NAME         note the size of a cell, for same and differ
  *   same NAME NAME    check that two cells noted looked the same
  *   differ NAME NAME  check that they did not
+ *   pixel ROW COL RRGGBB  check the colour at the middle of the cell in
+ *                     the last frame shown, give or take a little
+ *   shot FILE         save the last frame shown as a BMP image
  * A failed check is reported, and makes the editor exit with status 1.
  * MODS is a comma-separated list of ctrl, shift, alt, ralt, gui, mode.
  * ROW and COL count cells from 0 at the top left of the frame, or from
@@ -194,6 +197,41 @@ cell_hash (char *arg)
 			h = (h ^ p) * 16777619u;
 		}
 	return h;
+}
+
+/* Whether the pixel at the middle of the cell of `arg' ("ROW COL
+   RRGGBB") in the last frame presented has about that colour. */
+static int
+cell_color_is (char *arg)
+{
+	char *col = arg != NULL ? strchr (arg, ' ') : NULL;
+	char *rgb = col != NULL ? strchr (col + 1, ' ') : NULL;
+	if (rgb == NULL)
+		return 0;
+	*col++ = '\0';
+	*rgb++ = '\0';
+	int x = cell_pixel (col, cursor.x, cursor.w), y = cell_pixel (arg, cursor.y, cursor.h);
+	if (frame == NULL || x < 0 || y < 0 || x >= frame_w || y >= frame_h)
+		return 0;
+	Uint32 p = frame[y * frame_w + x], want = (Uint32) strtoul (rgb, NULL, 16);
+	for (int shift = 0; shift < 24; shift += 8) {
+		int d = (int) (p >> shift & 0xff) - (int) (want >> shift & 0xff);
+		if (d < -16 || d > 16) {
+			fprintf (stderr, "sdl-inject: cell %s %s is %06x\n", arg, col, (unsigned) (p & 0xffffff));
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static int
+save_frame (const char *path)
+{
+	SDL_Surface *s = frame == NULL ? NULL :
+		SDL_CreateRGBSurfaceWithFormatFrom (frame, frame_w, frame_h, 32, frame_w * 4, SDL_PIXELFORMAT_ARGB8888);
+	int ok = s != NULL && path != NULL && SDL_SaveBMP (s, path) == 0;
+	SDL_FreeSurface (s);
+	return ok;
 }
 
 static void
@@ -395,6 +433,14 @@ next_event (SDL_Event *ev)
 			}
 			snprintf (samples[nsamples].name, sizeof samples[nsamples].name, "%s", arg);
 			samples[nsamples++].hash = (Uint32) cursor.w << 16 | (Uint32) cursor.h;
+			continue;
+		} else if (strcmp (line, "pixel") == 0) {
+			char copy[sizeof line];
+			snprintf (copy, sizeof copy, "%s", arg != NULL ? arg : "");
+			check (cell_color_is (arg), line, copy);
+			continue;
+		} else if (strcmp (line, "shot") == 0) {
+			check (save_frame (arg), line, arg);
 			continue;
 		} else if (strcmp (line, "same") == 0 || strcmp (line, "differ") == 0) {
 			char *b = arg != NULL ? strchr (arg, ' ') : NULL;

@@ -21,16 +21,34 @@
    cursor addressing, scrolling regions, insertion and deletion,
    deferred wrapping at the right margin, the alternate screen, 256 and
    24-bit colours, DEC line drawing, bracketed paste, mouse tracking,
-   cursor and device reports, and a scrollback of lines scrolled off the main screen. */
+   cursor and device reports, and a scrollback of lines scrolled off the main screen.
+   Programs can show pictures, with the Kitty graphics protocol or
+   iTerm2's inline images, which the frontend shows (termimg.c). */
 
 #include "xzile.h"
+#include "../modes/preview.h"
 
 #include <ctype.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <wchar.h>
+#include <sys/stat.h>
 
 #define MAX_PARAMS 32
 #define MAX_OSC 4096
 #define SCROLLBACK_LINES 5000
+
+#define MAX_IMAGE (16 << 20)	/* The bytes of an image, as sent. */
+#define MAX_IMAGES (64 << 20)	/* Of all of a terminal's images. */
+/* An APC or OSC string with all of an image in base64. */
+#define MAX_STRING (MAX_IMAGE / 3 * 4 + 4096)
+#define MAX_SIDE 10000		/* Pixels of an image. */
+#define NSLOTS 256		/* Pictures in a terminal. */
+#define MAX_CELLS 4095		/* Rows or columns of a picture. */
+/* What the code point of a cell of a picture holds. */
+#define SLOT(cp) ((cp) >> 24)
+#define ROW(cp) ((int) ((cp) >> 12 & 0xfff))
+#define COL(cp) ((int) ((cp) & 0xfff))
 
 enum ParseState {
 	S_GROUND,
@@ -39,8 +57,10 @@ enum ParseState {
 	S_CSI,
 	S_OSC,
 	S_OSC_ESC,
-	S_STRING,		/* DCS, SOS, PM, APC: ignored up to ST */
+	S_STRING,		/* DCS, SOS, PM: ignored up to ST */
 	S_STRING_ESC,
+	S_APC,			/* APC, for Kitty graphics */
+	S_APC_ESC,
 };
 
 typedef struct {
@@ -55,6 +75,32 @@ typedef struct {
 	bool graphics;
 } SavedCursor;
 
+/* An image the program sent, to show in pictures (see "Pictures"). */
+typedef struct VImage {
+	struct VImage *next;	/* All terminals' images, newest first. */
+	VTerm *owner;
+	uint32_t serial;
+	uint32_t id, number;	/* Its Kitty i= and I=, or 0. */
+	unsigned char *data;
+	size_t len;
+	enum ImageFormat format;
+	int raw;		/* 24 or 32 for pixels, else 0. */
+	bool zlib;
+	long w, h;
+	char label[64];
+} VImage;
+
+/* A picture on the screen: which image, over how many cells. */
+typedef struct {
+	VImage *img;
+	int rows, cols;
+} VSlot;
+
+/* A Kitty graphics command: its keys, 0 if not given. */
+typedef struct {
+	char a, t, d, o;
+	unsigned long q, f, s, v, c, r, i, I, m, C, S, O;
+} KittyCmd;
 struct VTerm {
 	int rows, cols;
 	VCell *main, *alt, *screen;
@@ -87,17 +133,29 @@ struct VTerm {
 	bool param_colon[MAX_PARAMS];	/* The parameter is followed by ':'. */
 	int nparams;
 	bool param_started;
-	char osc[MAX_OSC];
-	size_t osc_len;
+	char *str;		/* An OSC or APC string. */
+	size_t str_len, str_cap;
+	bool str_overflow;	/* It was too long, and was cut. */
+
+	/* Pictures. */
+	int cell_w, cell_h;	/* In pixels. */
+	VSlot slots[NSLOTS];
+	size_t image_bytes;
+	unsigned nimages;	/* Images ever shown, to number them. */
+	uint32_t auto_id;	/* The last Kitty id given out for an I=. */
+	bool kitty_more;	/* The data of `kitty' is coming in chunks. */
+	bool kitty_overflow;
+	KittyCmd kitty;
+	StrBuf kitty_data;
 
 	unsigned char utf8[4];
 	int utf8_len, utf8_need;
 
 	VTermWriteFn write;
 	VTermOscFn osc_fn;
+	VTermGraphicsFn graphics_fn;
 	void *data;
 };
-
 static const VAttr default_attr = { VCOLOR_DEFAULT, VCOLOR_DEFAULT, 0 };
 
 
@@ -143,7 +201,7 @@ push_scrollback (VTerm *t, const VCell *line)
 {
 	size_t len = (size_t) t->cols;
 	while (len > 0 && line[len - 1].cp == ' ' && line[len - 1].attr.bg == VCOLOR_DEFAULT &&
-	       !(line[len - 1].attr.flags & VATTR_REVERSE))
+	       !(line[len - 1].attr.flags & (VATTR_REVERSE | VATTR_IMAGE)))
 		len--;
 
 	ScrollLine *sl;
@@ -237,7 +295,7 @@ reset (VTerm *t)
 }
 
 VTerm *
-vterm_new (int rows, int cols, VTermWriteFn write, VTermOscFn osc_fn, void *data)
+vterm_new (int rows, int cols, VTermWriteFn write, VTermOscFn osc_fn, VTermGraphicsFn graphics_fn, void *data)
 {
 	VTerm *t = xzalloc (sizeof (VTerm));
 	t->rows = MAX (rows, 1);
@@ -248,16 +306,30 @@ vterm_new (int rows, int cols, VTermWriteFn write, VTermOscFn osc_fn, void *data
 	t->sb = xzalloc (SCROLLBACK_LINES * sizeof (ScrollLine));
 	t->write = write;
 	t->osc_fn = osc_fn;
+	t->graphics_fn = graphics_fn;
 	t->data = data;
+	t->cell_w = 8;
+	t->cell_h = 16;
 	reset (t);
 	return t;
 }
+
+static void image_free (VImage *img);
+static VImage *all_images;
 
 void
 vterm_free (VTerm *t)
 {
 	if (t == NULL)
 		return;
+	VImage *next;
+	for (VImage *img = all_images; img != NULL; img = next) {
+		next = img->next;
+		if (img->owner == t)
+			image_free (img);
+	}
+	free (t->str);
+	sb_free (&t->kitty_data);
 	for (size_t i = 0; i < t->sb_len; i++)
 		free (t->sb[(t->sb_start + i) % SCROLLBACK_LINES].cells);
 	free (t->sb);
@@ -401,6 +473,46 @@ vterm_scrollback_line (const VTerm *t, size_t i, size_t *len)
 	return sl->cells;
 }
 
+bool
+vterm_set_cell_size (VTerm *t, int w, int h)
+{
+	if (w <= 0 || h <= 0 || (w == t->cell_w && h == t->cell_h))
+		return false;
+	t->cell_w = w;
+	t->cell_h = h;
+	return true;
+}
+
+uint32_t
+vterm_cell_char (const VTerm *t, const VCell *c)
+{
+	if (!(c->attr.flags & VATTR_IMAGE))
+		return c->cp == 0 ? ' ' : c->cp;
+	const VImage *img = t->slots[SLOT (c->cp)].img;
+	size_t col = (size_t) COL (c->cp);
+	return img != NULL && ROW (c->cp) == 0 && col < strlen (img->label) ? (unsigned char) img->label[col] : ' ';
+}
+
+bool
+vterm_image_cell (const VTerm *t, const VCell *c, VImageCell *ic)
+{
+	if (!(c->attr.flags & VATTR_IMAGE))
+		return false;
+	const VSlot *s = &t->slots[SLOT (c->cp)];
+	if (s->img == NULL)
+		return false;
+	ic->serial = s->img->serial;
+	ic->format = (int) s->img->format;
+	ic->raw = s->img->raw;
+	ic->zlib = s->img->zlib;
+	ic->width = s->img->w;
+	ic->height = s->img->h;
+	ic->rows = s->rows;
+	ic->cols = s->cols;
+	ic->row = ROW (c->cp);
+	ic->col = COL (c->cp);
+	return true;
+}
 
 /* Output. */
 
@@ -960,6 +1072,12 @@ csi_dispatch (VTerm *t, char f)
 		if (param0 (t, 0) == 18) {
 			snprintf (buf, sizeof buf, "\033[8;%d;%dt", t->rows, t->cols);
 			reply (t, buf);
+		} else if (param0 (t, 0) == 14) {	/* The text area in pixels */
+			snprintf (buf, sizeof buf, "\033[4;%d;%dt", t->rows * t->cell_h, t->cols * t->cell_w);
+			reply (t, buf);
+		} else if (param0 (t, 0) == 16) {	/* A cell in pixels */
+			snprintf (buf, sizeof buf, "\033[6;%d;%dt", t->cell_h, t->cell_w);
+			reply (t, buf);
 		}
 		break;
 	default:
@@ -999,19 +1117,701 @@ esc_dispatch (VTerm *t, char f)
 	}
 }
 
+/* Pictures.
+
+   A picture is a slot, which says what image it shows over how many
+   cells, and VATTR_IMAGE cells whose code points say which slot and
+   which of its cells they are. The cells move, scroll into the
+   scrollback and are erased like any others; the slots and images
+   that no cell shows any more are freed when more are needed (see
+   collect), but for images with a Kitty id, which can be placed again
+   until they are deleted. When there are too many, the oldest images
+   are taken off the screen and out of the scrollback. */
+
+static uint32_t last_serial;
+
+const unsigned char *
+vterm_image_data (uint32_t serial, size_t *len)
+{
+	for (VImage *img = all_images; img != NULL; img = img->next)
+		if (img->serial == serial) {
+			*len = img->len;
+			return img->data;
+		}
+	return NULL;
+}
+
+static void
+image_free (VImage *img)
+{
+	for (VImage **pp = &all_images; *pp != NULL; pp = &(*pp)->next)
+		if (*pp == img) {
+			*pp = img->next;
+			break;
+		}
+	img->owner->image_bytes -= img->len;
+	free (img->data);
+	free (img);
+}
+
+static void
+mark_slots (const VCell *c, size_t n, bool *used)
+{
+	for (size_t i = 0; i < n; i++)
+		if (c[i].attr.flags & VATTR_IMAGE)
+			used[SLOT (c[i].cp)] = true;
+}
+
+static bool
+image_placed (const VTerm *t, const VImage *img)
+{
+	for (int s = 0; s < NSLOTS; s++)
+		if (t->slots[s].img == img)
+			return true;
+	return false;
+}
+
+/* Free the slots no cell shows, and the images no slot shows that
+   cannot be placed again, but for `keep'. */
+static void
+collect (VTerm *t, const VImage *keep)
+{
+	bool used[NSLOTS] = { false };
+	size_t n = (size_t) t->rows * (size_t) t->cols;
+	mark_slots (t->main, n, used);
+	mark_slots (t->alt, n, used);
+	for (size_t i = 0; i < t->sb_len; i++) {
+		const ScrollLine *sl = &t->sb[(t->sb_start + i) % SCROLLBACK_LINES];
+		mark_slots (sl->cells, sl->len, used);
+	}
+	for (int s = 0; s < NSLOTS; s++)
+		if (!used[s])
+			t->slots[s].img = NULL;
+	VImage *next;
+	for (VImage *img = all_images; img != NULL; img = next) {
+		next = img->next;
+		if (img->owner == t && img != keep && img->id == 0 && !image_placed (t, img))
+			image_free (img);
+	}
+}
+
+/* Blank the cells of pictures of `img', or of any image if NULL. */
+static void
+unshow (const VTerm *t, VCell *c, size_t n, const VImage *img)
+{
+	for (size_t i = 0; i < n; i++)
+		if ((c[i].attr.flags & VATTR_IMAGE) && (img == NULL || t->slots[SLOT (c[i].cp)].img == img)) {
+			c[i].cp = ' ';
+			c[i].width = 1;
+			c[i].attr = default_attr;
+		}
+}
+
+/* Take `img' off the screens and out of the scrollback, and free it. */
+static void
+evict (VTerm *t, VImage *img)
+{
+	size_t n = (size_t) t->rows * (size_t) t->cols;
+	unshow (t, t->main, n, img);
+	unshow (t, t->alt, n, img);
+	for (size_t i = 0; i < t->sb_len; i++) {
+		ScrollLine *sl = &t->sb[(t->sb_start + i) % SCROLLBACK_LINES];
+		unshow (t, sl->cells, sl->len, img);
+	}
+	for (int s = 0; s < NSLOTS; s++)
+		if (t->slots[s].img == img)
+			t->slots[s].img = NULL;
+	image_free (img);
+}
+
+static VImage *
+oldest_image (const VTerm *t, const VImage *keep)
+{
+	VImage *old = NULL;
+	for (VImage *img = all_images; img != NULL; img = img->next)
+		if (img->owner == t && img != keep)
+			old = img;
+	return old;
+}
+
+/* Keep `data', of `len' bytes, as a new image of `t'. */
+static VImage *
+add_image (VTerm *t, unsigned char *data, size_t len, enum ImageFormat format, int raw, bool zlib, long w, long h)
+{
+	VImage *img = xzalloc (sizeof *img);
+	img->owner = t;
+	if (++last_serial == 0)
+		last_serial = 1;
+	img->serial = last_serial;
+	img->data = data;
+	img->len = len;
+	img->format = format;
+	img->raw = raw;
+	img->zlib = zlib;
+	img->w = w;
+	img->h = h;
+	snprintf (img->label, sizeof img->label, "[image %u: %ldx%ld %s]", ++t->nimages, w, h,
+		  raw == 24 ? "RGB" : raw == 32 ? "RGBA" : image_format_name (format));
+	img->next = all_images;
+	all_images = img;
+	t->image_bytes += len;
+	collect (t, img);
+	VImage *old;
+	while (t->image_bytes > MAX_IMAGES && (old = oldest_image (t, img)) != NULL)
+		evict (t, old);
+	return img;
+}
+
+/* A new slot for `img' over `rows' by `cols' cells, or -1. */
+static int
+new_slot (VTerm *t, VImage *img, int rows, int cols)
+{
+	for (int pass = 0;; pass++) {
+		for (int s = 0; s < NSLOTS; s++)
+			if (t->slots[s].img == NULL) {
+				t->slots[s] = (VSlot) { img, rows, cols };
+				return s;
+			}
+		VImage *old;
+		if (pass == 0)
+			collect (t, img);
+		else if ((old = oldest_image (t, img)) != NULL)
+			evict (t, old);
+		else
+			return -1;
+	}
+}
+
+/* The cells needed for `px' pixels, at `cell' to a cell. */
+static int
+cells_for (double px, int cell)
+{
+	double n = px / cell;
+	long c = (long) MIN (n, MAX_CELLS);
+	if (c < n)
+		c++;
+	return (int) MIN (MAX (c, 1), MAX_CELLS);
+}
+
+/* The cells a `w' by `h' image covers, when given `*cols' or `*rows'
+   or neither (0): what is not given keeps its shape. */
+static void
+fit_cells (const VTerm *t, long w, long h, int *cols, int *rows)
+{
+	if (*cols <= 0 && *rows <= 0) {
+		*cols = cells_for ((double) w, t->cell_w);
+		*rows = cells_for ((double) h, t->cell_h);
+	} else if (*rows <= 0)
+		*rows = cells_for ((double) *cols * t->cell_w * h / w, t->cell_h);
+	else if (*cols <= 0)
+		*cols = cells_for ((double) *rows * t->cell_h * w / h, t->cell_w);
+	*cols = MIN (*cols, MAX_CELLS);
+	*rows = MIN (*rows, MAX_CELLS);
+}
+
+/* Put the cells of `slot' at the cursor. With `move', lines scroll up
+   to make room, and the cursor goes after its last row, as in Kitty;
+   otherwise what is below the screen is cut off. */
+static void
+place_cells (VTerm *t, int slot, bool move)
+{
+	const VSlot *s = &t->slots[slot];
+	int x0 = t->cx, y = t->cy;
+	t->wrap_pending = false;
+	for (int r = 0; r < s->rows; r++) {
+		if (r > 0 && move) {
+			index_line (t);
+			y = t->cy;
+		} else if (r > 0 && ++y >= t->rows)
+			break;
+		int x1 = MIN (x0 + s->cols, t->cols);
+		erase (t, y, x0, x1);
+		for (int x = x0; x < x1; x++) {
+			VCell *c = cell (t, y, x);
+			c->cp = (uint32_t) slot << 24 | (uint32_t) r << 12 | (uint32_t) (x - x0);
+			c->attr = default_attr;
+			c->attr.flags = VATTR_IMAGE;
+		}
+	}
+	if (move) {
+		t->cx = x0 + s->cols;
+		if (t->cx >= t->cols) {
+			t->cx = 0;
+			index_line (t);
+		}
+	}
+}
+
+const char *
+vterm_show_image (VTerm *t, const unsigned char *data, size_t len)
+{
+	enum ImageFormat format;
+	long w, h;
+	if (len > MAX_IMAGE)
+		return "the image is too large";
+	if (!image_probe (data, len, &format, &w, &h))
+		return "not an image of a known format";
+	if (w > MAX_SIDE || h > MAX_SIDE)
+		return "the image is too large";
+	if (t->rows < 2)
+		return "the terminal is too small";
+
+	int cols = 0, rows = 0;
+	fit_cells (t, w, h, &cols, &rows);
+	if (cols > t->cols || rows > t->rows - 1) {
+		double scale = MIN ((double) t->cols * t->cell_w / w, (double) (t->rows - 1) * t->cell_h / h);
+		cols = MIN (cells_for (w * scale, t->cell_w), t->cols);
+		rows = MIN (cells_for (h * scale, t->cell_h), t->rows - 1);
+	}
+	unsigned char *copy = xmalloc (len);
+	memcpy (copy, data, len);
+	VImage *img = add_image (t, copy, len, format, 0, false, w, h);
+	int slot = new_slot (t, img, rows, cols);
+	if (slot < 0)
+		return "too many pictures";
+
+	/* Make room above the cursor's line, moving it down if need be,
+	   so that the program can go on writing where it was. */
+	if (t->cy < rows) {
+		scroll_down (t, t->cy, t->rows - 1, rows - t->cy);
+		t->cy = rows;
+	}
+	scroll_up (t, 0, t->cy - 1, rows);
+	int cy = t->cy, cx = t->cx;
+	bool wrap = t->wrap_pending;
+	t->cy -= rows;
+	t->cx = 0;
+	place_cells (t, slot, false);
+	t->cy = cy;
+	t->cx = cx;
+	t->wrap_pending = wrap;
+	return NULL;
+}
+
+
+/* The Kitty graphics protocol, as APC G keys ; data ST. */
+
+static void
+kitty_parse (const char *s, const char *end, KittyCmd *k)
+{
+	memset (k, 0, sizeof *k);
+	while (s < end) {
+		const char *comma = memchr (s, ',', (size_t) (end - s));
+		if (comma == NULL)
+			comma = end;
+		if (comma - s >= 3 && s[1] == '=') {
+			char c = s[2];
+			unsigned long n = strtoul (s + 2, NULL, 10);
+			switch (s[0]) {
+			case 'a': k->a = c; break;
+			case 't': k->t = c; break;
+			case 'd': k->d = c; break;
+			case 'o': k->o = c; break;
+			case 'q': k->q = n; break;
+			case 'f': k->f = n; break;
+			case 's': k->s = n; break;
+			case 'v': k->v = n; break;
+			case 'c': k->c = n; break;
+			case 'r': k->r = n; break;
+			case 'i': k->i = n; break;
+			case 'I': k->I = n; break;
+			case 'm': k->m = n; break;
+			case 'C': k->C = n; break;
+			case 'S': k->S = n; break;
+			case 'O': k->O = n; break;
+			default: break;
+			}
+		}
+		s = comma + 1;
+	}
+}
+
+/* Answer a command, if it gave an id or number and does not ask for
+   quiet; `msg' is "OK", or an error such as "ENOENT:no such image". */
+static void
+kitty_reply (VTerm *t, const KittyCmd *k, uint32_t id, const char *msg)
+{
+	bool ok = strcmp (msg, "OK") == 0;
+	if ((id == 0 && k->I == 0) || k->q >= 2 || (ok && k->q == 1))
+		return;
+	StrBuf sb;
+	sb_init (&sb);
+	sb_add (&sb, "\033_G");
+	if (id != 0)
+		sb_addf (&sb, "i=%lu", (unsigned long) id);
+	if (k->I != 0)
+		sb_addf (&sb, "%sI=%lu", id != 0 ? "," : "", k->I);
+	sb_addf (&sb, ";%s\033\\", msg);
+	reply (t, sb.s);
+	sb_free (&sb);
+}
+
+/* Read the image in the file `path', which the program named. A
+   temporary file is deleted once read, as the protocol says. */
+static unsigned char *
+read_image_file (VTerm *t, const char *path, bool temporary, const KittyCmd *k, size_t *len, const char **err)
+{
+	const char *tmp = getenv ("TMPDIR");
+	bool in_tmp = str_has_prefix (path, "/tmp/") || str_has_prefix (path, "/var/tmp/") ||
+		(tmp != NULL && tmp[0] == '/' && str_has_prefix (path, tmp));
+	if (path[0] != '/' || str_has_prefix (path, "/proc/") || str_has_prefix (path, "/sys/") ||
+	    str_has_prefix (path, "/dev/") ||
+	    (temporary && (!in_tmp || strstr (path, "tty-graphics-protocol") == NULL)) ||
+	    t->graphics_fn == NULL || !t->graphics_fn (path, t->data)) {
+		*err = "EPERM:the file may not be read";
+		return NULL;
+	}
+	int fd = open (path, O_RDONLY);
+	struct stat st;
+	if (fd < 0 || fstat (fd, &st) != 0 || !S_ISREG (st.st_mode)) {
+		if (fd >= 0)
+			close (fd);
+		*err = "ENOENT:cannot read the file";
+		return NULL;
+	}
+	off_t size = st.st_size > (off_t) k->O ? st.st_size - (off_t) k->O : 0;
+	if (k->S > 0 && (off_t) k->S < size)
+		size = (off_t) k->S;
+	unsigned char *data = NULL;
+	if (size > MAX_IMAGE)
+		*err = "EFBIG:the image is too large";
+	else {
+		data = xmalloc ((size_t) size + 1);
+		for (*len = 0; *len < (size_t) size;) {
+			ssize_t n = pread (fd, data + *len, (size_t) size - *len, (off_t) (k->O + *len));
+			if (n <= 0)
+				break;
+			*len += (size_t) n;
+		}
+	}
+	close (fd);
+	if (temporary)
+		unlink (path);
+	return data;
+}
+
+/* The data of a transmission, to free; or NULL, with `*err' set. */
+static unsigned char *
+kitty_load (VTerm *t, const KittyCmd *k, const char *b64, size_t n, size_t *len, const char **err)
+{
+	if (k->t == 's') {
+		*err = "ENOTSUP:shared memory is not supported";
+		return NULL;
+	}
+	if (k->t != 'd' && k->t != 'f' && k->t != 't') {
+		*err = "EINVAL:unknown transmission medium";
+		return NULL;
+	}
+	unsigned char *data = base64_decode (b64, n, len);
+	if (data == NULL) {
+		*err = "EINVAL:bad base64 data";
+		return NULL;
+	}
+	if (k->t == 'd')
+		return data;
+	char *path = xstrndup ((const char *) data, *len);
+	free (data);
+	data = read_image_file (t, path, k->t == 't', k, len, err);
+	free (path);
+	return data;
+}
+
+/* Check the image transmitted; its format and size go to `*format',
+   `*w' and `*h'. Returns NULL, or an error. */
+static const char *
+kitty_check (const KittyCmd *k, const unsigned char *data, size_t len, enum ImageFormat *format, long *w, long *h)
+{
+	*format = IMAGE_UNKNOWN;
+	if (len > MAX_IMAGE)
+		return "EFBIG:the image is too large";
+	if (k->f == 100) {
+		if (k->o == 'z')
+			return "ENOTSUP:compressed PNG is not supported";
+		if (!image_probe (data, len, format, w, h) || *format != IMAGE_PNG)
+			return "EBADPNG:not a PNG image";
+	} else if (k->f == 24 || k->f == 32) {
+		if (k->s == 0 || k->v == 0)
+			return "EINVAL:the width and height are needed";
+		if (k->s > MAX_SIDE || k->v > MAX_SIDE)
+			return "EINVAL:the image is too large";
+		*w = (long) k->s;
+		*h = (long) k->v;
+		if (k->o != 'z' && len < k->s * k->v * (k->f / 8))
+			return "ENODATA:insufficient image data";
+	} else
+		return "EINVAL:unknown format";
+	if (*w > MAX_SIDE || *h > MAX_SIDE)
+		return "EINVAL:the image is too large";
+	return NULL;
+}
+
+/* The newest image of `t' with Kitty id `id', or if 0 number `number'. */
+static VImage *
+kitty_find (const VTerm *t, unsigned long id, unsigned long number)
+{
+	for (VImage *img = all_images; img != NULL; img = img->next)
+		if (img->owner == t && (id != 0 ? img->id == id : number != 0 && img->number == number))
+			return img;
+	return NULL;
+}
+
+static const char *
+kitty_place (VTerm *t, const KittyCmd *k, VImage *img)
+{
+	int cols = (int) MIN (k->c, MAX_CELLS), rows = (int) MIN (k->r, MAX_CELLS);
+	fit_cells (t, img->w, img->h, &cols, &rows);
+	int slot = new_slot (t, img, rows, cols);
+	if (slot < 0)
+		return "ENOSPC:too many pictures";
+	place_cells (t, slot, k->C != 1);
+	return NULL;
+}
+
+/* Delete pictures from the screen, as `d' says; in capitals, the
+   images go too, once nothing shows them. */
+static void
+kitty_delete (VTerm *t, const KittyCmd *k)
+{
+	char d = k->d != 0 ? k->d : 'a';
+	VImage *img = NULL;
+	const VCell *c = cell (t, t->cy, t->cx);
+	switch (tolower ((unsigned char) d)) {
+	case 'a':
+		break;
+	case 'i':
+		img = kitty_find (t, k->i, 0);
+		break;
+	case 'n':
+		img = kitty_find (t, 0, k->I);
+		break;
+	case 'c':
+		if (c->attr.flags & VATTR_IMAGE)
+			img = t->slots[SLOT (c->cp)].img;
+		break;
+	default:
+		return;
+	}
+	if (img == NULL && tolower ((unsigned char) d) != 'a')
+		return;
+	unshow (t, t->screen, (size_t) t->rows * (size_t) t->cols, img);
+	if (isupper ((unsigned char) d))
+		for (VImage *i = all_images; i != NULL; i = i->next)
+			if (i->owner == t && (img == NULL || i == img))
+				i->id = i->number = 0;
+	collect (t, NULL);
+}
+
+static void
+kitty_run (VTerm *t, const KittyCmd *k, const char *b64, size_t n, bool overflow)
+{
+	uint32_t id = (uint32_t) k->i;
+	const char *err = NULL;
+	VImage *img;
+	switch (k->a) {
+	case 'q':
+	case 't':
+	case 'T': {
+		size_t len = 0;
+		unsigned char *data = NULL;
+		enum ImageFormat format;
+		long w = 0, h = 0;
+		if (overflow)
+			err = "EFBIG:the image is too large";
+		else
+			data = kitty_load (t, k, b64, n, &len, &err);
+		if (err == NULL)
+			err = kitty_check (k, data, len, &format, &w, &h);
+		if (err != NULL || k->a == 'q') {
+			free (data);
+			break;
+		}
+		img = add_image (t, data, len, format, k->f == 100 ? 0 : (int) k->f, k->o == 'z', w, h);
+		if (id == 0 && k->I != 0)
+			id = ++t->auto_id | 0x80000000u;
+		if (id != 0) {
+			VImage *old = kitty_find (t, id, 0);
+			if (old != NULL && old != img)
+				old->id = 0;
+			img->id = id;
+			img->number = (uint32_t) k->I;
+		}
+		if (k->a == 'T')
+			err = kitty_place (t, k, img);
+		break;
+	}
+	case 'p':
+		img = kitty_find (t, k->i, k->I);
+		if (img == NULL)
+			err = "ENOENT:no such image";
+		else {
+			id = img->id;
+			err = kitty_place (t, k, img);
+		}
+		break;
+	case 'd':
+		kitty_delete (t, k);
+		return;
+	default:		/* Animation frames are not shown. */
+		return;
+	}
+	kitty_reply (t, k, id, err != NULL ? err : "OK");
+}
+
+static void
+apc_dispatch (VTerm *t)
+{
+	if (t->str_len == 0 || t->str[0] != 'G')
+		return;
+	t->str[t->str_len] = '\0';
+	const char *s = t->str + 1, *end = t->str + t->str_len;
+	const char *semi = memchr (s, ';', (size_t) (end - s));
+	const char *data = semi != NULL ? semi + 1 : end;
+	size_t n = (size_t) (end - data);
+	KittyCmd k;
+	kitty_parse (s, semi != NULL ? semi : end, &k);
+
+	if (t->kitty_more) {
+		/* The next chunk of the data of t->kitty. */
+		if (t->str_overflow || t->kitty_data.len + n > MAX_STRING)
+			t->kitty_overflow = true;
+		else
+			sb_addn (&t->kitty_data, data, n);
+		if ((t->kitty_more = k.m == 1))
+			return;
+		kitty_run (t, &t->kitty, t->kitty_data.s != NULL ? t->kitty_data.s : "", t->kitty_data.len,
+			   t->kitty_overflow);
+		sb_free (&t->kitty_data);
+		return;
+	}
+
+	if (k.a == 0)
+		k.a = 't';
+	if (k.t == 0)
+		k.t = 'd';
+	if (k.f == 0)
+		k.f = 32;
+	if (k.m == 1 && strchr ("tTqf", k.a) != NULL) {
+		t->kitty = k;
+		t->kitty_more = true;
+		t->kitty_overflow = t->str_overflow;
+		sb_free (&t->kitty_data);
+		sb_addn (&t->kitty_data, data, n);
+		return;
+	}
+	kitty_run (t, &k, data, n, t->str_overflow);
+}
+
+
+/* iTerm2 inline images, as OSC 1337 ; File = ARGS : data ST. */
+
+/* The cells for an iTerm2 width or height: N (cells), Npx, N% (of
+   `screen' cells), or 0 for auto. */
+static int
+iterm_cells (const char *v, int cell, int screen)
+{
+	char *end;
+	double n = strtod (v, &end);
+	if (end == v || !(n > 0))
+		return 0;
+	if (strcmp (end, "px") == 0)
+		return cells_for (n, cell);
+	if (strcmp (end, "%") == 0)
+		return cells_for (screen * n / 100, 1);
+	return cells_for (n, 1);
+}
+
+static void
+iterm_file (VTerm *t, char *args)
+{
+	char *colon = strchr (args, ':');
+	if (colon == NULL || t->str_overflow)
+		return;
+	*colon = '\0';
+	bool show = false, keep_shape = true;
+	const char *width = "", *height = "";
+	for (char *a = args, *next; a != NULL; a = next) {
+		if ((next = strchr (a, ';')) != NULL)
+			*next++ = '\0';
+		if (str_has_prefix (a, "inline="))
+			show = strcmp (a + 7, "1") == 0;
+		else if (str_has_prefix (a, "width="))
+			width = a + 6;
+		else if (str_has_prefix (a, "height="))
+			height = a + 7;
+		else if (str_has_prefix (a, "preserveAspectRatio="))
+			keep_shape = strcmp (a + 20, "0") != 0;
+	}
+	if (!show)		/* A file to download: not done. */
+		return;
+	size_t len;
+	unsigned char *data = base64_decode (colon + 1, strlen (colon + 1), &len);
+	enum ImageFormat format;
+	long w, h;
+	if (data == NULL || len > MAX_IMAGE || !image_probe (data, len, &format, &w, &h) ||
+	    w > MAX_SIDE || h > MAX_SIDE) {
+		free (data);
+		return;
+	}
+	int cols = iterm_cells (width, t->cell_w, t->cols), rows = iterm_cells (height, t->cell_h, t->rows);
+	if (keep_shape && cols > 0 && rows > 0) {
+		/* The image fits in the box. */
+		double scale = MIN ((double) cols * t->cell_w / w, (double) rows * t->cell_h / h);
+		cols = cells_for (w * scale, t->cell_w);
+		rows = cells_for (h * scale, t->cell_h);
+	}
+	VImage *img = add_image (t, data, len, format, 0, false, w, h);
+	fit_cells (t, w, h, &cols, &rows);
+	int slot = new_slot (t, img, rows, cols);
+	if (slot >= 0)
+		place_cells (t, slot, true);
+}
+
+/* The end of an OSC or APC string: let go of a long one's memory. */
+static void
+str_done (VTerm *t)
+{
+	if (t->str_cap > 4 * MAX_OSC) {
+		free (t->str);
+		t->str = NULL;
+		t->str_cap = 0;
+	}
+	t->str_len = 0;
+}
+
+static void
+str_add (VTerm *t, unsigned char c)
+{
+	/* Only pictures need long strings. */
+	size_t max = t->state == S_APC || (t->str_len >= 5 && memcmp (t->str, "1337;", 5) == 0) ? MAX_STRING : MAX_OSC;
+	if (t->str_len + 1 >= max) {
+		t->str_overflow = true;
+		return;
+	}
+	if (t->str_len + 2 > t->str_cap) {
+		t->str_cap = MAX (t->str_cap * 2, 256);
+		t->str = xrealloc (t->str, t->str_cap);
+	}
+	t->str[t->str_len++] = (char) c;
+}
+
 static void
 osc_dispatch (VTerm *t)
 {
-	t->osc[t->osc_len] = '\0';
-	char *semi = strchr (t->osc, ';');
-	if (semi == NULL || t->osc_fn == NULL)
+	if (t->str == NULL)
+		return;
+	t->str[t->str_len] = '\0';
+	char *semi = strchr (t->str, ';');
+	if (semi == NULL)
 		return;
 	*semi = '\0';
 	long n;
-	if (parse_long (t->osc, &n))
+	if (!parse_long (t->str, &n))
+		return;
+	if (n == 1337 && str_has_prefix (semi + 1, "File="))
+		iterm_file (t, semi + 6);
+	else if (t->osc_fn != NULL)
 		t->osc_fn ((int) n, semi + 1, t->data);
 }
-
 static void
 start_sequence (VTerm *t, enum ParseState state)
 {
@@ -1020,7 +1820,8 @@ start_sequence (VTerm *t, enum ParseState state)
 	t->private_mark = 0;
 	t->nparams = 0;
 	t->param_started = false;
-	t->osc_len = 0;
+	t->str_len = 0;
+	t->str_overflow = false;
 	memset (t->param_colon, 0, sizeof t->param_colon);
 }
 
@@ -1067,17 +1868,20 @@ feed_byte (VTerm *t, unsigned char c)
 	/* Strings run to BEL or ST, and swallow everything else. */
 	switch (t->state) {
 	case S_OSC:
-		if (c == '\a')
-			osc_dispatch (t), t->state = S_GROUND;
-		else if (c == 033)
+		if (c == '\a') {
+			t->state = S_GROUND;
+			osc_dispatch (t);
+			str_done (t);
+		} else if (c == 033)
 			t->state = S_OSC_ESC;
-		else if (t->osc_len < MAX_OSC - 1)
-			t->osc[t->osc_len++] = (char) c;
+		else
+			str_add (t, c);
 		return;
 	case S_OSC_ESC:
 		if (c == '\\') {
-			osc_dispatch (t);
 			t->state = S_GROUND;
+			osc_dispatch (t);
+			str_done (t);
 		} else {
 			start_sequence (t, S_ESCAPE);
 			feed_byte (t, c);
@@ -1091,6 +1895,26 @@ feed_byte (VTerm *t, unsigned char c)
 		return;
 	case S_STRING_ESC:
 		t->state = c == '\\' ? S_GROUND : S_STRING;
+		return;
+	case S_APC:
+		if (c == 033)
+			t->state = S_APC_ESC;
+		else if (c == '\a') {
+			t->state = S_GROUND;
+			apc_dispatch (t);
+			str_done (t);
+		} else
+			str_add (t, c);
+		return;
+	case S_APC_ESC:
+		if (c == '\\') {
+			t->state = S_GROUND;
+			apc_dispatch (t);
+			str_done (t);
+		} else {
+			start_sequence (t, S_ESCAPE);
+			feed_byte (t, c);
+		}
 		return;
 	default:
 		break;
@@ -1147,7 +1971,9 @@ feed_byte (VTerm *t, unsigned char c)
 			start_sequence (t, S_CSI);
 		else if (c == ']')
 			start_sequence (t, S_OSC);
-		else if (c == 'P' || c == 'X' || c == '^' || c == '_')
+		else if (c == '_')
+			start_sequence (t, S_APC);
+		else if (c == 'P' || c == 'X' || c == '^')
 			t->state = S_STRING;
 		else {
 			esc_dispatch (t, (char) c);

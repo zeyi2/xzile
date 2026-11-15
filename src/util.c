@@ -342,6 +342,9 @@ void
 sb_addn (StrBuf *sb, const char *s, size_t n)
 {
 	if (sb->len + n + 1 > sb->cap) {
+		/* A freed or zeroed buffer has no capacity to double. */
+		if (sb->cap == 0)
+			sb->cap = 32;
 		while (sb->len + n + 1 > sb->cap)
 			sb->cap *= 2;
 		sb->s = xrealloc (sb->s, sb->cap);
@@ -389,6 +392,76 @@ sb_free (StrBuf *sb)
 	free (sb->s);
 	sb->s = NULL;
 	sb->len = sb->cap = 0;
+}
+
+static const char base64_digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+void
+sb_add_base64 (StrBuf *sb, const void *data, size_t n)
+{
+	const unsigned char *p = data;
+	for (size_t i = 0; i < n; i += 3) {
+		unsigned long v = (unsigned long) p[i] << 16;
+		if (i + 1 < n)
+			v |= (unsigned long) p[i + 1] << 8;
+		if (i + 2 < n)
+			v |= p[i + 2];
+		char out[4] = {
+			base64_digits[v >> 18 & 63], base64_digits[v >> 12 & 63],
+			i + 1 < n ? base64_digits[v >> 6 & 63] : '=', i + 2 < n ? base64_digits[v & 63] : '=',
+		};
+		sb_addn (sb, out, 4);
+	}
+}
+
+unsigned char *
+base64_decode (const char *s, size_t n, size_t *len)
+{
+	/* The value of each digit, also of the URL-safe ones; -1 for other
+	   characters, -2 for white space and -3 for padding. */
+	static signed char value[256];
+	static bool have_values;
+	if (!have_values) {
+		memset (value, -1, sizeof value);
+		for (int i = 0; i < 64; i++)
+			value[(unsigned char) base64_digits[i]] = (signed char) i;
+		value['-'] = 62;
+		value['_'] = 63;
+		value[' '] = value['\t'] = value['\r'] = value['\n'] = -2;
+		value['='] = -3;
+		have_values = true;
+	}
+	unsigned char *out = xmalloc (n / 4 * 3 + 3);
+	size_t o = 0;
+	unsigned long v = 0;
+	int bits = 0;
+	bool padded = false;
+	for (size_t i = 0; i < n; i++) {
+		int d = value[(unsigned char) s[i]];
+		if (d == -2)
+			continue;
+		if (d == -3) {
+			padded = true;
+			continue;
+		}
+		if (d < 0 || padded) {
+			free (out);
+			return NULL;
+		}
+		v = (v << 6 | (unsigned long) d) & 0xffffff;
+		bits += 6;
+		if (bits >= 8) {
+			bits -= 8;
+			out[o++] = (unsigned char) (v >> bits);
+		}
+	}
+	/* A last digit on its own holds less than a byte. */
+	if (bits >= 6) {
+		free (out);
+		return NULL;
+	}
+	*len = o;
+	return out;
 }
 
 

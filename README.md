@@ -699,6 +699,44 @@ Each operation can be cancelled with `C-g`, and is abandoned after
 `remote-timeout` seconds (30). The remote machine needs a POSIX shell
 with `cat`, `cksum`, `ls` and `mktemp`.
 
+### Pictures in terminals
+
+Programs in a terminal buffer (`M-x shell`, `M-x term`) can show
+pictures with the Kitty graphics protocol (`kitten icat`, and tools
+that use it) or iTerm2's inline images (`imgcat`). The terminal in
+the buffer answers Kitty's queries for the protocol, and tells
+programs the size of its cells in pixels (in the window size, and to
+`CSI 14 t` and `CSI 16 t`), so that they size pictures to fit. XZile
+keeps each picture in the cells it covers:
+
+- xzile-gui draws pictures itself, scaled to fill their cells: PNG,
+  JPEG, GIF, WebP, TIFF, BMP and SVG, and Kitty's RGB and RGBA pixels,
+  compressed or not; also when only part of a picture is in the window.
+  Menus and other windows' text cover them as they cover text.
+- In a terminal, XZile has the terminal it runs in draw them. Kitty,
+  Ghostty and WezTerm (found from `KITTY_WINDOW_ID`, `TERM` or
+  `TERM_PROGRAM`) are sent the Kitty protocol, and show PNG and raw
+  pixels, also when only part of a picture is in the window. iTerm2
+  (`TERM_PROGRAM=iTerm.app` or `LC_TERMINAL=iTerm2`) is sent inline
+  images, and shows PNG, JPEG and GIF when all of the picture is in
+  the window.
+- Elsewhere, including under tmux and screen, in line mode, and for
+  an image xzile-gui cannot decode, a picture is text such as
+  `[image 1: 640x480 PNG]`, cut to the cells it covers.
+
+In a terminal, set `terminal-graphics` to `kitty`, `iterm2` or `nil`
+to choose instead of `auto`; xzile-gui ignores it. Tools that only
+look at the environment for a terminal they know, as some versions of
+`chafa` do, need to be told the protocol (`chafa -f kitty`).
+
+Pictures scroll into the scrollback and are erased like text; each is
+limited to 16 MiB, and a terminal buffer keeps 64 MiB of them, dropping
+the oldest. Data is only accepted as sent in the escape sequences or,
+for the Kitty protocol, from local regular files; shared memory is
+refused, so `kitten icat` sends the data itself. `M-x
+shell-show-image` shows an image file in the current terminal buffer,
+above the cursor.
+
 ### Bookmarks
 
 A bookmark names a place to come back to: a file, or a directory in

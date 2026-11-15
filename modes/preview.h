@@ -24,7 +24,8 @@
    preview_view.c what a file is, and where a page goes in a window
    image.c        image-mode            image_probe.c  image headers
    pdf.c          pdf-mode and pages
-   gui_preview.c  the frontend of xzile-gui (preview_backend), which
+   gui_preview.c  the frontend of xzile-gui (preview_backend, and
+                  termimg_backend for pictures in terminals), which
                   runs image_decode.c and pdf_render.c in workers
    html.c         html-mode, which has nothing to do with these */
 

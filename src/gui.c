@@ -1284,6 +1284,15 @@ term_get_capabilities (void)
 	return &capabilities;
 }
 
+/* What programs in terminal buffers are told a cell is, in the pixels
+   drawn; their pictures are drawn by gui_preview.c (termimg_backend). */
+void
+term_cell_pixels (int *w, int *h)
+{
+	*w = cell_w;
+	*h = cell_h;
+}
+
 void
 term_write_raw (const char *s, size_t len)
 {

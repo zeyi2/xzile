@@ -100,6 +100,7 @@ CORE_OBJS = \
 	src/term_redisplay.o \
 	src/tui.o \
 	src/terminal.o \
+	src/termimg.o \
 	src/theme.o \
 	src/undo.o \
 	src/utf8.o \
@@ -172,7 +173,7 @@ TUI_TEST_OBJS = src/tui-test.o src/tui.o src/screen.o src/utf8.o src/util.o
 PREVIEW_TEST_OBJS = modes/preview-test.o modes/preview_view.o modes/image_probe.o src/util.o
 ARCHIVE_TEST_OBJS = modes/archive-test.o modes/archive_list.o src/util.o
 LSP_TEST_OBJS = src/lsp-test.o src/lsp_json.o src/lsp_worker.o src/utf8.o src/util.o
-VTERM_TEST_OBJS = src/vterm-test.o src/vterm.o src/utf8.o src/util.o
+VTERM_TEST_OBJS = src/vterm-test.o src/vterm.o modes/image_probe.o src/utf8.o src/util.o
 
 DOCS = AUTHORS FAQ NEWS README.md src/dotzile.sample
 
@@ -184,7 +185,8 @@ src/xzile: $(OBJS)
 GUI_RENDER_OBJS = modes/image_decode.o modes/pdf_render.o
 
 $(OBJS) src/gui.o $(GUI_MODE_OBJS) $(GUI_RENDER_OBJS) src/estr-test.o src/layout-test.o src/tui-test.o modes/preview-test.o modes/archive-test.o src/lsp-test.o src/vterm-test.o: src/xzile.h
-src/screen.o src/term.o src/gui.o src/tui.o modes/gui_preview.o: src/screen.h
+src/screen.o src/term.o src/gui.o src/tui.o modes/gui_preview.o src/termimg.o: src/screen.h
+src/vterm.o src/termimg.o src/vterm-test.o: modes/preview.h
 src/tui.o src/term_redisplay.o src/picker.o src/window.o src/bind.o src/term.o src/gui.o src/tui-test.o src/speech.o src/lsp.o: src/tui.h
 src/lsp.o src/lsp_json.o src/lsp_worker.o src/lsp-test.o modes/amp.o: src/lsp.h
 modes/image.o modes/image_probe.o modes/pdf.o modes/preview.o modes/preview_view.o: modes/preview.h
@@ -285,7 +287,7 @@ check: src/xzile src/estr-test src/layout-test src/tui-test modes/preview-test m
 check-speech: speech
 	XZILE_SPEECH=src/xzile-speech WHISPER_SAMPLES=$(WHISPER_SRC)/samples sh tests/speech/real-inference.sh
 
-# Keyboard, input method and mouse tests of xzile-gui, with SDL events
+# Keyboard, input method, mouse and drawing tests of xzile-gui, with SDL events
 # injected by LD_PRELOAD (Linux) and SDL's dummy video driver. They need
 # the GUI libraries, so `make check' does not run them.
 check-gui: src/xzile-gui

@@ -27,10 +27,14 @@
    click on a FILE:LINE[:COL] reference visits it (see follow_link in
    window.c), and a drag selects text on the screen, copied on release.
    In line mode (C-x C-j), the buffer holds the scrollback and screen
-   as ordinary read-only text; C-x C-k or q returns to char mode. */
+   as ordinary read-only text; C-x C-k or q returns to char mode.
+   Pictures that programs show are drawn by xzile-gui, or by the
+   terminal xzile runs in if it can (see termimg.c), and are text such
+   as "[image 1: 640x480 PNG]" otherwise and in line mode. */
 
 #include "xzile.h"
 
+#include <errno.h>
 #include <signal.h>
 #include <sys/wait.h>
 
@@ -145,6 +149,15 @@ vterm_reply (const char *s, size_t len, void *owner)
 {
 	Shell *sh = owner;
 	process_send (sh->proc, s, len);
+}
+
+/* Pictures are read from files only on this machine. */
+static bool
+vterm_file_ok (const char *path, void *owner)
+{
+	(void) path;
+	Shell *sh = owner;
+	return sh->bp != NULL && sh->bp->remote == NULL;
 }
 
 static int
@@ -262,7 +275,7 @@ row_text (Buffer *bp, int y, StrBuf *sb, size_t *at)
 		at[c] = cell->width == 0 && c > 0 ? at[c - 1] : sb->len;
 		if (cell->width == 0)
 			continue;
-		uint32_t cp = cell->cp == 0 || (cell->attr.flags & VATTR_INVISIBLE) ? ' ' : cell->cp;
+		uint32_t cp = cell->attr.flags & VATTR_INVISIBLE ? ' ' : vterm_cell_char (vt, cell);
 		char buf[4];
 		sb_addn (sb, buf, utf8_encode (cp, buf));
 	}
@@ -348,13 +361,22 @@ shell_draw (Window *wp, size_t topline, size_t leftcol)
 	Shell *sh = wp->bp->shell;
 
 	int rows = (int) MAX (wp->eheight, 1), cols = (int) MAX (wp->ewidth, 1);
-	if (is_primary_window (wp) && (rows != vterm_rows (sh->vt) || cols != vterm_cols (sh->vt))) {
-		vterm_resize (sh->vt, rows, cols);
-		process_resize (sh->proc, rows, cols);
-		clear_selection (sh);
+	if (is_primary_window (wp)) {
+		/* The program is told the size in pixels too, for pictures. */
+		int cell_w, cell_h;
+		term_cell_pixels (&cell_w, &cell_h);
+		bool new_cells = vterm_set_cell_size (sh->vt, cell_w, cell_h);
+		bool resized = rows != vterm_rows (sh->vt) || cols != vterm_cols (sh->vt);
+		if (resized) {
+			vterm_resize (sh->vt, rows, cols);
+			clear_selection (sh);
+		}
+		if (resized || new_cells)
+			process_resize (sh->proc, rows, cols);
 	}
 
 	int vrows = vterm_rows (sh->vt), vcols = vterm_cols (sh->vt);
+	termimg_scan (sh->vt, topline, leftcol, (int) MIN ((size_t) vrows, wp->eheight), (int) MIN ((size_t) vcols, wp->ewidth));
 	/* References are shown as links, unless the program reads the mouse. */
 	bool links = !tracks_mouse (wp) && references_followable (wp->bp);
 	bool *link_col = xzalloc ((size_t) vcols * sizeof *link_col);
@@ -376,6 +398,16 @@ shell_draw (Window *wp, size_t topline, size_t leftcol)
 				}
 				bool selected = cell_selected (sh, (int) y, (int) x) ||
 					(c->width == 2 && cell_selected (sh, (int) y, (int) x + 1));
+				VCell text;
+				if (c->attr.flags & VATTR_IMAGE) {
+					if (termimg_shown (sh->vt, (int) y, (int) x)) {
+						term_add_picture (1);
+						continue;
+					}
+					text = *c;
+					text.cp = vterm_cell_char (sh->vt, c);
+					c = &text;
+				}
 				put_vcell (c, links && link_col[x], selected);
 				if (c->width == 2)
 					x++;
@@ -407,16 +439,16 @@ shell_cursor (Window *wp, size_t *y, size_t *x)
 /* Modes. */
 
 static void
-add_cells (StrBuf *sb, const VCell *cells, size_t n)
+add_cells (const VTerm *vt, StrBuf *sb, const VCell *cells, size_t n)
 {
 	/* Drop trailing blanks. */
-	while (n > 0 && (cells[n - 1].cp == ' ' || cells[n - 1].cp == 0))
+	while (n > 0 && vterm_cell_char (vt, &cells[n - 1]) == ' ')
 		n--;
 	for (size_t i = 0; i < n; i++) {
 		if (cells[i].width == 0)
 			continue;
 		char buf[4];
-		size_t len = utf8_encode (cells[i].cp == 0 ? ' ' : cells[i].cp, buf);
+		size_t len = utf8_encode (vterm_cell_char (vt, &cells[i]), buf);
 		sb_addn (sb, buf, len);
 	}
 }
@@ -433,7 +465,7 @@ enter_line_mode (Shell *sh)
 	for (size_t i = 0; i < nsb; i++) {
 		size_t len;
 		const VCell *cells = vterm_scrollback_line (vt, i, &len);
-		add_cells (&sb, cells, len);
+		add_cells (vt, &sb, cells, len);
 		sb_addc (&sb, '\n');
 	}
 
@@ -444,7 +476,7 @@ enter_line_mode (Shell *sh)
 	for (int y = rows - 1; y > cy; y--) {
 		StrBuf line;
 		sb_init (&line);
-		add_cells (&line, vterm_cell (vt, y, 0), (size_t) cols);
+		add_cells (vt, &line, vterm_cell (vt, y, 0), (size_t) cols);
 		bool blank = line.len == 0;
 		sb_free (&line);
 		if (!blank) {
@@ -456,7 +488,7 @@ enter_line_mode (Shell *sh)
 	for (int y = 0; y <= last; y++) {
 		if (y == cy)
 			cursor_line_o = sb.len;
-		add_cells (&sb, vterm_cell (vt, y, 0), (size_t) cols);
+		add_cells (vt, &sb, vterm_cell (vt, y, 0), (size_t) cols);
 		if (y < last)
 			sb_addc (&sb, '\n');
 	}
@@ -883,7 +915,7 @@ copy_selection (void)
 		/* A wide character at the end is taken whole. */
 		if (to + 1 < cols && cells[to].width == 2)
 			to++;
-		add_cells (&sb, cells + from, (size_t) (to - from + 1));
+		add_cells (sh->vt, &sb, cells + from, (size_t) (to - from + 1));
 	}
 	estr_free (kill_ring_text);
 	kill_ring_text = NULL;
@@ -948,6 +980,34 @@ F_term_interrupt (long uniarg, Args *args)
 	return true;
 }
 
+static bool
+F_shell_show_image (long uniarg, Args *args)
+{
+	(void) uniarg;
+	if (!check_shell ())
+		return false;
+	char *name = xstrdup_or_null (args_poll (args));
+	if (name == NULL && (name = minibuf_read_filename ("Show image: ", cur_bp->dir, NULL)) == NULL)
+		return funcall ("keyboard-quit");
+	char *joined = name[0] == '/' || name[0] == '~' ? xstrdup (name) : path_join (cur_bp->dir, name);
+	char *path = expand_path (joined);
+	char *data = NULL;
+	size_t len = 0;
+	const char *why = NULL;
+	if (path == NULL || !read_file (path, &data, &len))
+		why = strerror (path == NULL ? ENOENT : errno);
+	else
+		why = vterm_show_image (cur_bp->shell->vt, (const unsigned char *) data, len);
+	if (why != NULL)
+		minibuf_error ("Cannot show %s: %s", name, why);
+	else if (cur_bp->shell->line_mode)
+		enter_line_mode (cur_bp->shell);
+	free (data);
+	free (path);
+	free (joined);
+	free (name);
+	return why == NULL;
+}
 
 /* Starting terminals. */
 
@@ -988,7 +1048,10 @@ start_terminal (Buffer *bp, const char *name, const char *const *argv, const cha
 	sh->session = ++sessions;
 	sh->program = xstrdup (program);
 	sh->remote_dir = xstrdup_or_null (rdir);
-	sh->vt = vterm_new (rows, cols, vterm_reply, vterm_osc, sh);
+	sh->vt = vterm_new (rows, cols, vterm_reply, vterm_osc, vterm_file_ok, sh);
+	int cell_w, cell_h;
+	term_cell_pixels (&cell_w, &cell_h);
+	vterm_set_cell_size (sh->vt, cell_w, cell_h);
 
 	static const char *const env[] = {
 		"TERM=xterm-256color",
@@ -1219,7 +1282,16 @@ terminal_init (void)
 		       "xzile-gui) copies the selection again. A click on a FILE:LINE[:COL]\n"
 		       "reference visits that place in the window on the left, splitting a\n"
 		       "sole window side by side for it; a terminal that reports another\n"
-		       "host by OSC 7, or runs ssh in the foreground, refuses this.");
+		       "host by OSC 7, or runs ssh in the foreground, refuses this.\n"
+		       "\n"
+		       "Pictures that programs show with the Kitty graphics protocol (such as\n"
+		       "`kitten icat') or iTerm2's inline images (`imgcat') are drawn by\n"
+		       "xzile-gui itself, scaled to the cells they cover. In a terminal, they\n"
+		       "are drawn by the terminal xzile runs in, if it has one of these\n"
+		       "protocols (see `terminal-graphics'): Kitty, Ghostty and WezTerm show\n"
+		       "PNG and pixels, iTerm2 PNG, JPEG and GIF, when all of the picture is\n"
+		       "in the window. Otherwise, and in line mode, a picture is text such as\n"
+		       "\"[image 1: 640x480 PNG]\" on its first line. See `shell-show-image'.");
 	lisp_func_new ("term", F_term, true,
 		       "Run PROGRAM in a terminal buffer named *terminal*.\n"
 		       "In a remote buffer, run it on its machine, in its directory there,\n"
@@ -1245,4 +1317,8 @@ terminal_init (void)
 		       "Show the terminal and send keys to its program.");
 	lisp_func_new ("term-interrupt", F_term_interrupt, true,
 		       "Interrupt the terminal's program.");
+	lisp_func_new ("shell-show-image", F_shell_show_image, true,
+		       "Show the image FILE in the current terminal buffer, in the lines\n"
+		       "above the cursor, scaled down to fit the window if it is larger.\n"
+		       "It is a picture like those programs show: see `shell'.");
 }

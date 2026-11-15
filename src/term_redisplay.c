@@ -808,6 +808,7 @@ term_redisplay (void)
 	/* Draw the windows. */
 	cur_topline = 0;
 	preview_begin_redisplay ();
+	termimg_begin_frame ();
 	winnode_each_leaf (root_node, draw_leaf, NULL);
 
 	term_redraw_cursor ();

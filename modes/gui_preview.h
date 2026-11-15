@@ -17,13 +17,13 @@
    You should have received a copy of the GNU General Public License
    along with this program; if not, see <https://www.gnu.org/licenses/>.  */
 
-/* Sets preview_backend. */
+/* Sets preview_backend, and termimg_backend for pictures in terminals. */
 void gui_preview_init (SDL_Renderer *renderer);
 void gui_preview_shutdown (void);
 /* The text grid: where cell 0, 0 is, and the size of a cell, in pixels. */
 void gui_preview_set_metrics (int pad, int cell_w, int cell_h, float scale);
-/* Draw the previews placed since the last clear, over the cells of
-   the grid marked ATTR_PICTURE. */
+/* Draw the previews and terminals' pictures placed since the last
+   clear, over the cells of the grid marked ATTR_PICTURE. */
 void gui_preview_draw (const Cell *cells, size_t rows, size_t cols);
 /* The event a worker sends when it has finished something. */
 Uint32 gui_preview_event (void);
