@@ -177,10 +177,15 @@ VTERM_TEST_OBJS = src/vterm-test.o src/vterm.o modes/image_probe.o src/utf8.o sr
 
 DOCS = AUTHORS FAQ NEWS README.md src/dotzile.sample
 
-all: src/xzile src/dotzile.sample
+all: src/xzile src/xzile-orb-tunnel src/dotzile.sample
 
 src/xzile: $(OBJS)
 	$(CC) $(PTHREAD_FLAGS) $(LDFLAGS) -o $@ $(OBJS) $(LIBS)
+
+# The tunnel to Amp Orbs that amp-orb-tunnel-program names: it needs
+# only the C library, and runs the Amp CLI and openssl.
+src/xzile-orb-tunnel: src/orb_tunnel.c
+	$(CC) $(ZILE_CPPFLAGS) $(CPPFLAGS) $(WARN_CFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ src/orb_tunnel.c $(LIBS)
 
 GUI_RENDER_OBJS = modes/image_decode.o modes/pdf_render.o
 
@@ -272,7 +277,7 @@ src/lsp-test: $(LSP_TEST_OBJS)
 src/vterm-test: $(VTERM_TEST_OBJS)
 	$(CC) $(LDFLAGS) -o $@ $(VTERM_TEST_OBJS) $(LIBS)
 
-check: src/xzile src/estr-test src/layout-test src/tui-test modes/preview-test modes/archive-test src/lsp-test src/vterm-test
+check: src/xzile src/xzile-orb-tunnel src/estr-test src/layout-test src/tui-test modes/preview-test modes/archive-test src/lsp-test src/vterm-test
 	src/estr-test
 	src/layout-test
 	src/tui-test
@@ -296,6 +301,7 @@ check-gui: src/xzile-gui
 install: all speech
 	$(INSTALL) -d $(DESTDIR)$(bindir) $(DESTDIR)$(docdir) $(DESTDIR)$(man1dir)
 	$(INSTALL) -m 755 src/xzile $(DESTDIR)$(bindir)/$(PACKAGE)
+	$(INSTALL) -m 755 src/xzile-orb-tunnel $(DESTDIR)$(bindir)/$(PACKAGE)-orb-tunnel
 	$(INSTALL) -m 755 src/xzile-speech $(DESTDIR)$(bindir)/$(PACKAGE)-speech
 	$(INSTALL) -m 644 $(DOCS) $(DESTDIR)$(docdir)
 	$(INSTALL) -m 644 doc/xzile.1 $(DESTDIR)$(man1dir)/$(PACKAGE).1
@@ -331,10 +337,11 @@ uninstall:
 	rm -f $(DESTDIR)$(bindir)/$(PACKAGE) $(DESTDIR)$(man1dir)/$(PACKAGE).1
 	rm -f $(DESTDIR)$(bindir)/$(PACKAGE)-gui $(DESTDIR)$(datarootdir)/applications/$(PACKAGE).desktop
 	rm -f $(DESTDIR)$(bindir)/$(PACKAGE)-html-preview $(DESTDIR)$(bindir)/$(PACKAGE)-speech
+	rm -f $(DESTDIR)$(bindir)/$(PACKAGE)-orb-tunnel
 	rm -rf $(DESTDIR)$(docdir)
 
 clean:
-	rm -f src/*.o src/xzile src/xzile-gui src/xzile-html-preview src/xzile-speech
+	rm -f src/*.o src/xzile src/xzile-gui src/xzile-html-preview src/xzile-speech src/xzile-orb-tunnel
 	rm -f src/estr-test src/layout-test src/tui-test src/lsp-test src/vterm-test
 	rm -f modes/*.o modes/preview-test modes/archive-test
 	rm -f src/mkdotzile src/dotzile.sample

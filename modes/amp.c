@@ -1830,6 +1830,8 @@ init_amp_map (void)
 		{ "+", "amp-tasks-more" },
 		{ "/", "amp-tasks-filter" },
 		{ "w", "amp-tasks-copy-id" },
+		{ "f", "amp-tasks-find-file" },
+		{ "v", "amp-tasks-magit" },
 		{ "n", "amp-tasks-next" },
 		{ "p", "amp-tasks-previous" },
 		{ "q", "quit-window" },
@@ -2292,6 +2294,124 @@ F_amp_tasks_copy_id (long uniarg, Args *args)
 	return true;
 }
 
+/* Where the threads run, by ID: "sandbox" for an Orb, as `amp threads
+   export' says. The list does not say, and a thread stays where it was
+   started. */
+static Map *executors;
+
+/* Whether the thread `id' runs in an Orb, in `*orb'; false, having said
+   why, if Amp cannot tell. */
+static bool
+thread_in_orb (const char *id, bool *orb)
+{
+	if (executors == NULL)
+		executors = map_new ();
+	const char *known = map_get (executors, id);
+	if (known == NULL) {
+		char *amp = find_amp_or_say ();
+		if (amp == NULL)
+			return false;
+		minibuf_write ("Asking Amp where %s runs...", id);
+		const char *argv[] = { amp, "threads", "export", id, NULL };
+		StrBuf out, err;
+		sb_init (&out);
+		sb_init (&err);
+		int st = process_run (argv, NULL, NULL, 0, &out, &err);
+		minibuf_clear ();
+		free (amp);
+		Json *j = st == 0 ? parse_output (out.s, out.len, '{', '}') : NULL;
+		const char *type = json_field (json_get (j, "meta"), "executorType");
+		if (type != NULL) {
+			map_set (executors, id, xstrdup (type));
+			known = map_get (executors, id);
+		} else {
+			char *why = first_line (err.s, err.len);
+			if (why == NULL)
+				why = first_line (out.s, out.len);
+			minibuf_error ("Cannot tell where %s runs: %s", id,
+				       why != NULL ? why : st != 0 ? "amp threads export failed"
+				       : "amp threads export gave no executor type");
+			free (why);
+		}
+		json_free (j);
+		sb_free (&out);
+		sb_free (&err);
+		if (known == NULL)
+			return false;
+	}
+	*orb = strcmp (known, "sandbox") == 0;
+	return true;
+}
+
+/* The thread on point's line, its working directory in `*dir' and its
+   machine in `*r' (NULL for this one, else its Orb); false, having said
+   why, if it has none. */
+static bool
+thread_place (Remote **r, char **dir)
+{
+	Amp *a = check_tasks ();
+	if (a == NULL)
+		return false;
+	const Row *row = row_at (a, buffer_pt (cur_bp));
+	if (row == NULL) {
+		minibuf_error ("No thread on this line");
+		return false;
+	}
+	char *id = xstrdup (row->id);
+	const Listed *l = listed_get (a, id);
+	char *path = l != NULL && l->tree != NULL ? lsp_uri_to_path (l->tree) : NULL;
+	bool orb, ok = thread_in_orb (id, &orb);
+	if (ok && orb) {
+		*r = remote_get (id, NULL, NULL);
+		*dir = path != NULL ? path : xstrdup ("~");
+		path = NULL;
+		ok = *r != NULL;
+		if (!ok)
+			minibuf_error ("%s", remote_last_error ());
+	} else if (ok) {
+		*r = NULL;
+		if (path == NULL || !file_is_dir (path)) {
+			minibuf_error ("%s runs here, but its directory %s is not here", id,
+				       path != NULL ? path : "is not known");
+			ok = false;
+		} else {
+			*dir = path;
+			path = NULL;
+		}
+	}
+	free (path);
+	free (id);
+	return ok;
+}
+
+static bool
+F_amp_tasks_find_file (long uniarg, Args *args)
+{
+	(void) uniarg;
+	(void) args;
+	Remote *r;
+	char *dir;
+	if (!thread_place (&r, &dir))
+		return false;
+	bool ok = r != NULL ? dired_remote (r, dir) : dired (dir);
+	free (dir);
+	return ok;
+}
+
+static bool
+F_amp_tasks_magit (long uniarg, Args *args)
+{
+	(void) uniarg;
+	(void) args;
+	Remote *r;
+	char *dir;
+	if (!thread_place (&r, &dir))
+		return false;
+	bool ok = magit_status_in (r, dir);
+	free (dir);
+	return ok;
+}
+
 void
 amp_mode_init (void)
 {
@@ -2317,6 +2437,9 @@ amp_mode_init (void)
 		       "toggles showing archived threads in the list. `/' shows the threads\n"
 		       "of one space, `g' lists them again, `+' lists more, `w' copies the\n"
 		       "thread ID, `n' and `p' move between threads and spaces and `q' quits.\n"
+		       "`f' lists the thread's working directory and `v' shows the Git\n"
+		       "status there; for a thread in an Orb (an Amp sandbox), that of the\n"
+		       "Orb, its files edited there directly.\n"
 		       "The program run is `amp-program'.");
 	lisp_func_new ("amp-tasks-open", F_amp_tasks_open, true,
 		       "Open the Amp thread on this line in its TUI, in another window, and\n"
@@ -2358,4 +2481,15 @@ amp_mode_init (void)
 	lisp_func_new ("amp-tasks-copy-id", F_amp_tasks_copy_id, true,
 		       "Copy the ID of the Amp thread on this line (or of the current Amp\n"
 		       "terminal buffer) into the kill ring.");
+	lisp_func_new ("amp-tasks-find-file", F_amp_tasks_find_file, true,
+		       "List the working directory of the Amp thread on this line in Dired.\n"
+		       "For a thread in an Orb (an Amp sandbox), that is the directory in the\n"
+		       "Orb, reached through the thread's Amp portal with the Amp CLI's login\n"
+		       "(see `amp-orb-tunnel-program'): its files are read and saved there,\n"
+		       "and buffers follow them as Amp changes them (see\n"
+		       "`global-auto-revert-mode'). For a thread here, the directory here.");
+	lisp_func_new ("amp-tasks-magit", F_amp_tasks_magit, true,
+		       "Show the Git status of the working directory of the Amp thread on\n"
+		       "this line, as `magit-status' does: in its Orb for a thread in one, git\n"
+		       "running there, as for `amp-tasks-find-file'.");
 }

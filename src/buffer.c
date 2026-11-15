@@ -833,6 +833,7 @@ buffer_free (Buffer *bp)
 	free (bp->filename);
 	free (bp->remote_path);
 	free (bp->remote_sum);
+	free (bp->remote_warned);
 	free (bp->dir);
 	free (bp);
 }

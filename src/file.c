@@ -24,6 +24,7 @@
 #include <pwd.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 /*
  * This functions does some corrections and expansions to
@@ -270,6 +271,193 @@ revert_from_disk (Buffer *bp)
 	return true;
 }
 
+/*--------------------------------------------------------------------------
+ * Following files in Orbs.
+ *
+ * A buffer visiting a file in an Amp Orb follows it as one visiting a
+ * local file does, so that what Amp changes there is seen: the files
+ * of each Orb are checked every ORB_CHECK_MS, by one ssh process run
+ * in the background, which gets the new contents of the changed files
+ * of unmodified buffers at once. The answer is acted on between
+ * commands. Other remote files are only checked when saved.
+ *--------------------------------------------------------------------------*/
+
+#define ORB_CHECK_MS 2000
+/* After a check that failed, as when the Orb cannot be reached. */
+#define ORB_RETRY_MS 30000
+#define ORB_MAX_FILES 256
+#define ORB_MAX_ANSWER (256u << 20)
+
+typedef struct OrbWatch OrbWatch;
+struct OrbWatch {
+	OrbWatch *next;
+	Remote *r;
+	Process *proc;		/* The check running, or NULL. */
+	StrBuf out;
+	bool too_big;
+	StrVec paths;		/* The files it checks. */
+	bool done;		/* It has finished, */
+	int status;		/* with this status, not yet acted on. */
+	int64_t next_check;
+};
+
+static OrbWatch *orb_watches;
+
+static Estr *estr_from_strbuf (StrBuf *sb);
+static void revert_to_text (Buffer *bp, Estr *es);
+
+static OrbWatch *
+orb_watch (Remote *r)
+{
+	for (OrbWatch *w = orb_watches; w != NULL; w = w->next)
+		if (w->r == r)
+			return w;
+	OrbWatch *w = xzalloc (sizeof (OrbWatch));
+	w->r = r;
+	sb_init (&w->out);
+	w->next = orb_watches;
+	orb_watches = w;
+	return w;
+}
+
+static void
+orb_check_output (Process *p, const char *data, size_t len, void *owner)
+{
+	(void) p;
+	OrbWatch *w = owner;
+	if (w->out.len + len > ORB_MAX_ANSWER)
+		w->too_big = true;
+	else
+		sb_addn (&w->out, data, len);
+}
+
+static void
+orb_check_exit (Process *p, int status, void *owner)
+{
+	OrbWatch *w = owner;
+	process_free (p);
+	w->proc = NULL;
+	w->done = true;
+	w->status = status;
+}
+
+static bool
+orb_buffer_followed (const Buffer *bp)
+{
+	return remote_is_orb (bp->remote) && bp->remote_path != NULL && bp->dired == NULL;
+}
+
+/* Start checking the files of the Orb `r'. */
+static void
+orb_check_start (OrbWatch *w)
+{
+	const char *paths[ORB_MAX_FILES], *sums[ORB_MAX_FILES];
+	bool want[ORB_MAX_FILES];
+	size_t n = 0;
+	for (Buffer *bp = head_bp; bp != NULL && n < ORB_MAX_FILES; bp = bp->next)
+		if (bp->remote == w->r && orb_buffer_followed (bp)) {
+			paths[n] = bp->remote_path;
+			sums[n] = bp->remote_sum;
+			want[n] = !bp->modified;
+			n++;
+		}
+	if (n == 0)
+		return;
+	StrVec keep = { NULL, 0, 0 };
+	const char **argv = remote_check_argv (w->r, paths, sums, want, n, &keep);
+	sv_clear (&w->paths);
+	for (size_t i = 0; i < n; i++)
+		sv_push (&w->paths, paths[i]);
+	sb_free (&w->out);
+	sb_init (&w->out);
+	w->too_big = false;
+	w->proc = process_start (argv, NULL, NULL, false, 0, 0, NULL, orb_check_output, orb_check_exit, w);
+	if (w->proc != NULL)
+		process_set_background (w->proc);
+	else
+		w->next_check = monotonic_ms () + ORB_RETRY_MS;
+	debug_log ("remote", "checking %zu file%s on %s", n, n == 1 ? "" : "s", remote_label (w->r));
+	free (argv);
+	sv_clear (&keep);
+	free (keep.v);
+}
+
+static Buffer *
+orb_buffer (Remote *r, const char *path)
+{
+	for (Buffer *bp = head_bp; bp != NULL; bp = bp->next)
+		if (bp->remote == r && orb_buffer_followed (bp) && strcmp (bp->remote_path, path) == 0)
+			return bp;
+	return NULL;
+}
+
+/* Act on the answer of a finished check: revert the unmodified
+   buffers whose files changed, and note the modified ones in `*warned'
+   (once for each new version). */
+static void
+orb_check_done (OrbWatch *w, size_t *reverted, Buffer **last, Buffer **warned)
+{
+	w->done = false;
+	size_t n = w->paths.n;
+	RemoteCheck *v = xzalloc ((n + 1) * sizeof (RemoteCheck));
+	bool ok = !w->too_big && WIFEXITED (w->status) && WEXITSTATUS (w->status) == 0 &&
+		remote_check_parse (w->out.s != NULL ? w->out.s : "", w->out.len, n, v);
+	w->next_check = monotonic_ms () + (ok ? ORB_CHECK_MS : ORB_RETRY_MS);
+	if (!ok)
+		debug_log ("remote", "checking files on %s failed (status %d)", remote_label (w->r), w->status);
+	for (size_t i = 0; ok && i < n; i++) {
+		Buffer *bp = orb_buffer (w->r, w->paths.v[i]);
+		RemoteCheck *c = &v[i];
+		if (bp == NULL || c->kind != REMOTE_CHECK_CHANGED)
+			continue;
+		/* Saved or reverted since the check began. */
+		if (bp->remote_sum != NULL && strcmp (bp->remote_sum, c->sum) == 0)
+			continue;
+		if (!bp->modified && c->content != NULL) {
+			StrBuf sb = { c->content, c->content_len, c->content_len };
+			c->content = NULL;
+			Estr *es = estr_from_strbuf (&sb);
+			revert_to_text (bp, es);
+			estr_free (es);
+			undo_free_all (bp);
+			free (bp->remote_sum);
+			bp->remote_sum = c->sum;
+			c->sum = NULL;
+			(*reverted)++;
+			*last = bp;
+			debug_log ("remote", "reverted %s from %s on %s", bp->name, bp->remote_path, remote_label (w->r));
+		} else if (bp->modified && (bp->remote_warned == NULL || strcmp (bp->remote_warned, c->sum) != 0)) {
+			free (bp->remote_warned);
+			bp->remote_warned = xstrdup (c->sum);
+			*warned = bp;
+			debug_log ("remote", "%s changed on %s, but %s has unsaved changes", bp->remote_path,
+				   remote_label (w->r), bp->name);
+		}
+	}
+	remote_checks_free (v, n);
+	sb_free (&w->out);
+	sb_init (&w->out);
+}
+
+/* Follow the files of buffers visiting files in Orbs. */
+static void
+orbs_follow (size_t *reverted, Buffer **last, Buffer **warned)
+{
+	for (OrbWatch *w = orb_watches; w != NULL; w = w->next)
+		if (w->done)
+			orb_check_done (w, reverted, last, warned);
+	int64_t now = monotonic_ms ();
+	for (Buffer *bp = head_bp; bp != NULL; bp = bp->next) {
+		if (!orb_buffer_followed (bp))
+			continue;
+		OrbWatch *w = orb_watch (bp->remote);
+		if (w->proc == NULL && !w->done && now >= w->next_check) {
+			w->next_check = now + ORB_CHECK_MS;
+			orb_check_start (w);
+		}
+	}
+}
+
 /* Bring buffers in line with files changed on disk: revert unmodified
    buffers and warn about modified ones. Checks the current buffer, and
    the others too if `all' or a second has passed since they were last
@@ -307,14 +495,20 @@ buffers_check_disk (bool all)
 			warned = bp;
 		}
 	}
+	Buffer *orb_warned = NULL;
+	if (all)
+		orbs_follow (&reverted, &last, &orb_warned);
 
 	if (warned != NULL)
 		minibuf_error ("%s changed on disk, but the buffer has unsaved changes", warned->name);
+	else if (orb_warned != NULL)
+		minibuf_error ("%s changed on ssh:%s, but the buffer has unsaved changes", orb_warned->name,
+			       remote_label (orb_warned->remote));
 	else if (reverted == 1)
 		minibuf_write ("Reverted buffer `%s' from changed file", last->name);
 	else if (reverted > 1)
 		minibuf_write ("Reverted %zu buffers from changed files", reverted);
-	return warned != NULL || reverted > 0;
+	return warned != NULL || orb_warned != NULL || reverted > 0;
 }
 
 /* Whether the visited file has changed on disk since it was last read
@@ -843,6 +1037,8 @@ save_remote (Buffer *bp)
 			free (bp->remote_sum);
 			bp->remote_sum = sum;
 			sum = NULL;
+			free (bp->remote_warned);
+			bp->remote_warned = NULL;
 			if (backed_up)
 				bp->backup = true;
 			undo_set_unchanged (bp->last_undop);

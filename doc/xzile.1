@@ -61,6 +61,11 @@ a archives or unarchives a thread (in the list or in its terminal
 buffer), u unarchives it, and A toggles showing archived threads.
 TAB, SPC or c folds or unfolds a space, n and p move between threads
 and spaces, C-o shows a thread, / shows one space, g lists them again.
+f lists the thread's working directory in Dired and v shows its Git
+status; for a thread in an Orb (an Amp sandbox), the directory is the
+Orb's, reached as the ssh host named by the thread ID through its Amp
+portal by \fBxzile-orb-tunnel\fR, with the Amp CLI's login, which wakes
+the Orb if it is paused, waiting up to \fBamp-orb-wake-timeout\fR seconds.
 .PP
 \fBspeech-input\fR (C-x C-d) records speech until it is typed again,
 then inserts what was said, in Chinese or English, where point was;

@@ -736,6 +736,9 @@ struct Buffer {
 	char *remote_path;	/* The remote file visited, or NULL. */
 	char *remote_sum;	/* Its checksum when last read or written,
 				   or NULL if it did not exist. */
+	char *remote_warned;	/* The checksum of the file in an Orb the
+				   user was told about, as it differs from
+				   the buffer's unsaved changes; or NULL. */
 
 	Binding *keymap;	/* Buffer-local key bindings, or NULL. */
 	Dired *dired;		/* Directory editor state, or NULL. */
@@ -1347,6 +1350,7 @@ void compile_init (void);
 void magit_free (Buffer *bp);
 bool magit_buffer_is_transient (const Buffer *bp);
 const char *magit_directory (const Buffer *bp);
+bool magit_status_in (Remote *r, const char *dir);
 void magit_init (void);
 
 /* dired.c */
@@ -1380,9 +1384,20 @@ typedef struct {
 	char *link;		/* The target of a symbolic link, or NULL. */
 } RemoteEntry;
 
+/* What remote_check_parse found of a file. */
+enum RemoteCheckKind { REMOTE_CHECK_SAME, REMOTE_CHECK_CHANGED, REMOTE_CHECK_MISSING, REMOTE_CHECK_ERROR };
+typedef struct {
+	enum RemoteCheckKind kind;
+	char *sum;		/* The checksum of a changed file. */
+	char *content;		/* Its contents if they were wanted, or NULL. */
+	size_t content_len;
+} RemoteCheck;
+
 Remote *remote_get (const char *host, const char *user, const char *port);
 Remote *remote_parse (const char *spec);
 const char *remote_label (const Remote *r);
+/* Whether `r' is the Orb of an Amp thread, its host the thread's ID. */
+bool remote_is_orb (const Remote *r);
 Remote *remote_recent (size_t i);
 void remote_config_hosts (StrVec *out);
 const char *remote_last_error (void);
@@ -1403,6 +1418,10 @@ int remote_shell_command (Remote *r, const char *dir, const char *cmd, const cha
 int remote_run (Remote *r, const char *dir, const char *const *argv, const char *input, size_t input_len,
 		StrBuf *out, StrBuf *err, const char *what);
 const char **remote_command_argv (Remote *r, const char *dir, const char *const *argv, StrVec *keep);
+const char **remote_check_argv (Remote *r, const char *const *paths, const char *const *sums, const bool *want,
+				size_t n, StrVec *keep);
+bool remote_check_parse (const char *s, size_t len, size_t n, RemoteCheck *out);
+void remote_checks_free (RemoteCheck *v, size_t n);
 bool remote_terminal_check (Remote *r, const char *dir, char **adir, char **shell);
 const char **remote_terminal_argv (Remote *r, const char *dir, const char *program, StrVec *keep);
 bool remote_same_host (const Remote *r, const char *host);

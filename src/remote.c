@@ -42,7 +42,18 @@
    Operations use the keyboard, the minibuffer and the error state
    below, so they must run on the editor's thread only.
 
-   Machines are interned, and live until exit: buffers point to them. */
+   Machines are interned, and live until exit: buffers point to them.
+
+   A machine whose host is an Amp thread ID (T-UUID) is that thread's
+   Orb, the sandbox Amp runs it in. It is reached as any other, with
+   ssh, but through amp-orb-tunnel-program as ssh's ProxyCommand,
+   which joins ssh to the Orb's SSH server through the thread's Amp
+   portal (see orb_tunnel.c); the login is amp-orb-user's. Everything
+   else (reading, writing with its check, listing, commands, terminals
+   and Git) is as for any machine. Swapping the transport means another
+   tunnel program: it is given the Amp CLI, the thread and the Orb's
+   port, and carries the bytes of that port on its standard input and
+   output. */
 
 #include "xzile.h"
 
@@ -66,6 +77,8 @@ extern char **environ;
 /* Show progress for operations taking longer than this, in ms. */
 #define PROGRESS_DELAY 300
 #define POLL_MS 50
+/* How often to look for what the tunnel to an Orb noted, in ms. */
+#define NOTE_MS 250
 #define MAX_INCLUDE_DEPTH 8
 
 struct Remote {
@@ -78,6 +91,7 @@ struct Remote {
 	char *nodename;		/* Its `uname -n', once a terminal was started. */
 	char *control;		/* Control socket, once a connection was made. */
 	unsigned long used;	/* Order of last successful use; 0 if never. */
+	bool orb;		/* The host is an Amp thread, reached in its Orb. */
 };
 
 static Remote *remotes;
@@ -163,6 +177,18 @@ valid_port (const char *s)
 	return n >= 1 && n <= 65535;
 }
 
+/* Whether `s' is an Amp thread ID: "T-" and a UUID. */
+static bool
+is_thread_id (const char *s)
+{
+	if (strncmp (s, "T-", 2) != 0 || strlen (s) != 38)
+		return false;
+	for (size_t i = 2; s[i] != '\0'; i++)
+		if (i == 10 || i == 15 || i == 20 || i == 25 ? s[i] != '-' : !isxdigit ((unsigned char) s[i]))
+			return false;
+	return true;
+}
+
 static bool
 opt_eq (const char *a, const char *b)
 {
@@ -201,6 +227,7 @@ remote_get (const char *host, const char *user, const char *port)
 	r->host = xstrdup (host);
 	r->user = xstrdup_or_null (user);
 	r->port = xstrdup_or_null (port);
+	r->orb = is_thread_id (host);
 	StrBuf sb;
 	sb_init (&sb);
 	if (user != NULL)
@@ -240,6 +267,12 @@ const char *
 remote_label (const Remote *r)
 {
 	return r->label;
+}
+
+bool
+remote_is_orb (const Remote *r)
+{
+	return r != NULL && r->orb;
 }
 
 /* The `i'th most recently used machine, or NULL. */
@@ -426,6 +459,92 @@ argv_push (const char ***argv, size_t *n, const char *s)
 	(*argv)[(*n)++] = s;
 }
 
+/* The Orb's port that the portal bridges to its SSH server: the Orb
+   image runs websocat there, from a WebSocket to port 22. */
+#define ORB_SSH_PORT "8081"
+
+/* Add `s' to a ProxyCommand, quoted for the shell ssh runs it with,
+   and with ssh's % escapes doubled. */
+static void
+add_proxy_word (StrBuf *sb, const char *s)
+{
+	StrBuf q;
+	sb_init (&q);
+	add_quoted (&q, s);
+	for (const char *c = q.s; *c != '\0'; c++) {
+		if (*c == '%')
+			sb_addc (sb, '%');
+		sb_addc (sb, *c);
+	}
+	sb_free (&q);
+}
+
+/* Whether connections made now leave a paused Orb asleep: those of
+   the checks that buffers follow their files with, which nobody waits
+   for, and which would otherwise keep an Orb awake for good. */
+static bool orb_no_wake;
+
+/* How long a connection may wait for a paused Orb to wake, in s. */
+static long
+orb_wake_seconds (void)
+{
+	long n;
+	const char *v = get_variable ("amp-orb-wake-timeout");
+	if (orb_no_wake || v == NULL || !parse_long (v, &n) || n < 0)
+		n = orb_no_wake ? 0 : 120;
+	return MIN (n, 24L * 60 * 60);
+}
+
+/* The ProxyCommand option reaching the Orb of `r'. */
+static char *
+orb_proxy_option (const Remote *r)
+{
+	StrBuf sb;
+	sb_init (&sb);
+	sb_add (&sb, "ProxyCommand=");
+	char *tunnel = process_find_helper ("amp-orb-tunnel-program");
+	if (tunnel == NULL) {
+		/* ssh then fails saying why, as when the tunnel does. */
+		sb_add (&sb, "sh -c ");
+		add_proxy_word (&sb, "echo 'xzile-orb-tunnel: the Orb tunnel program is not found; "
+				"see amp-orb-tunnel-program' >&2; exit 1");
+		return sb_take (&sb);
+	}
+	const char *name = get_variable ("amp-program");
+	char *amp = NULL;
+	if (name != NULL && *name != '\0' && strcmp (name, "nil") != 0) {
+		char *path = strchr (name, '/') != NULL ? expand_path (name) : xstrdup (name);
+		amp = path != NULL ? process_find_program (path) : NULL;
+		if (amp == NULL)
+			amp = path;
+		else
+			free (path);
+	}
+	add_proxy_word (&sb, tunnel);
+	if (amp != NULL) {
+		sb_add (&sb, " --amp ");
+		add_proxy_word (&sb, amp);
+	}
+	char *wake = xasprintf (" --wake-timeout %ld", orb_wake_seconds ());
+	sb_add (&sb, wake);
+	free (wake);
+	sb_add (&sb, " -- ");
+	add_proxy_word (&sb, r->host);
+	sb_add (&sb, " " ORB_SSH_PORT);
+	/* With ControlPersist, ssh sends the ProxyCommand's error output to
+	   /dev/null, so what the tunnel says goes to a file for
+	   ssh_failed, in the private directory of the control sockets. */
+	if (r->control != NULL) {
+		char *log = xasprintf ("%s.err", r->control);
+		sb_add (&sb, " 2>>");
+		add_proxy_word (&sb, log);
+		free (log);
+	}
+	free (amp);
+	free (tunnel);
+	return sb_take (&sb);
+}
+
 /* The arguments to run ssh to `r', with `extra' options, and `cmd'
    (NULL for none). The strings belong to `keep'. */
 static const char **
@@ -438,7 +557,9 @@ ssh_argv (Remote *r, const char *const *extra, const char *cmd, StrVec *keep)
 	sv_push (keep, "ssh");
 	sv_push (keep, "-o");
 	sv_push (keep, "BatchMode=yes");
-	char *ct = xasprintf ("ConnectTimeout=%ld", t);
+	/* With a ProxyCommand, ConnectTimeout bounds the wait for the SSH
+	   banner, which comes once the Orb has woken. */
+	char *ct = xasprintf ("ConnectTimeout=%ld", r->orb ? t + orb_wake_seconds () : t);
 	sv_push (keep, "-o");
 	sv_push (keep, ct);
 	free (ct);
@@ -453,9 +574,33 @@ ssh_argv (Remote *r, const char *const *extra, const char *cmd, StrVec *keep)
 		sv_push (keep, cfg);
 		free (cfg);
 	}
-	if (r->user != NULL) {
+	if (r->orb) {
+		char *proxy = orb_proxy_option (r);
+		sv_push (keep, "-o");
+		sv_push (keep, proxy);
+		free (proxy);
+		/* The tunnel is authenticated already: TLS to the portal,
+		   which admits only the thread's owner, and which reaches
+		   only that thread's Orb. An Orb's host key is made with it,
+		   so none is kept. */
+		static const char *const orb_opts[] = {
+			"UserKnownHostsFile=/dev/null", "GlobalKnownHostsFile=/dev/null",
+			"StrictHostKeyChecking=no", "CheckHostIP=no", "LogLevel=ERROR", NULL
+		};
+		for (size_t i = 0; orb_opts[i] != NULL; i++) {
+			sv_push (keep, "-o");
+			sv_push (keep, orb_opts[i]);
+		}
+	}
+	const char *user = r->user;
+	if (user == NULL && r->orb) {
+		user = get_variable ("amp-orb-user");
+		if (user != NULL && (*user == '\0' || strcmp (user, "nil") == 0))
+			user = NULL;
+	}
+	if (user != NULL) {
 		sv_push (keep, "-l");
-		sv_push (keep, r->user);
+		sv_push (keep, user);
 	}
 	if (r->port != NULL) {
 		sv_push (keep, "-p");
@@ -473,6 +618,88 @@ ssh_argv (Remote *r, const char *const *extra, const char *cmd, StrVec *keep)
 	return argv;
 }
 
+/* The last non-empty line of `s'. */
+static char *
+last_line (const StrBuf *sb)
+{
+	size_t end = sb->len;
+	while (end > 0 && (sb->s[end - 1] == '\n' || sb->s[end - 1] == '\r' || sb->s[end - 1] == ' '))
+		end--;
+	size_t start = end;
+	while (start > 0 && sb->s[start - 1] != '\n')
+		start--;
+	return xstrndup (sb->s + start, end - start);
+}
+
+/* The last thing the tunnel to the Orb of `r' said (without the
+   "xzile-orb-tunnel: " of xzile-orb-tunnel), or NULL; in `*is_note',
+   whether it is a note of progress rather than an error. */
+static char *
+orb_tunnel_last (const Remote *r, bool *is_note)
+{
+	*is_note = false;
+	if (r->control == NULL)
+		return NULL;
+	char *log = xasprintf ("%s.err", r->control);
+	char *s;
+	size_t len;
+	char *said = NULL;
+	if (read_file (log, &s, &len)) {
+		StrBuf sb = { s, len, len };
+		char *line = last_line (&sb);
+		static const char prefix[] = "xzile-orb-tunnel: ", note[] = "note: ";
+		const char *t = str_has_prefix (line, prefix) ? line + sizeof prefix - 1 : line;
+		if (str_has_prefix (t, note)) {
+			*is_note = true;
+			t += sizeof note - 1;
+		}
+		if (*t != '\0')
+			said = xstrdup (t);
+		free (line);
+		free (s);
+	}
+	free (log);
+	return said;
+}
+
+static void
+orb_tunnel_forget (const Remote *r)
+{
+	if (r->control == NULL)
+		return;
+	char *log = xasprintf ("%s.err", r->control);
+	unlink (log);
+	free (log);
+}
+
+/* The progress the tunnel to the Orb of `r' last noted, or NULL. */
+static char *
+orb_tunnel_note (const Remote *r)
+{
+	bool is_note;
+	char *said = orb_tunnel_last (r, &is_note);
+	if (said != NULL && !is_note) {
+		free (said);
+		said = NULL;
+	}
+	return said;
+}
+
+/* The error the tunnel to the Orb of `r' failed with, or NULL;
+   forgotten once read. */
+static char *
+orb_tunnel_said (Remote *r)
+{
+	bool is_note;
+	char *said = orb_tunnel_last (r, &is_note);
+	if (said != NULL && is_note) {
+		free (said);
+		said = NULL;
+	}
+	orb_tunnel_forget (r);
+	return said;
+}
+
 static bool
 set_nonblock (int fd)
 {
@@ -485,9 +712,13 @@ set_nonblock (int fd)
    checked. Returns false with the error set on failure to run it,
    on timeout and on cancellation. */
 static bool
-run_argv (const char *const *argv, const char *input, size_t input_len, RunResult *res,
-	  const char *what, const char *label, int64_t timeout_ms, bool interactive)
+run_argv (Remote *r, const char *const *argv, const char *input, size_t input_len, RunResult *res,
+	  const char *what, int64_t timeout_ms, bool interactive)
 {
+	const char *label = r->label;
+	/* What the tunnel said was for an earlier connection. */
+	if (r->orb)
+		orb_tunnel_forget (r);
 	sb_init (&res->out);
 	sb_init (&res->err);
 	res->status = -1;
@@ -578,7 +809,8 @@ run_argv (const char *const *argv, const char *input, size_t input_len, RunResul
 	}
 
 	char buf[65536];
-	int64_t exit_time = 0;
+	int64_t exit_time = 0, next_note = start + PROGRESS_DELAY;
+	char *shown_note = NULL;
 	while (!cancelled) {
 		if (!exited) {
 			pid_t w = waitpid (pid, &status, WNOHANG);
@@ -599,6 +831,24 @@ run_argv (const char *const *argv, const char *input, size_t input_len, RunResul
 		if (interactive && !progress && now - start >= PROGRESS_DELAY) {
 			minibuf_write ("%s on ssh:%s... (C-g to cancel)", what, label);
 			progress = true;
+		}
+		/* While the tunnel wakes a paused Orb, say so, and wait for it
+		   as ssh does (see ssh_argv). */
+		if (r->orb && now >= next_note) {
+			next_note = now + NOTE_MS;
+			char *said = orb_tunnel_note (r);
+			if (said != NULL && (shown_note == NULL || strcmp (said, shown_note) != 0)) {
+				debug_log ("remote", "Orb %s: %s", label, said);
+				if (interactive) {
+					minibuf_write ("Orb %s: %s... (C-g to cancel)", label, said);
+					progress = true;
+				}
+				if (shown_note == NULL)
+					deadline = MAX (deadline, now + (timeout_seconds () + orb_wake_seconds ()) * 1000);
+				free (shown_note);
+				shown_note = said;
+			} else
+				free (said);
 		}
 
 		struct pollfd pfd[3];
@@ -675,6 +925,7 @@ run_argv (const char *const *argv, const char *input, size_t input_len, RunResul
 	for (size_t i = typed.n; i > 0; i--)
 		term_ungetkey (typed.v[i - 1]);
 	kv_free (&typed);
+	free (shown_note);
 	if (progress)
 		minibuf_clear ();
 
@@ -704,26 +955,20 @@ spawn_error:
 	return false;
 }
 
-/* The last non-empty line of `s'. */
-static char *
-last_line (const StrBuf *sb)
-{
-	size_t end = sb->len;
-	while (end > 0 && (sb->s[end - 1] == '\n' || sb->s[end - 1] == '\r' || sb->s[end - 1] == ' '))
-		end--;
-	size_t start = end;
-	while (start > 0 && sb->s[start - 1] != '\n')
-		start--;
-	return xstrndup (sb->s + start, end - start);
-}
-
 /* Explain a failure of ssh itself. */
 static void
 ssh_failed (Remote *r, const StrBuf *err)
 {
-	const char *e = err->s;
+	const char *e = err->s != NULL ? err->s : "";
 	const char *l = r->label;
-	if (strstr (e, "Host key verification failed") != NULL || strstr (e, "IDENTIFICATION HAS CHANGED") != NULL ||
+	char *said = r->orb ? orb_tunnel_said (r) : NULL;
+	if (said != NULL) {
+		set_error ("Orb %s: %s", l, said);
+		free (said);
+	} else if (r->orb && strstr (e, "Permission denied") != NULL)
+		set_error ("Orb %s: the login of %s was refused (see amp-orb-user)", l,
+			   r->user != NULL ? r->user : get_variable ("amp-orb-user"));
+	else if (strstr (e, "Host key verification failed") != NULL || strstr (e, "IDENTIFICATION HAS CHANGED") != NULL ||
 	    strstr (e, "No ED25519 host key is known") != NULL || strstr (e, "host key is known") != NULL)
 		set_error ("ssh %s: the host key is unknown or has changed; check it by running `ssh %s' "
 			   "in a terminal, then try again", l, l);
@@ -801,7 +1046,7 @@ run_remote (Remote *r, const char *script, const char *const *args, const char *
 	const char **argv = command_argv (r, cmd, false, &keep);
 	free (cmd);
 	debug_log ("remote", "%s on %s", what, r->label);
-	bool ok = run_argv (argv, input, input_len, res, what, r->label, timeout_ms, interactive);
+	bool ok = run_argv (r, argv, input, input_len, res, what, timeout_ms, interactive);
 	free (argv);
 	sv_clear (&keep);
 	free (keep.v);
@@ -1108,6 +1353,116 @@ remote_write (Remote *r, const char *path, const char *expect, bool backup,
 	}
 	result_free (&res);
 	return ret;
+}
+
+
+/* For each file, given as three arguments (its path, the checksum it
+   had, "-" if it was missing, and whether its new contents are
+   wanted), a line: S if it is the same, M if it is missing, E if it
+   cannot be read, "C SUM" if it changed, or "F SUM" and its new
+   contents, SUM bytes long, which are those of a copy, read once, so
+   that the checksum is theirs. A trailer ends the answer. */
+#define CHECK_SCRIPT \
+	"exec 2>/dev/null; printf \"XZ1\\n\"; " \
+	"while [ $# -ge 3 ]; do f=$1; e=$2; w=$3; shift 3; " \
+	"if [ ! -e \"$f\" ]; then echo M; continue; fi; " \
+	"if [ ! -f \"$f\" ] || [ ! -r \"$f\" ]; then echo E; continue; fi; " \
+	"c=$(cksum < \"$f\" | { read a b r; echo \"$a $b\"; }); " \
+	"if [ \"$c\" = \"$e\" ]; then echo S; continue; fi; " \
+	"if [ \"$w\" != 1 ]; then echo \"C $c\"; continue; fi; " \
+	"t=$(mktemp \"${TMPDIR:-/tmp}/xzile.XXXXXX\") || { echo E; continue; }; " \
+	"cat \"$f\" > \"$t\" || { rm -f \"$t\"; echo E; continue; }; " \
+	"c=$(cksum < \"$t\" | { read a b r; echo \"$a $b\"; }); " \
+	"echo \"F $c\"; cat \"$t\"; rm -f \"$t\"; done; echo XZ2"
+
+/* The arguments to run ssh, as a process of its own, to check whether
+   the `n' files `paths' on `r' still have the checksums `sums'
+   (NULL for a file that was missing), and to get the new contents of
+   those changed for which `want' is true. remote_check_parse reads
+   its output. The strings belong to `keep'. */
+const char **
+remote_check_argv (Remote *r, const char *const *paths, const char *const *sums, const bool *want, size_t n,
+		   StrVec *keep)
+{
+	const char **args = xmalloc ((3 * n + 5) * sizeof (char *));
+	size_t k = 0;
+	args[k++] = "sh";
+	args[k++] = "-c";
+	args[k++] = CHECK_SCRIPT;
+	args[k++] = "xzile";
+	for (size_t i = 0; i < n; i++) {
+		args[k++] = paths[i];
+		args[k++] = sums[i] != NULL ? sums[i] : "-";
+		args[k++] = want[i] ? "1" : "0";
+	}
+	args[k] = NULL;
+	orb_no_wake = true;
+	const char **argv = remote_command_argv (r, "/", args, keep);
+	orb_no_wake = false;
+	free (args);
+	return argv;
+}
+
+/* Read the answer `s' of remote_check_argv's command about `n' files
+   into `out'; false if it is not complete. */
+bool
+remote_check_parse (const char *s, size_t len, size_t n, RemoteCheck *out)
+{
+	StrBuf sb = { (char *) s, len, len };
+	size_t at;
+	for (size_t i = 0; i < n; i++)
+		out[i] = (RemoteCheck) { REMOTE_CHECK_ERROR, NULL, NULL, 0 };
+	if (!find_answer (&sb, &at))
+		return false;
+	for (size_t i = 0; i < n; i++) {
+		const char *nl = memchr (s + at, '\n', len - at);
+		if (nl == NULL)
+			return false;
+		char *line = xstrndup (s + at, (size_t) (nl - (s + at)));
+		at = (size_t) (nl - s) + 1;
+		RemoteCheck *c = &out[i];
+		bool ok = true;
+		if (strcmp (line, "S") == 0)
+			c->kind = REMOTE_CHECK_SAME;
+		else if (strcmp (line, "M") == 0)
+			c->kind = REMOTE_CHECK_MISSING;
+		else if (strcmp (line, "E") == 0)
+			c->kind = REMOTE_CHECK_ERROR;
+		else if ((line[0] == 'C' || line[0] == 'F') && line[1] == ' ' && isdigit ((unsigned char) line[2])) {
+			c->kind = REMOTE_CHECK_CHANGED;
+			c->sum = xstrdup (line + 2);
+			if (line[0] == 'F') {
+				const char *sp = strchr (c->sum, ' ');
+				long size;
+				char *num = sp != NULL ? xstrdup (sp + 1) : NULL;
+				ok = num != NULL && parse_long (num, &size) && size >= 0 && (size_t) size <= len - at;
+				free (num);
+				if (ok) {
+					/* Not xstrndup: the file may hold NULs. */
+					c->content = xmalloc ((size_t) size + 1);
+					memcpy (c->content, s + at, (size_t) size);
+					c->content[size] = '\0';
+					c->content_len = (size_t) size;
+					at += (size_t) size;
+				}
+			}
+		} else
+			ok = false;
+		free (line);
+		if (!ok)
+			return false;
+	}
+	return len - at >= 4 && memcmp (s + at, "XZ2\n", 4) == 0;
+}
+
+void
+remote_checks_free (RemoteCheck *v, size_t n)
+{
+	for (size_t i = 0; i < n; i++) {
+		free (v[i].sum);
+		free (v[i].content);
+	}
+	free (v);
 }
 
 
@@ -1628,12 +1983,17 @@ remote_shutdown (void)
 			StrVec keep = { NULL, 0, 0 };
 			const char **argv = ssh_argv (r, opts, NULL, &keep);
 			RunResult res;
-			run_argv (argv, NULL, 0, &res, "Disconnecting", r->label, 3000, false);
+			run_argv (r, argv, NULL, 0, &res, "Disconnecting", 3000, false);
 			result_free (&res);
 			free (argv);
 			sv_clear (&keep);
 			free (keep.v);
 			unlink (r->control);
+		}
+		if (r->orb) {
+			char *log = xasprintf ("%s.err", r->control);
+			unlink (log);
+			free (log);
 		}
 	}
 	if (control_dir != NULL) {

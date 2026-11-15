@@ -337,6 +337,8 @@ list to see which are working.
 | `g` | `amp-tasks-refresh` | list the threads again |
 | `+` | `amp-tasks-more` | list 100 older threads |
 | `w` | `amp-tasks-copy-id` | copy the thread's ID |
+| `f` | `amp-tasks-find-file` | list the thread's working directory in Dired, in its Orb if it runs in one |
+| `v` | `amp-tasks-magit` | show the Git status of the thread's working directory, in its Orb if it runs in one |
 | `q` | `quit-window` | bury the buffer |
 
 The first nine threads shown are numbered at the right edge, and the
@@ -391,6 +393,52 @@ to the one it came from, so the list shows neither.
 
 `amp top --stream-jsonl` is experimental: a line that is not a
 snapshot is ignored.
+
+#### Threads in an Orb
+
+A thread started in an Orb (an Amp sandbox) works on files there, not
+here. `f` and `v` on such a thread open its working directory in the
+Orb, in Dired or Magit, with nothing to set up: XZile asks `amp
+threads export ID` where the thread runs (once a session), and reaches
+the Orb as an `ssh:` host named by the thread ID, `ssh:T-…:/dir`. Its
+files are opened, edited and saved there directly, and Magit's status,
+diff, stage, unstage and commit run git there, as for any remote file.
+
+The connection goes through the thread's Amp portal with your Amp
+login, as the Amp app's does: ssh runs `xzile-orb-tunnel`
+(`amp-orb-tunnel-program`, built with XZile) as its ProxyCommand, which
+gets a single-use login with `amp portal login-url`, opens a WebSocket
+to the portal of the Orb's port 8081, which the Orb joins to its ssh
+server, and carries ssh over it. It needs `openssl` on PATH. ssh logs in
+as `amp-orb-user` (`user`), with no key or password, as the Orb allows;
+the Orb's host key is not checked, since it changes with each Orb and
+the portal's TLS stands for it. If the login fails, the message says
+what the tunnel was told.
+
+An Orb pauses a few minutes after Amp and you stop using it, and its
+portal then refuses the WebSocket. The tunnel wakes it, as opening the
+portal in a browser does: it waits the 5 seconds the portal ignores
+page loads for after a refused WebSocket, asks for the portal's page,
+and tries the WebSocket again, more slowly each time, until it is let
+in. The echo area says `Orb T-…: the Orb is paused; waking it...`
+meanwhile (`C-g` cancels), and the connection waits up to
+`amp-orb-wake-timeout` (120) seconds for it beyond `remote-timeout`,
+then fails saying that the Orb did not wake. The checks that buffers
+follow their files with never wake an Orb: a paused Orb's files do
+not change, and the checks would keep it awake, and billed, while the
+buffers are open. They start again with the next command that wakes
+it.
+
+While `global-auto-revert-mode` is on, the files of an Orb open in
+buffers are checked every two seconds, in one ssh command, so you see
+what Amp changes: a buffer with no unsaved changes follows its file;
+one with unsaved changes is kept, and a message says once that the file
+changed. Saving it then asks before replacing Amp's version, as for any
+remote file that changed since it was read.
+
+Threads on this machine are unchanged: `f` and `v` open their directory
+here, if it is here.
+
 ### Speech input
 
 `C-x C-d` (`speech-input`) turns speech into text, in `xzile` and the

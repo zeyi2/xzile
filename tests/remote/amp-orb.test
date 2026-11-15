@@ -1,0 +1,483 @@
+#!/bin/sh
+# Amp mode: working in the Orb of a thread, through a stand-in tunnel
+#
+# Copyright (c) 2026 Zeyi2 <zeyi2@nekoarch.cc>
+#
+# This file is part of XZile.
+#
+# XZile is free software; you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 3, or (at your option)
+# any later version.
+#
+# XZile is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, see <https://www.gnu.org/licenses/>.
+
+# Run by run-tests.sh with XZILE, XZ_FIXTURE (the SSH server's
+# directory) and XZ_REMOTE_HOME set. amp-program is a shell script
+# standing in for the Amp CLI; amp-orb-tunnel-program is one standing
+# in for xzile-orb-tunnel, which runs the fixture's sshd on its
+# standard input and output (sshd -i), as the Orb's SSH server would be
+# reached through its portal. The Orb's files are those of
+# $XZ_REMOTE_HOME/orbrepo. Prints why on failure.
+
+set -u
+
+fx=$XZ_FIXTURE
+rhome=$XZ_REMOTE_HOME
+orb=T-11111111-2222-3333-4444-555555555555
+sshd=
+for c in "$(command -v sshd 2>/dev/null)" /usr/sbin/sshd /usr/local/sbin/sshd /sbin/sshd; do
+	if [ -n "$c" ] && [ -x "$c" ]; then
+		sshd=$c
+		break
+	fi
+done
+[ -n "$sshd" ] || exit 0
+command -v git >/dev/null 2>&1 || exit 0
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/xzile-amp-orb.XXXXXX") || exit 1
+trap 'rm -rf "$work" "$rhome/orbrepo"' EXIT
+H=$work/home
+mkdir "$H" "$work/bin" "$work/local"
+FAKE_AMP_DIR=$work
+FAKE_AMP_LOG=$work/log
+FAKE_SSHD=$sshd
+export FAKE_AMP_DIR FAKE_AMP_LOG FAKE_SSHD XZ_FIXTURE
+log=$work/debug.log
+
+fail () {
+	printf '%s\n' "$*"
+	[ -f "$work/log" ] && { echo "--- amp log:"; cat "$work/log"; }
+	[ -f "$log" ] && { echo "--- debug log:"; tail -n 40 "$log"; }
+	exit 1
+}
+
+# A repository in the Orb, and one here for the thread run here.
+rm -rf "$rhome/orbrepo"
+mkdir "$rhome/orbrepo"
+for d in "$rhome/orbrepo" "$work/local"; do
+	(cd "$d" && git init -q -b main && git config user.name T && git config user.email t@t &&
+		git config commit.gpgsign false && printf 'one\n' > a.txt && git add a.txt && git commit -qm init &&
+		printf 'two\n' >> a.txt) || fail "cannot make a repository in $d"
+done
+(cd "$rhome/orbrepo" && printf 'new\n' > c.txt && git add c.txt && printf 'u\n' > 'u v.txt') ||
+	fail "cannot change the repository in the Orb"
+
+cat > "$work/bin/amp" <<SH
+#!/bin/sh
+log=\$FAKE_AMP_LOG
+case "\$1 \$2" in
+"threads list")
+	echo '[{"id":"$orb","title":"Orb work","updated":"2026-01-02T00:00:00.000Z","tree":"file://$rhome/orbrepo","messageCount":3},{"id":"T-aaa1","title":"Local work","updated":"2026-01-01T00:00:00.000Z","tree":"file://$work/local","messageCount":3}]'
+	;;
+"top --stream-jsonl")
+	echo '{"updatedAt":"2026-01-02T00:00:00.000Z","threads":[],"reconnecting":false}'
+	exec sleep 600
+	;;
+"threads export")
+	echo "export \$3" >> "\$log"
+	case \$3 in
+	$orb) echo '{"id":"$orb","meta":{"executorType":"sandbox"},"messages":[]}' ;;
+	T-aaa1) echo '{"id":"T-aaa1","meta":{"executorType":"local-client"},"messages":[]}' ;;
+	*) echo "Error: no such thread" >&2; exit 1 ;;
+	esac
+	;;
+"threads continue")
+	echo "continue \$3 dir=\$(pwd)" >> "\$log"
+	read -r line
+	;;
+"portal login-url")
+	echo "login-url \$3" >> "\$log"
+	echo "\${3}__amp_auth/headless?token=t1"
+	echo "Single-use; expires soon."
+	;;
+*)
+	echo "fake amp: unknown command: \$*" >&2
+	exit 2
+	;;
+esac
+SH
+cat > "$work/bin/tunnel" <<'SH'
+#!/bin/sh
+echo "tunnel $*" >> "$FAKE_AMP_LOG"
+if [ -f "$FAKE_AMP_DIR/tunnel-fails" ]; then
+	echo "xzile-orb-tunnel: the portal of the Orb refused the connection (HTTP/1.1 502 Bad Gateway); is the Orb running?" >&2
+	exit 1
+fi
+exec "$FAKE_SSHD" -i -f "$XZ_FIXTURE/sshd_config" -E "$FAKE_AMP_DIR/sshd.log"
+SH
+chmod +x "$work/bin/amp" "$work/bin/tunnel"
+
+# A stand-in for `openssl s_client' to the Orb's portal, for the real
+# xzile-orb-tunnel: one HTTP exchange on standard input and output,
+# without TLS. The login URL sets the cookie; while $FAKE_AMP_DIR/paused
+# exists the Orb is paused, and a WebSocket gets the portal's 502. A
+# page load wakes it, unless it comes within 5 seconds of a refused
+# WebSocket, as the portal ignores those; it is up wake-ms later, and
+# never without wake-ms. Once up, the WebSocket carries the fixture's
+# sshd -i, until the Orb pauses again.
+mkdir "$work/pbin"
+cat > "$work/pbin/openssl" <<'PY'
+#!/usr/bin/env python3
+import base64, hashlib, os, select, subprocess, sys, time
+
+d = os.environ["FAKE_AMP_DIR"]
+
+
+def now():
+    return int(time.time() * 1000)
+
+
+def log(s):
+    with open(os.environ["FAKE_AMP_LOG"], "a") as f:
+        f.write("portal %s\n" % s)
+
+
+def path(n):
+    return os.path.join(d, n)
+
+
+def readf(n):
+    try:
+        with open(path(n)) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def out(fd, b):
+    while b:
+        b = b[os.write(fd, b):]
+
+
+buf = b""
+while b"\r\n\r\n" not in buf:
+    c = os.read(0, 4096)
+    if not c:
+        sys.exit(0)
+    buf += c
+head, rest = buf.split(b"\r\n\r\n", 1)
+lines = head.decode().split("\r\n")
+target = lines[0].split()[1]
+hdr = {}
+for l in lines[1:]:
+    k, _, v = l.partition(":")
+    hdr[k.strip().lower()] = v.strip()
+if target.startswith("/__amp_auth/headless"):
+    log("login")
+    out(1, b"HTTP/1.1 302 Found\r\nLocation: /\r\nSet-Cookie: __Host-amp_portal_auth_v2=good; Path=/; Secure\r\n"
+        b"Content-Length: 0\r\n\r\n")
+    sys.exit(0)
+if "__Host-amp_portal_auth_v2=good" not in hdr.get("cookie", ""):
+    out(1, b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+    sys.exit(0)
+ws = hdr.get("upgrade", "").lower() == "websocket"
+paused = os.path.exists(path("paused"))
+since, wake_ms = readf("waking"), readf("wake-ms")
+if paused and since is not None and wake_ms is not None and now() - int(since) >= int(wake_ms):
+    os.unlink(path("paused"))
+    os.unlink(path("waking"))
+    paused = False
+if paused and ws:
+    log("ws refused")
+    with open(path("ws-failed"), "w") as f:
+        f.write(str(now()))
+    out(1, b"HTTP/1.1 502 Bad Gateway\r\nx-amp-portal-error: sandbox-not-found\r\nContent-Length: 0\r\n\r\n")
+    sys.exit(0)
+if not ws:
+    failed = readf("ws-failed")
+    if paused and failed is not None and now() - int(failed) < 5000:
+        log("page too soon")
+    elif paused:
+        log("page wakes")
+        if since is None:
+            with open(path("waking"), "w") as f:
+                f.write(str(now()))
+    else:
+        log("page")
+    out(1, b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\n\r\nhello")
+    sys.exit(0)
+
+log("ws")
+acc = base64.b64encode(hashlib.sha1((hdr["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC11A85").encode()).digest())
+out(1, b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
+    + acc + b"\r\n\r\n")
+p = subprocess.Popen([os.environ["FAKE_SSHD"], "-i", "-f", os.environ["XZ_FIXTURE"] + "/sshd_config",
+                      "-E", path("sshd.log")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+pin, pout = p.stdin.fileno(), p.stdout.fileno()
+
+
+def frame(op, data):
+    n = len(data)
+    h = bytes([0x80 | op])
+    if n < 126:
+        h += bytes([n])
+    elif n < 65536:
+        h += bytes([126]) + n.to_bytes(2, "big")
+    else:
+        h += bytes([127]) + n.to_bytes(8, "big")
+    return h + data
+
+
+inb = rest
+stdin_open = True
+
+
+def take():
+    global inb, stdin_open
+    while len(inb) >= 2:
+        op, masked, n, h = inb[0] & 15, inb[1] & 0x80, inb[1] & 127, 2
+        if n == 126:
+            if len(inb) < 4:
+                return
+            n, h = int.from_bytes(inb[2:4], "big"), 4
+        elif n == 127:
+            if len(inb) < 10:
+                return
+            n, h = int.from_bytes(inb[2:10], "big"), 10
+        m = inb[h:h + 4] if masked else b"\0\0\0\0"
+        h += 4 if masked else 0
+        if len(inb) < h + n:
+            return
+        data = bytes(b ^ m[i & 3] for i, b in enumerate(inb[h:h + n]))
+        inb = inb[h + n:]
+        if op in (0, 1, 2) and stdin_open:
+            out(pin, data)
+        elif op == 8:
+            out(1, frame(8, data[:2]))
+            if stdin_open:
+                p.stdin.close()
+                stdin_open = False
+
+
+take()
+while not os.path.exists(path("paused")):
+    r, _, _ = select.select([0, pout], [], [], 0.2)
+    if 0 in r:
+        c = os.read(0, 65536)
+        if not c:
+            break
+        inb += c
+        take()
+    if pout in r:
+        c = os.read(pout, 65536)
+        if not c:
+            break
+        out(1, frame(2, c))
+p.kill()
+PY
+chmod +x "$work/pbin/openssl"
+
+# The Orb's host key is not checked (the tunnel is trusted), and the
+# login is amp-orb-user's, with the fixture's key.
+{
+	cat "$fx/ssh_config"
+	printf 'Host T-*\n  IdentityFile %s/userkey\n  IdentitiesOnly yes\n' "$fx"
+} > "$work/ssh_config"
+
+# Run the editor in $work on the Lisp `$1', then quit. The tunnel is
+# $tunnel, and the programs found first those in $path_first.
+tunnel=$work/bin/tunnel
+path_first=$work/bin
+edit () {
+	rm -f "$work/log" "$work/out" "$log"
+	printf '(setq amp-program "%s")
+(setq amp-orb-tunnel-program "%s")
+(setq amp-orb-user "%s")
+(setq ssh-config-file "%s")
+%s
+(execute-kbd-macro "\\C-x\\C-cyes\\r")\n' "$work/bin/amp" "$tunnel" "$(id -un)" "$work/ssh_config" "$1" > "$work/keys.el"
+	errors=$(cd "$work" && HOME=$H XZILE_DEBUG=remote XZILE_DEBUG_LOG=$log PATH=$path_first:$PATH \
+		"$XZILE" --no-init-file --load "$work/keys.el" </dev/null 2>&1 >/dev/null)
+	[ $? -eq 0 ] || fail "$1: exit status: $errors"
+	[ -z "$errors" ] || fail "$1: output on stderr: $errors"
+	touch "$work/out" "$work/log" "$log"
+}
+
+# Lisp adding the current buffer to $work/out, then a line `--', and
+# coming back to the buffer $1 (*Amp Tasks* by default).
+dump () {
+	printf '(mark-whole-buffer)
+(copy-region-as-kill (point) (mark))
+(find-file "%s")
+(goto-char (point-max))
+(yank)
+(insert "--")
+(newline)
+(save-buffer)
+(switch-to-buffer "%s")' "$work/out" "${1:-*Amp Tasks*}"
+}
+
+# Lisp putting point on the thread titled $1 in *Amp Tasks*.
+on () {
+	printf '(switch-to-buffer "*Amp Tasks*")
+(goto-char (point-min))
+(search-forward "%s")' "$1"
+}
+
+# Lisp letting the buffers follow their files in the Orb: commands
+# start a check (at most once a second), and act on its answer.
+follow='(sit-for 1.2)
+(execute-kbd-macro "\C-l")
+(sit-for 2.5)
+(execute-kbd-macro "\C-l")'
+
+# The part `$1' (from 1) of $work/out.
+part () {
+	awk -v n="$1" 'BEGIN { k = 1 } /^--$/ { k++; next } k == n' "$work/out"
+}
+
+# 1. f on a thread in an Orb lists its directory there, through the
+# tunnel, given the Amp CLI, the thread and the Orb's port; v shows
+# its Git status there. Amp is asked once where the thread runs.
+edit "(amp-tasks)
+(sit-for 1.5)
+$(on 'Orb work')
+(execute-kbd-macro \"f\")
+$(dump "*Amp Tasks*")
+$(on 'Orb work')
+(execute-kbd-macro \"v\")
+$(dump)"
+part 1 | sed -n 1p | grep -q "^  ssh:$orb:$rhome/orbrepo/:\$" || fail "step 1: dired: $(cat "$work/out")"
+part 1 | grep -q ' a\.txt$' || fail "step 1: dired: $(cat "$work/out")"
+part 2 | grep -q '^modified   a\.txt$' || fail "step 1: magit: $(cat "$work/out")"
+part 2 | grep -q '^new file   c\.txt$' || fail "step 1: magit: $(cat "$work/out")"
+part 2 | grep -q 'u v\.txt$' || fail "step 1: magit: $(cat "$work/out")"
+rm -f "$rhome/orbrepo/u v.txt"
+[ "$(grep -c "^export $orb\$" "$work/log")" -eq 1 ] || fail "step 1: amp was asked: $(cat "$work/log")"
+grep -q "^tunnel --amp $work/bin/amp --wake-timeout 120 -- $orb 8081\$" "$work/log" || fail "step 1: tunnel: $(cat "$work/log")"
+grep -q "git status on $orb: exit status 0" "$log" || fail "step 1: git did not run in the Orb"
+
+# 2. From the status there, s stages a.txt and c c commits it, by git
+# in the Orb.
+edit "(amp-tasks)
+(sit-for 1.5)
+$(on 'Orb work')
+(amp-tasks-magit)
+(execute-kbd-macro \"\\M-<\\C-smodified   a.txt\\rs\")
+(execute-kbd-macro \"cc\\C-a\\C-kfrom the orb\\C-c\\C-c\")"
+[ "$(git -C "$rhome/orbrepo" log -1 --format=%s)" = "from the orb" ] &&
+	[ -z "$(git -C "$rhome/orbrepo" status --porcelain)" ] ||
+	fail "step 2: $(git -C "$rhome/orbrepo" log --oneline; git -C "$rhome/orbrepo" status --short)"
+printf 'one\ntwo\n' > "$rhome/orbrepo/b.txt"
+
+# 3. A buffer visiting a file in the Orb follows what Amp writes there
+# while it has no unsaved changes. With some, it is left alone, and
+# said once to differ; saving then asks first: no keeps Amp's file,
+# yes writes over it.
+edit "(amp-tasks)
+(sit-for 1.5)
+$(on 'Orb work')
+(amp-tasks-find-file)
+(execute-kbd-macro \"\\M-<\\C-s b.txt\\r\\r\")
+(shell-command \"printf 'Amp wrote this\\n' > $rhome/orbrepo/b.txt\")
+$follow
+$(dump b.txt)
+(execute-kbd-macro \"\\M->my edit\\r\")
+(shell-command \"printf 'Amp again\\n' > $rhome/orbrepo/b.txt\")
+$follow
+$follow
+$(dump b.txt)
+(execute-kbd-macro \"\\C-x\\C-sno\\r\")
+(shell-command \"cat $rhome/orbrepo/b.txt >> $work/out; echo -- >> $work/out\")
+(execute-kbd-macro \"\\C-x\\C-syes\\r\")"
+[ "$(part 1)" = "Amp wrote this" ] || fail "step 3: not followed: $(cat "$work/out")"
+[ "$(part 2)" = "Amp wrote this
+my edit" ] || fail "step 3: edit lost: $(cat "$work/out")"
+[ "$(part 3)" = "Amp again" ] || fail "step 3: saved without asking: $(cat "$work/out")"
+[ "$(cat "$rhome/orbrepo/b.txt")" = "Amp wrote this
+my edit" ] || fail "step 3: not saved: $(cat "$rhome/orbrepo/b.txt")"
+[ "$(grep -c "changed on $orb, but b.txt has unsaved changes" "$log")" -eq 1 ] ||
+	fail "step 3: not said once"
+
+# 4. A thread run here has its directory and repository here, as
+# before: no tunnel, and RET opens Amp in that directory.
+edit "(amp-tasks)
+(sit-for 1.5)
+$(on 'Local work')
+(execute-kbd-macro \"f\")
+$(dump "*Amp Tasks*")
+$(on 'Local work')
+(execute-kbd-macro \"v\")
+$(dump)
+$(on 'Local work')
+(execute-kbd-macro \"\\r\")
+(sit-for 1)
+(execute-kbd-macro \"\\r\")
+(sit-for 0.5)"
+part 1 | sed -n 1p | grep -q "^  $work/local/:\$" || fail "step 4: dired: $(cat "$work/out")"
+part 2 | grep -q '^modified   a\.txt$' || fail "step 4: magit: $(cat "$work/out")"
+grep -q '^tunnel' "$work/log" && fail "step 4: tunnel: $(cat "$work/log")"
+grep -q "^continue T-aaa1 dir=$work/local\$" "$work/log" || fail "step 4: RET: $(cat "$work/log")"
+
+# 5. Why the Orb cannot be reached is said, from the tunnel.
+touch "$work/tunnel-fails"
+edit "(amp-tasks)
+(sit-for 1.5)
+$(on 'Orb work')
+(execute-kbd-macro \"f\")"
+rm -f "$work/tunnel-fails"
+grep -q "error: Orb $orb: the portal of the Orb refused the connection (HTTP/1.1 502 Bad Gateway); is the Orb running?" "$log" ||
+	fail "step 5: not said"
+
+# The real tunnel, through the stand-in portal.
+tunnel=$(dirname "$XZILE")/xzile-orb-tunnel
+path_first=$work/pbin:$work/bin
+[ -x "$tunnel" ] && command -v python3 >/dev/null 2>&1 || exit 0
+
+# 6. A paused Orb is woken, and connected to once it is up, longer than
+# remote-timeout allows for a connection; what happens is said.
+touch "$work/paused"
+echo 1500 > "$work/wake-ms"
+edit "(setq remote-timeout \"3\")
+(amp-tasks)
+(sit-for 1.5)
+$(on 'Orb work')
+(execute-kbd-macro \"f\")
+$(dump "*Amp Tasks*")"
+part 1 | sed -n 1p | grep -q "^  ssh:$orb:$rhome/orbrepo/:\$" || fail "step 6: dired: $(cat "$work/out")"
+[ ! -e "$work/paused" ] || fail "step 6: not woken: $(cat "$work/log")"
+[ "$(grep '^portal' "$work/log" | uniq | sed -n '1,3p;$p' | tr '\n' ' ')" = "portal login portal ws refused portal page wakes portal ws " ] ||
+	fail "step 6: portal: $(cat "$work/log")"
+grep -q "Orb $orb: the Orb is paused; waking it" "$log" || fail "step 6: not said"
+
+# 7. An Orb that does not wake within amp-orb-wake-timeout is given up
+# on, saying so.
+touch "$work/paused"
+rm -f "$work/wake-ms" "$work/waking"
+edit "(setq amp-orb-wake-timeout \"8\")
+(amp-tasks)
+(sit-for 1.5)
+$(on 'Orb work')
+(execute-kbd-macro \"f\")"
+grep -q "error: Orb $orb: the Orb did not wake within 8 seconds (HTTP/1.1 502 Bad Gateway); is its thread archived?" "$log" ||
+	fail "step 7: not said: $(grep -i 'error\|orb' "$log" | tail -5)"
+grep -q '^portal page wakes$' "$work/log" || fail "step 7: not asked to wake: $(cat "$work/log")"
+grep -q '^portal page too soon$' "$work/log" && fail "step 7: asked too soon: $(cat "$work/log")"
+
+# 8. When the Orb pauses under a buffer following its file, the checks
+# leave it paused; saving the buffer wakes it.
+rm -f "$work/paused" "$work/waking"
+echo 500 > "$work/wake-ms"
+edit "(amp-tasks)
+(sit-for 1.5)
+$(on 'Orb work')
+(amp-tasks-find-file)
+(execute-kbd-macro \"\\M-<\\C-s b.txt\\r\\r\")
+(shell-command \"touch $work/paused; echo paused >> $work/log\")
+$follow
+$follow
+(execute-kbd-macro \"\\M->woken\\r\\C-x\\C-s\")"
+sed -n '/^paused$/,$p' "$work/log" | grep -q '^portal ws refused$' || fail "step 8: not checked: $(cat "$work/log")"
+[ "$(sed -n '/^paused$/,/^portal page/p' "$work/log" | grep -c '^login-url')" -ge 2 ] ||
+	fail "step 8: not checked, then saved: $(cat "$work/log")"
+sed -n '/^paused$/,$p' "$work/log" | grep '^portal page' | head -1 | grep -q '^portal page wakes$' ||
+	fail "step 8: woken by a check, or not by saving: $(cat "$work/log")"
+[ "$(tail -n 1 "$rhome/orbrepo/b.txt")" = woken ] || fail "step 8: not saved: $(cat "$rhome/orbrepo/b.txt")"
+exit 0

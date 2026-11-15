@@ -86,6 +86,17 @@ GNU Zile NEWS                                         -*- outline -*-
   C-o shows a thread without leaving the list, / shows one space, g
   lists the threads again, + lists more and w copies the ID. Titles
   are cut short in a narrow window. amp-program names the Amp CLI.
+  Amp tasks in an Orb: f and v on a thread list its working
+  directory in Dired and show its Git status in Magit. For a thread in
+  an Orb (an Amp sandbox), these are the Orb's, an ssh: host named by
+  the thread ID, reached through the thread's Amp portal with the Amp
+  CLI's login by xzile-orb-tunnel (amp-orb-tunnel-program), so its
+  files are edited, and git run, there; buffers of its files follow
+  Amp's changes while global-auto-revert-mode is on, and say so once
+  if they have unsaved changes. A paused Orb is woken through its
+  portal when a command connects to it, waiting for it up to
+  amp-orb-wake-timeout seconds and saying so; the checks that buffers
+  follow their files with do not wake it.
   Dired, a directory editor as in Emacs. Open it with C-x d (dired),
   C-x C-j (dired-jump), or by visiting a directory. In a Dired buffer:
 

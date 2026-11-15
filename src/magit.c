@@ -1903,6 +1903,19 @@ F_magit_status (long uniarg, Args *args)
 	return ok;
 }
 
+/* Show the status of the repository containing `dir' (absolute, or
+   from `~'), on `r' unless it is NULL. */
+bool
+magit_status_in (Remote *r, const char *dir)
+{
+	Repo repo;
+	if (!find_repo (r, dir, &repo))
+		return false;
+	bool ok = show_magit_buffer ("magit", &repo, MAGIT_STATUS, NULL);
+	repo_clear (&repo);
+	return ok;
+}
+
 static bool
 F_magit_refresh (long uniarg, Args *args)
 {
