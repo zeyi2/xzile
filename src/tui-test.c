@@ -46,6 +46,7 @@ static int failures;
 static TerminalCapabilities caps = { true, true, true, true, 256, true, false };
 static size_t mouse_y, mouse_x;
 static Keystroke pushed;
+static bool blend_faces;	/* The muted and key faces have colours. */
 
 const TerminalCapabilities *
 term_get_capabilities (void)
@@ -66,6 +67,17 @@ resolve_terminal_style (const char *face_name, TerminalStyle *style)
 	if (strcmp (face_name, FACE_TUI_SCROLLBAR_THUMB) == 0) {
 		style->has_foreground = true;
 		style->foreground = 245;
+		return true;
+	}
+	if (blend_faces && strcmp (face_name, FACE_TUI_MUTED) == 0) {
+		style->has_foreground = true;
+		style->foreground = VCOLOR_RGB (0, 0, 0);
+		return true;
+	}
+	if (blend_faces && strcmp (face_name, FACE_TUI_KEY) == 0) {
+		style->has_foreground = true;
+		style->foreground = 15;	/* White, in the palette. */
+		style->bold = true;
 		return true;
 	}
 	return false;
@@ -443,6 +455,42 @@ test_regions (void)
 	CHECK (pushed == KBD_RET, "clicking the hint pushed %u", pushed);
 }
 
+/*--------------------------------------------------------------------------
+ * Blending and dimming.
+ *--------------------------------------------------------------------------*/
+
+static void
+test_blend (void)
+{
+	blend_faces = true;
+	frame (2, 10);
+	const Cell *c = scr_cells;
+	tui_put_blend (0, 0, 1, "a", FACE_TUI_MUTED, FACE_TUI_KEY, 0, 0);
+	CHECK (c[0].attr.fg == VCOLOR_RGB (0, 0, 0) && !(c[0].attr.flags & ATTR_BOLD), "the start is the first face");
+	tui_put_blend (0, 1, 1, "b", FACE_TUI_MUTED, FACE_TUI_KEY, 1, 0);
+	CHECK (c[1].attr.fg == 15 && (c[1].attr.flags & ATTR_BOLD), "the end is the second face");
+	/* Halfway between black and the palette's white, in the style of
+	   the nearer face. */
+	tui_put_blend (0, 2, 1, "c", FACE_TUI_MUTED, FACE_TUI_KEY, 0.25, 0);
+	CHECK (c[2].attr.fg == VCOLOR_RGB (64, 64, 64) && !(c[2].attr.flags & ATTR_BOLD),
+	       "a quarter of the way is %x", (unsigned) c[2].attr.fg);
+	tui_put_blend (0, 3, 1, "d", FACE_TUI_MUTED, FACE_TUI_KEY, 0.75, 0);
+	CHECK (c[3].attr.fg == VCOLOR_RGB (191, 191, 191) && (c[3].attr.flags & ATTR_BOLD),
+	       "three quarters of the way is %x", (unsigned) c[3].attr.fg);
+	CHECK (strcmp (row_text (0), "abcd      ") == 0, "blended text is \"%s\"", row_text (0));
+
+	/* Without colours, the nearer face is drawn. */
+	caps.has_colors = false;
+	tui_put_blend (0, 4, 1, "e", FACE_TUI_MUTED, FACE_TUI_KEY, 0.75, 0);
+	CHECK (c[4].attr.flags & ATTR_BOLD, "without colours, three quarters of the way is not the second face");
+	caps.has_colors = true;
+	blend_faces = false;
+
+	tui_dim ((TuiRect) { 8, 1, 5, 3 });
+	CHECK ((c[scr_cols + 8].attr.flags & ATTR_DIM) && (c[scr_cols + 9].attr.flags & ATTR_DIM) &&
+	       !(c[scr_cols + 7].attr.flags & ATTR_DIM) && !(c[9].attr.flags & ATTR_DIM), "dimmed the wrong cells");
+}
+
 int
 main (void)
 {
@@ -453,6 +501,7 @@ main (void)
 	test_scroll_thumb ();
 	test_scrollbar_paint_and_mouse ();
 	test_regions ();
+	test_blend ();
 	if (failures > 0) {
 		fprintf (stderr, "%d toolkit test(s) failed\n", failures);
 		return 1;

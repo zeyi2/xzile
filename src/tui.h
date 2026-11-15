@@ -233,8 +233,15 @@ void tui_paint_scrollbar (int y, int x, int h, const TuiScroll *s, TuiKey key, T
    returns the columns used. The face's missing colours are those of
    the panel or fill being drawn in. */
 int tui_put (int y, int x, int w, const char *text, const char *face, unsigned flags);
+/* Likewise, in a colour `t' (0 to 1) of the way from the foreground of
+   `from' to that of `to', for a change of colour drawn over a few
+   frames; the rest of the style is that of the nearer face. */
+int tui_put_blend (int y, int x, int w, const char *text, const char *from, const char *to, double t,
+		   unsigned flags);
 /* Fill cells with spaces in `face'. */
 void tui_clear (TuiRect r, const char *face);
+/* Dim what is drawn in `r', as behind a dialog. */
+void tui_dim (TuiRect r);
 /* Record a region over `r'. */
 void tui_region (TuiRect r, const TuiRegionSpec *spec);
 

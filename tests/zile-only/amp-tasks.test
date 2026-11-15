@@ -37,8 +37,9 @@ fail () {
 	exit 1
 }
 
-# What `amp threads list --json', `amp top --stream-jsonl' and `amp
-# threads continue' print. $work/total threads are listed (5 if it is
+# What `amp threads list --json', `amp top --stream-jsonl', `amp
+# threads continue', the projects commands, Amp's TUI and execute mode
+# print. Only $work/alpha is in a project. $work/total threads are listed (5 if it is
 # missing); top waits a second first if $work/top-slow exists, and
 # gives a second snapshot 3 seconds after the first if $work/top-more
 # exists; the TUI exits on RET.
@@ -95,6 +96,31 @@ case "$1 $2" in
 	if [ -t 0 ] && [ -t 1 ]; then tty=yes; else tty=no; fi
 	echo "continue $3 tty=$tty dir=$(pwd)" >> "$log"
 	printf 'Amp TUI for %s\n' "$3"
+	read -r line
+	;;
+"projects list")
+	echo "projects list $3" >> "$log"
+	echo '[{"id":"p1","name":"alpha","namespace":"zeyi2","description":"The alpha project","archived":false},{"id":"p2","name":"beta","namespace":"zeyi2","archived":true}]'
+	;;
+"projects status")
+	if [ "$(pwd)" = "$FAKE_AMP_DIR/alpha" ]; then
+		echo '{"status":"matched","project":{"name":"alpha","namespace":"zeyi2"}}'
+	else
+		echo '{"status":"unmatched","project":null}'
+	fi
+	;;
+"projects snapshots")
+	echo "snapshots $4" >> "$log"
+	echo '[{"environmentResource":"a1.small"}]'
+	;;
+--execute=*)
+	echo "orb $* dir=$(pwd)" >> "$log"
+	echo "Thread: https://ampcode.com/threads/T-orb1"
+	;;
+"--mode "*)
+	if [ -t 0 ] && [ -t 1 ]; then tty=yes; else tty=no; fi
+	echo "tui $* tty=$tty dir=$(pwd)" >> "$log"
+	printf 'Amp TUI in mode %s\n' "$2"
 	read -r line
 	;;
 *)
@@ -193,7 +219,7 @@ edit "(amp-tasks)
 $(dump)"
 head -n 1 "$work/out" | grep -q '^  Amp tasks: 6 threads, 2 working, 1 idle (live)$' ||
 	fail "step 1: header: $(cat "$work/out")"
-sed -n 2p "$work/out" | grep -q '^  RET opens, TAB folds, 1-9 open by number, / filters, g refreshes, q quits$' ||
+sed -n 2p "$work/out" | grep -q '^  RET opens, N new thread, TAB folds, / filters, g refreshes, q quits$' ||
 	fail "step 1: hint: $(cat "$work/out")"
 [ "$(listing 1)" = "$all" ] || fail "step 1: $(cat "$work/out")"
 [ "$(LC_ALL=C sort "$work/log")" = "list threads list --json --limit 100
@@ -442,4 +468,44 @@ $(dump)"
 rm -f "$work/list-fails"
 head -n 1 "$work/out" | grep -q '^  Amp tasks: cannot list threads: Error: not logged in$' ||
 	fail "step 11: $(cat "$work/out")"
+
+# 12. N opens the mode dial, on its lowest detent. RET waits for Amp to
+# say which project the directory is in, then runs Amp's TUI with the
+# mode turned to in a terminal, in that directory. The projects listed
+# are offered at once the next time, with the mode chosen last; a
+# project's directory is one its threads were started in. In an orb, a
+# thread is started on its message, in the size chosen, and opened.
+# C-g runs nothing.
+edit "(amp-tasks)
+(sit-for 1.5)
+(execute-kbd-macro \"N\\C-g\")
+(execute-kbd-macro \"N\\C-f\\C-f\\r\")
+(sit-for 1)
+(other-window 1)
+(execute-kbd-macro \"N\\C-n\\C-f\\r\")
+(sit-for 1)
+(other-window 1)
+(execute-kbd-macro \"N\\C-f\\C-n\\C-n\\C-f\\C-n\\C-b\\C-nFix the tests\\r\")
+(sit-for 1)
+(list-buffers)
+(switch-to-buffer \"*Buffer List*\")
+$(dump)"
+[ "$(grep -E '^(tui|orb|continue)' "$work/log" | sed 's/^\(continue [^ ]* [^ ]*\) .*/\1/')" = "tui --mode anthropic/claude-fable-5-1 tty=yes dir=$work
+tui --mode anthropic/claude-fable-5-1 tty=yes dir=$work/alpha
+orb --execute=Fix the tests --orb-execute --project zeyi2/alpha --orb-size a1.small --mode anthropic/claude-fable-5-2 --no-archive-after-execute dir=$work/alpha
+continue T-orb1 tty=yes" ] || fail "step 12: amp was run as: $(cat "$work/log")"
+[ "$(grep -c '^snapshots zeyi2/alpha$' "$work/log")" -eq 1 ] || fail "step 12: snapshots: $(cat "$work/log")"
+grep -q '\*amp: Fix the tests\*' "$work/out" || fail "step 12: not opened: $(cat "$work/out")"
+
+# 13. The detents are amp-mode-dial's; in a project's directory, the
+# dial offers that project.
+edit "(setq amp-mode-dial \"Quick=rush; Deep=deep=Think hard\")
+(find-file \"$work/alpha/notes\")
+(execute-kbd-macro \"\\M-xamp-new-thread\\r\\C-f\\r\")
+(sit-for 1)"
+[ "$(grep -E '^(tui|orb)' "$work/log")" = "tui --mode deep tty=yes dir=$work/alpha" ] ||
+	fail "step 13: amp was run as: $(cat "$work/log")"
+edit "(setq amp-mode-dial \"Bad=\")
+(amp-new-thread)"
+[ -z "$(grep -E '^(tui|orb)' "$work/log")" ] || fail "step 13: amp was run with a bad dial: $(cat "$work/log")"
 exit 0

@@ -1577,6 +1577,7 @@ long regex_search (const Regex *re, const char *text, size_t len, bool forward,
 #define FACE_TUI_SCROLLBAR_THUMB "tui-scrollbar-thumb"
 #define FACE_TUI_SCROLLBAR_THUMB_HOVER "tui-scrollbar-thumb-hover"
 #define FACE_TUI_DIVIDER_HOVER "tui-divider-hover"
+#define FACE_AMP_DIAL "amp-dial"
 #define FACE_MARKDOWN_HEADER_1 "markdown-header-face-1"
 #define FACE_MARKDOWN_HEADER_2 "markdown-header-face-2"
 #define FACE_MARKDOWN_HEADER_3 "markdown-header-face-3"
