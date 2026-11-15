@@ -116,6 +116,8 @@ CORE_OBJS = \
 # and zip, or 7z); what draws images and PDFs is in xzile-gui alone.
 MODE_OBJS = \
 	modes/amp.o \
+	modes/amp_dial.o \
+	modes/amp_new.o \
 	modes/archive.o \
 	modes/archive_list.o \
 	modes/html.o \
@@ -174,6 +176,7 @@ PREVIEW_TEST_OBJS = modes/preview-test.o modes/preview_view.o modes/image_probe.
 ARCHIVE_TEST_OBJS = modes/archive-test.o modes/archive_list.o src/util.o
 LSP_TEST_OBJS = src/lsp-test.o src/lsp_json.o src/lsp_worker.o src/utf8.o src/util.o
 VTERM_TEST_OBJS = src/vterm-test.o src/vterm.o modes/image_probe.o src/utf8.o src/util.o
+AMP_TEST_OBJS = modes/amp-test.o modes/amp_dial.o src/utf8.o src/util.o
 
 DOCS = AUTHORS FAQ NEWS README.md src/dotzile.sample
 
@@ -189,11 +192,12 @@ src/xzile-orb-tunnel: src/orb_tunnel.c
 
 GUI_RENDER_OBJS = modes/image_decode.o modes/pdf_render.o
 
-$(OBJS) src/gui.o $(GUI_MODE_OBJS) $(GUI_RENDER_OBJS) src/estr-test.o src/layout-test.o src/tui-test.o modes/preview-test.o modes/archive-test.o src/lsp-test.o src/vterm-test.o: src/xzile.h
+$(OBJS) src/gui.o $(GUI_MODE_OBJS) $(GUI_RENDER_OBJS) src/estr-test.o src/layout-test.o src/tui-test.o modes/preview-test.o modes/archive-test.o src/lsp-test.o src/vterm-test.o modes/amp-test.o: src/xzile.h
 src/screen.o src/term.o src/gui.o src/tui.o modes/gui_preview.o src/termimg.o: src/screen.h
 src/vterm.o src/termimg.o src/vterm-test.o: modes/preview.h
-src/tui.o src/term_redisplay.o src/picker.o src/window.o src/bind.o src/term.o src/gui.o src/tui-test.o src/speech.o src/lsp.o: src/tui.h
+src/tui.o src/term_redisplay.o src/picker.o src/window.o src/bind.o src/term.o src/gui.o src/tui-test.o src/speech.o src/lsp.o modes/amp_new.o: src/tui.h
 src/lsp.o src/lsp_json.o src/lsp_worker.o src/lsp-test.o modes/amp.o: src/lsp.h
+modes/amp.o modes/amp_dial.o modes/amp_new.o modes/amp-test.o: modes/amp.h src/lsp.h
 modes/image.o modes/image_probe.o modes/pdf.o modes/preview.o modes/preview_view.o: modes/preview.h
 $(GUI_MODE_OBJS) $(GUI_RENDER_OBJS) modes/preview-test.o: modes/preview.h
 src/gui.o modes/gui_preview.o: modes/gui_preview.h
@@ -277,7 +281,10 @@ src/lsp-test: $(LSP_TEST_OBJS)
 src/vterm-test: $(VTERM_TEST_OBJS)
 	$(CC) $(LDFLAGS) -o $@ $(VTERM_TEST_OBJS) $(LIBS)
 
-check: src/xzile src/xzile-orb-tunnel src/estr-test src/layout-test src/tui-test modes/preview-test modes/archive-test src/lsp-test src/vterm-test
+modes/amp-test: $(AMP_TEST_OBJS)
+	$(CC) $(LDFLAGS) -o $@ $(AMP_TEST_OBJS) $(LIBS)
+
+check: src/xzile src/xzile-orb-tunnel src/estr-test src/layout-test src/tui-test modes/preview-test modes/archive-test src/lsp-test src/vterm-test modes/amp-test
 	src/estr-test
 	src/layout-test
 	src/tui-test
@@ -285,6 +292,7 @@ check: src/xzile src/xzile-orb-tunnel src/estr-test src/layout-test src/tui-test
 	modes/archive-test
 	src/lsp-test
 	src/vterm-test
+	modes/amp-test
 	XZILE=src/xzile sh tests/run-tests.sh
 
 # Real speech recognition with xzile-speech and the downloaded model
@@ -344,7 +352,7 @@ uninstall:
 clean:
 	rm -f src/*.o src/xzile src/xzile-gui src/xzile-html-preview src/xzile-speech src/xzile-orb-tunnel
 	rm -f src/estr-test src/layout-test src/tui-test src/lsp-test src/vterm-test
-	rm -f modes/*.o modes/preview-test modes/archive-test
+	rm -f modes/*.o modes/preview-test modes/archive-test modes/amp-test
 	rm -f src/mkdotzile src/dotzile.sample
 	rm -rf XZile.app
 

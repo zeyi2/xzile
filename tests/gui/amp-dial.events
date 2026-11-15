@@ -1,0 +1,65 @@
+# The mode dial of amp-new-thread, with amp-program a script noting how
+# it is run (\043 is a # that would start a comment here). A click on
+# the highest detent turns the dial to it: its dot lights up. RET then
+# runs Amp's TUI with the detent's mode, and the line the script noted
+# is put in the file.
+down x alt
+text x
+up x alt
+sleep 200
+text shell-command
+down Return
+up Return
+sleep 300
+text printf '\043!/bin/sh\n
+text [ "$1" = projects ] || ec
+text ho "$*" >> ~/amplog\n'
+text  > ~/amp;
+text  chmod +x ~/amp
+down Return
+up Return
+sleep 500
+down x alt
+text x
+up x alt
+sleep 200
+text set-variable
+down Return
+up Return
+sleep 300
+text amp-program
+down Return
+up Return
+sleep 300
+text ~/amp
+down Return
+up Return
+sleep 300
+down x alt
+text x
+up x alt
+sleep 200
+text amp-new-thread
+down Return
+up Return
+sleep 800
+sample dim 11 77
+click 11 77
+sleep 800
+sample lit 11 77
+differ dim lit
+down Return
+up Return
+sleep 800
+down x ctrl
+up x ctrl
+text o
+sleep 300
+down x ctrl
+up x ctrl
+text i
+sleep 300
+text ~/amplog
+down Return
+up Return
+sleep 300

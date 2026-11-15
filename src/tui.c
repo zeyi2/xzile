@@ -410,15 +410,11 @@ on_screen (int y, int x)
 	return y >= 0 && x >= 0 && (size_t) y < scr_rows && (size_t) x < scr_cols;
 }
 
-int
-tui_put (int y, int x, int w, const char *text, const char *face, unsigned flags)
+static int
+put_styled (int y, int x, int w, const char *text, const TerminalStyle *st, unsigned flags)
 {
-	if (w <= 0 || !on_screen (y, x))
-		return 0;
 	w = MIN (w, (int) scr_cols - x);
-	TerminalStyle st;
-	style_for (face, flags, &st);
-	term_apply_style (&st);
+	term_apply_style (st);
 	term_move ((size_t) y, (size_t) x);
 	size_t len = strlen (text);
 	int col = 0;
@@ -441,6 +437,84 @@ tui_put (int y, int x, int w, const char *text, const char *face, unsigned flags
 			scr_cells[(size_t) y * scr_cols + (size_t) (x + k)].attr.flags |= ATTR_DIM;
 	term_attrset (FONT_NORMAL);
 	return col;
+}
+
+int
+tui_put (int y, int x, int w, const char *text, const char *face, unsigned flags)
+{
+	if (w <= 0 || !on_screen (y, x))
+		return 0;
+	TerminalStyle st;
+	style_for (face, flags, &st);
+	return put_styled (y, x, w, text, &st, flags);
+}
+
+/* The RGB value of colour `c', a VCOLOR_RGB value or an index in the
+   xterm palette (what a terminal shows for the first 16 is its own
+   choice, so this is a guess for those). */
+static bool
+color_rgb (int c, int *r, int *g, int *b)
+{
+	static const int base[16][3] = {
+		{ 0, 0, 0 }, { 205, 0, 0 }, { 0, 205, 0 }, { 205, 205, 0 },
+		{ 0, 0, 238 }, { 205, 0, 205 }, { 0, 205, 205 }, { 229, 229, 229 },
+		{ 127, 127, 127 }, { 255, 0, 0 }, { 0, 255, 0 }, { 255, 255, 0 },
+		{ 92, 92, 255 }, { 255, 0, 255 }, { 0, 255, 255 }, { 255, 255, 255 },
+	};
+	static const int levels[] = { 0, 95, 135, 175, 215, 255 };
+	if (c < 0)
+		return false;
+	if (c & 0x1000000) {
+		*r = (c >> 16) & 0xff;
+		*g = (c >> 8) & 0xff;
+		*b = c & 0xff;
+	} else if (c < 16) {
+		*r = base[c][0];
+		*g = base[c][1];
+		*b = base[c][2];
+	} else if (c < 232) {
+		c -= 16;
+		*r = levels[c / 36];
+		*g = levels[(c / 6) % 6];
+		*b = levels[c % 6];
+	} else if (c < 256)
+		*r = *g = *b = 8 + 10 * (c - 232);
+	else
+		return false;
+	return true;
+}
+
+int
+tui_put_blend (int y, int x, int w, const char *text, const char *from, const char *to, double t,
+	       unsigned flags)
+{
+	if (t <= 0)
+		return tui_put (y, x, w, text, from, flags);
+	if (t >= 1)
+		return tui_put (y, x, w, text, to, flags);
+	if (w <= 0 || !on_screen (y, x))
+		return 0;
+	TerminalStyle a, b;
+	style_for (from, flags, &a);
+	style_for (to, flags, &b);
+	TerminalStyle st = t < 0.5 ? a : b;
+	int r1, g1, b1, r2, g2, b2;
+	if (term_get_capabilities ()->has_colors && a.has_foreground && b.has_foreground &&
+	    color_rgb (a.foreground, &r1, &g1, &b1) && color_rgb (b.foreground, &r2, &g2, &b2)) {
+		/* Drawn as RGB, which the terminal maps to its palette if it
+		   has no more colours. */
+		st.foreground = VCOLOR_RGB ((int) (r1 + (r2 - r1) * t + 0.5), (int) (g1 + (g2 - g1) * t + 0.5),
+					    (int) (b1 + (b2 - b1) * t + 0.5));
+	}
+	return put_styled (y, x, w, text, &st, flags);
+}
+
+void
+tui_dim (TuiRect r)
+{
+	for (int y = MAX (r.y, 0); y < r.y + r.h && y < (int) scr_rows; y++)
+		for (int x = MAX (r.x, 0); x < r.x + r.w && x < (int) scr_cols; x++)
+			scr_cells[(size_t) y * scr_cols + (size_t) x].attr.flags |= ATTR_DIM;
 }
 
 void

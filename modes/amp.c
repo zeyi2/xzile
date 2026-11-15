@@ -42,8 +42,7 @@
    than running in execute mode, in another window; `P' opens Puck. Each
    thread has one such buffer, found again by its ID. */
 
-#include "../src/xzile.h"
-#include "../src/lsp.h"
+#include "amp.h"
 
 #include <ctype.h>
 #include <signal.h>
@@ -119,6 +118,7 @@ typedef struct {
 	size_t nlines;
 	size_t *starts;		/* Of each line, and of the end. */
 	size_t footer_line;	/* The line saying + lists more, or 0. */
+	size_t new_col, new_len;	/* What says N starts a thread, on line 1. */
 } Layout;
 
 struct Amp {
@@ -389,10 +389,14 @@ find_amp_or_say (void)
 	return amp;
 }
 
-/* The first line said in `s', the likeliest to say why a program
-   failed, or NULL. */
-static char *
-first_line (const char *s, size_t len)
+char *
+amp_find (bool say)
+{
+	return say ? find_amp_or_say () : find_amp ();
+}
+
+char *
+amp_first_line (const char *s, size_t len)
 {
 	for (size_t i = 0; i < len;) {
 		size_t end = i;
@@ -414,9 +418,8 @@ first_line (const char *s, size_t len)
 	return NULL;
 }
 
-/* What a program's exit status says, as "exited with code 1". */
-static char *
-describe_exit (int status)
+char *
+amp_describe_exit (int status)
 {
 	if (WIFEXITED (status))
 		return xasprintf ("exited with code %d", WEXITSTATUS (status));
@@ -488,11 +491,10 @@ live_get (const Amp *a, const char *id)
 	return i > 0 ? &a->live[i - 1] : NULL;
 }
 
-/* The JSON value in `len' bytes of output, which may have lines from
-   the program's standard error before or after it: from the first line
-   that starts with `open' to the last that ends with `close'. */
-static Json *
-parse_output (const char *s, size_t len, char open, char close)
+/* From the first line that starts with `open' to the last that ends
+   with `close'. */
+Json *
+amp_parse_output (const char *s, size_t len, char open, char close)
 {
 	const char *err;
 	Json *j = json_parse (s, len, &err);
@@ -548,7 +550,7 @@ json_archived (const Json *t)
 static bool
 read_list (Amp *a, const char *s, size_t len, bool replace, size_t *count)
 {
-	Json *j = parse_output (s, len, '[', ']');
+	Json *j = amp_parse_output (s, len, '[', ']');
 	if (j == NULL || j->type != JSON_ARRAY) {
 		json_free (j);
 		return false;
@@ -1039,14 +1041,33 @@ make_layout (Amp *a, Layout *L)
 		sb_addf (&sb, "  Cannot list threads: %s; g tries again", a->list_error);
 	else if (a->listed_once && a->list_proc != NULL)
 		sb_add (&sb, "  Listing threads...");
-	else if (a->show_archived) {
-		const char *wide = "  RET opens, TAB folds, 1-9 open, a unarchives, A hides archived, P Puck, / filters, g refreshes, q quits";
-		const char *med = "  RET opens, TAB folds, a unarchives, A hides archived, / filters, q quits";
-		sb_add (&sb, strlen (wide) <= width ? wide : strlen (med) <= width ? med : "  RET opens, TAB folds, q quits");
-	} else {
-		const char *wide = "  RET opens, TAB folds, 1-9 open, a archives, A archived, P Puck, / filters, g refreshes, q quits";
-		const char *hint = "  RET opens, TAB folds, 1-9 open by number, / filters, g refreshes, q quits";
-		sb_add (&sb, strlen (wide) <= width ? wide : strlen (hint) <= width ? hint : "  RET opens, TAB folds, q quits");
+	else {
+		/* The widest that fits. */
+		static const char *const normal_hints[] = {
+			"  RET opens, N new thread, TAB folds, 1-9 open, a archives, A archived, P Puck, / filters, g refreshes, q quits",
+			"  RET opens, N new thread, TAB folds, 1-9 open by number, / filters, g refreshes, q quits",
+			"  RET opens, N new thread, TAB folds, / filters, g refreshes, q quits",
+			"  RET opens, N new thread, TAB folds, q quits",
+			"  RET opens, TAB folds, q quits",
+		};
+		static const char *const archived_hints[] = {
+			"  RET opens, N new thread, TAB folds, 1-9 open, a unarchives, A hides archived, P Puck, / filters, g refreshes, q quits",
+			"  RET opens, N new thread, TAB folds, a unarchives, A hides archived, / filters, q quits",
+			"  RET opens, TAB folds, a unarchives, A hides archived, / filters, q quits",
+			"  RET opens, N new thread, TAB folds, q quits",
+			"  RET opens, TAB folds, q quits",
+		};
+		const char *const *hints = a->show_archived ? archived_hints : normal_hints;
+		size_t nhints = a->show_archived ? sizeof archived_hints / sizeof archived_hints[0]
+			: sizeof normal_hints / sizeof normal_hints[0];
+		size_t h = 0;
+		while (h + 1 < nhints && strlen (hints[h]) > width)
+			h++;
+		sb_add (&sb, hints[h]);
+		if (strstr (hints[h], "N new thread") != NULL) {
+			L->new_col = strlen ("  RET opens, ");
+			L->new_len = strlen ("N new thread");
+		}
 	}
 	sb_addc (&sb, '\n');
 	NEW_LINE (LINE_TEXT, 0);
@@ -1373,8 +1394,8 @@ list_exit (Process *p, int status, void *owner)
 		a->listed_once = true;
 		a->more = count >= a->list_limit;
 	} else {
-		char *why = first_line (out, a->list_out.len);
-		char *how = describe_exit (status);
+		char *why = amp_first_line (out, a->list_out.len);
+		char *how = amp_describe_exit (status);
 		a->list_error = why != NULL && !(WIFEXITED (status) && WEXITSTATUS (status) == 0) ? why
 			: why != NULL ? xasprintf ("amp printed what is not a list: %s", why)
 			: xasprintf ("amp %s", how);
@@ -1449,7 +1470,7 @@ top_take_line (Amp *a, const char *s, size_t len)
 		return;
 	if (!read_snapshot (a, s, len)) {
 		free (a->top_noise);
-		a->top_noise = first_line (s, len);
+		a->top_noise = amp_first_line (s, len);
 	}
 }
 
@@ -1496,7 +1517,7 @@ top_exit (Process *p, int status, void *owner)
 		top_take_line (a, a->top_line.s, a->top_line.len);
 	sb_free (&a->top_line);
 	sb_init (&a->top_line);
-	char *how = describe_exit (status);
+	char *how = amp_describe_exit (status);
 	free (a->top_error);
 	a->top_error = a->top_noise != NULL ? xasprintf ("amp top %s: %s", how, a->top_noise)
 		: xasprintf ("amp top %s", how);
@@ -1680,6 +1701,86 @@ open_task (const char *id, const char *title, bool select)
 	return ok;
 }
 
+bool
+amp_open_thread (const char *id, const char *title, bool select)
+{
+	return open_task (id, title, select);
+}
+
+bool
+amp_start_terminal (const char *const *args, const char *name, const char *dir)
+{
+	char *amp = find_amp_or_say ();
+	if (amp == NULL)
+		return false;
+	size_t n = 0;
+	while (args[n] != NULL)
+		n++;
+	const char **argv = xmalloc ((n + 2) * sizeof *argv);
+	argv[0] = amp;
+	memcpy (argv + 1, args, (n + 1) * sizeof *argv);
+	Window *from = cur_wp;
+	Window *wp = task_window (from, NULL);
+	if (wp != cur_wp)
+		window_set_current (wp);
+	Buffer *bp = terminal_start (NULL, name, argv, "amp", dir);
+	if (bp == NULL)
+		for (Window *w = head_wp; w != NULL; w = w->next)
+			if (w == from)
+				window_set_current (from);
+	free (argv);
+	free (amp);
+	return bp != NULL;
+}
+
+/* The directory `tree', a URI, if it is one here; or NULL. */
+static char *
+tree_dir (const char *tree)
+{
+	char *path = tree != NULL ? lsp_uri_to_path (tree) : NULL;
+	if (path != NULL && file_is_dir (path))
+		return path;
+	free (path);
+	return NULL;
+}
+
+char *
+amp_project_dir (const char *name)
+{
+	if (tasks == NULL || name == NULL || *name == '\0')
+		return NULL;
+	learn_tree_projects (tasks);
+	MapIter it;
+	const char *tree;
+	void *project;
+	map_iter_init (&it);
+	while (map_iter_next (tasks->tree_projects, &it, &tree, &project))
+		if (strcasecmp (project, name) == 0) {
+			char *dir = tree_dir (tree);
+			if (dir != NULL)
+				return dir;
+		}
+	/* Threads that amp top has not named a project for, in a tree of
+	   the project's name. */
+	for (size_t i = 0; i < tasks->nlisted; i++)
+		if (strcasecmp (tasks->listed[i].tree_name, name) == 0) {
+			char *dir = tree_dir (tasks->listed[i].tree);
+			if (dir != NULL)
+				return dir;
+		}
+	return NULL;
+}
+
+void
+amp_tasks_relist (void)
+{
+	if (tasks == NULL)
+		return;
+	start_top (tasks);
+	relist (tasks);
+	render (tasks);
+}
+
 static Amp *
 check_tasks (void)
 {
@@ -1763,6 +1864,16 @@ open_at_point (bool select)
 	return false;
 }
 
+/* Whether byte `i' of the line at `lo' is in what says N starts a
+   thread. */
+static bool
+on_new_link (const Amp *a, size_t lo, size_t i)
+{
+	const Layout *L = &a->shown;
+	return L->new_len > 0 && buffer_offset_to_line (a->bp, lo) == 1 && i >= L->new_col &&
+		i < L->new_col + L->new_len;
+}
+
 bool
 amp_link_at (Buffer *bp, size_t lo, size_t i, LinkSpan *span, char **target, enum LinkKind *kind)
 {
@@ -1770,6 +1881,12 @@ amp_link_at (Buffer *bp, size_t lo, size_t i, LinkSpan *span, char **target, enu
 		return false;
 	const Line *ln = line_at (bp->amp, lo);
 	const Layout *L = &bp->amp->shown;
+	if (on_new_link (bp->amp, lo, i)) {
+		*span = (LinkSpan) { L->new_col, L->new_col + L->new_len };
+		*target = xstrdup ("A new Amp thread, from the mode dial");
+		*kind = LINK_TERMINAL;
+		return true;
+	}
 	if (ln != NULL && ln->kind == LINE_SPACE) {
 		const Space *sp = &L->spaces[ln->index];
 		if (i < sp->name_col || i >= sp->name_col + sp->name_len)
@@ -1800,7 +1917,12 @@ amp_follow_link (size_t o)
 	if (!amp_link_at (bp, lo, o - lo, &span, &target, &kind))
 		return false;
 	free (target);
-	open_at_point (true);
+	if (on_new_link (bp->amp, lo, o - lo))
+		/* The dial reads the keyboard and mouse itself, once the click
+		   is done with. */
+		run_command_after_click ("amp-new-thread");
+	else
+		open_at_point (true);
 	return true;
 }
 
@@ -1833,6 +1955,7 @@ init_amp_map (void)
 		{ "f", "amp-tasks-find-file" },
 		{ "v", "amp-tasks-magit" },
 		{ "n", "amp-tasks-next" },
+		{ "N", "amp-new-thread" },
 		{ "p", "amp-tasks-previous" },
 		{ "q", "quit-window" },
 	};
@@ -1987,7 +2110,7 @@ archive_current_thread (bool unarchive, bool toggle)
 	if (rc != 0) {
 		const char *msg = err.len > 0 ? err.s : out.len > 0 ? out.s : NULL;
 		size_t mlen = err.len > 0 ? err.len : out.len;
-		char *why = msg != NULL ? first_line (msg, mlen) : NULL;
+		char *why = msg != NULL ? amp_first_line (msg, mlen) : NULL;
 		minibuf_error ("Cannot %s %s%s%s", do_unarchive ? "unarchive" : "archive", id,
 			       why != NULL ? ": " : "", why != NULL ? why : "");
 		free (why);
@@ -2319,15 +2442,15 @@ thread_in_orb (const char *id, bool *orb)
 		int st = process_run (argv, NULL, NULL, 0, &out, &err);
 		minibuf_clear ();
 		free (amp);
-		Json *j = st == 0 ? parse_output (out.s, out.len, '{', '}') : NULL;
+		Json *j = st == 0 ? amp_parse_output (out.s, out.len, '{', '}') : NULL;
 		const char *type = json_field (json_get (j, "meta"), "executorType");
 		if (type != NULL) {
 			map_set (executors, id, xstrdup (type));
 			known = map_get (executors, id);
 		} else {
-			char *why = first_line (err.s, err.len);
+			char *why = amp_first_line (err.s, err.len);
 			if (why == NULL)
-				why = first_line (out.s, out.len);
+				why = amp_first_line (out.s, out.len);
 			minibuf_error ("Cannot tell where %s runs: %s", id,
 				       why != NULL ? why : st != 0 ? "amp threads export failed"
 				       : "amp threads export gave no executor type");
@@ -2430,7 +2553,8 @@ amp_mode_init (void)
 		       "running `amp threads continue' in a terminal, or switches to the one\n"
 		       "already running; `>' marks the threads that have one. C-x o comes\n"
 		       "back. C-o shows the thread without leaving the list. The digits 1\n"
-		       "to 9 open the threads numbered so at the right, and `P' opens Puck.\n"
+		       "to 9 open the threads numbered so at the right, `P' opens Puck, and\n"
+		       "`N' starts a new thread, with amp-new-thread.\n"
 		       "TAB, or RET on a space, folds or unfolds the space; on the Spaces\n"
 		       "line, every space. `a' archives or unarchives the thread at point (or\n"
 		       "the thread of the current terminal buffer), `u' unarchives it, and `A'\n"
@@ -2492,4 +2616,5 @@ amp_mode_init (void)
 		       "Show the Git status of the working directory of the Amp thread on\n"
 		       "this line, as `magit-status' does: in its Orb for a thread in one, git\n"
 		       "running there, as for `amp-tasks-find-file'.");
+	amp_new_init ();
 }
