@@ -79,6 +79,12 @@ term_mouse_position (size_t *y, size_t *x)
 	return true;
 }
 
+int
+term_wheel_lines (void)
+{
+	return WHEEL_LINES;
+}
+
 void
 pushkey (Keystroke key)
 {

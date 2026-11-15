@@ -36,9 +36,10 @@
  *                     and DY notches (fractions too, as a touchpad
  *                     gives); flipped marks it SDL_MOUSEWHEEL_FLIPPED,
  *                     as with "natural" scrolling. MODS are held for it.
- *   finger            SDL_FINGERDOWN on a touchpad
- *   pinch DIST        SDL_MULTIGESTURE of two fingers on it, spreading
- *                     by DIST (or closing, if negative)
+ *   touch ID X Y      SDL_FINGERDOWN of finger ID on a touch screen, at
+ *                     pixel X Y of the window
+ *   touchmove ID X Y  SDL_FINGERMOTION of it there
+ *   untouch ID        SDL_FINGERUP of it
  *   leave             SDL_WINDOWEVENT_LEAVE: the pointer left the window
  *   cursor NAME       check that the mouse pointer shown is the system
  *                     cursor NAME: arrow, ibeam, hand, sizens or sizewe
@@ -77,6 +78,12 @@ static int have_pending;
 static int failures;
 static int pointer_set, pointer_x, pointer_y;	/* Where the last mouse event was. */
 static Uint16 wheel_mod;	/* Held for the wheel event just given. */
+
+/* The fingers down on the touch screen, as SDL keeps them. */
+#define TOUCH_ID 1
+static SDL_Finger fingers[10];
+static int nfingers;
+static SDL_Window *window;
 
 static SDL_Renderer *renderer;
 static Uint32 *frame;		/* The last frame presented, in ARGB8888. */
@@ -251,6 +258,54 @@ wheel_event (SDL_Event *ev, char *arg)
 	ev->wheel.mouseY = pointer_y;
 }
 
+/* "ID [X Y]" */
+static void
+touch_event (SDL_Event *ev, const char *cmd, char *arg)
+{
+	char *id = arg != NULL ? strtok (arg, " ") : NULL, *xs = strtok (NULL, " "), *ys = strtok (NULL, " ");
+	if (id == NULL || (cmd[0] != 'u' && ys == NULL)) {
+		fprintf (stderr, "sdl-inject: %s needs ID X Y\n", cmd);
+		return;
+	}
+	int w = 1, h = 1;
+	if (window != NULL)
+		SDL_GetWindowSize (window, &w, &h);
+	SDL_FingerID fid = atoi (id);
+	int i = 0;
+	while (i < nfingers && fingers[i].id != fid)
+		i++;
+	ev->tfinger.touchId = TOUCH_ID;
+	ev->tfinger.fingerId = fid;
+	if (cmd[0] == 'u') {
+		if (i == nfingers) {
+			fprintf (stderr, "sdl-inject: finger %s is not down\n", id);
+			return;
+		}
+		ev->type = SDL_FINGERUP;
+		ev->tfinger.x = fingers[i].x;
+		ev->tfinger.y = fingers[i].y;
+		fingers[i] = fingers[--nfingers];
+		return;
+	}
+	float x = (float) atof (xs) / (float) w, y = (float) atof (ys) / (float) h;
+	if (i == nfingers) {
+		if (cmd[5] != '\0' || nfingers == (int) (sizeof fingers / sizeof fingers[0])) {
+			fprintf (stderr, "sdl-inject: cannot %s finger %s\n", cmd, id);
+			return;
+		}
+		nfingers++;
+		ev->type = SDL_FINGERDOWN;
+	} else {
+		ev->type = SDL_FINGERMOTION;
+		ev->tfinger.dx = x - fingers[i].x;
+		ev->tfinger.dy = y - fingers[i].y;
+	}
+	fingers[i] = (SDL_Finger) { fid, x, y, 1 };
+	ev->tfinger.x = x;
+	ev->tfinger.y = y;
+	ev->tfinger.pressure = 1;
+}
+
 /* Fill `ev' with the next scripted event; 0 if none is due. */
 static int
 next_event (SDL_Event *ev)
@@ -312,16 +367,11 @@ next_event (SDL_Event *ev)
 			mouse_event (ev, line, arg);
 		} else if (strcmp (line, "wheel") == 0) {
 			wheel_event (ev, arg);
-		} else if (strcmp (line, "finger") == 0) {
-			ev->type = SDL_FINGERDOWN;
-			ev->tfinger.touchId = 1;
-			ev->tfinger.x = ev->tfinger.y = 0.5f;
-		} else if (strcmp (line, "pinch") == 0) {
-			ev->type = SDL_MULTIGESTURE;
-			ev->mgesture.touchId = 1;
-			ev->mgesture.numFingers = 2;
-			ev->mgesture.dDist = (float) atof (arg != NULL ? arg : "0");
-			ev->mgesture.x = ev->mgesture.y = 0.5f;
+		} else if (strcmp (line, "touch") == 0 || strcmp (line, "touchmove") == 0 ||
+			   strcmp (line, "untouch") == 0) {
+			touch_event (ev, line, arg);
+			if (ev->type == 0)
+				continue;
 		} else if (strcmp (line, "leave") == 0) {
 			ev->type = SDL_WINDOWEVENT;
 			ev->window.event = SDL_WINDOWEVENT_LEAVE;
@@ -400,6 +450,25 @@ SDL_GetModState (void)
 	return (SDL_Keymod) (real () | wheel_mod);
 }
 
+/* The scripted touch screen, which SDL itself does not have. */
+SDL_TouchDeviceType
+SDL_GetTouchDeviceType (SDL_TouchID id)
+{
+	return id == TOUCH_ID ? SDL_TOUCH_DEVICE_DIRECT : SDL_TOUCH_DEVICE_INVALID;
+}
+
+int
+SDL_GetNumTouchFingers (SDL_TouchID id)
+{
+	return id == TOUCH_ID ? nfingers : 0;
+}
+
+SDL_Finger *
+SDL_GetTouchFinger (SDL_TouchID id, int index)
+{
+	return id == TOUCH_ID && index >= 0 && index < nfingers ? &fingers[index] : NULL;
+}
+
 void
 SDL_SetTextInputRect (const SDL_Rect *rect)
 {
@@ -424,14 +493,16 @@ SDL_WaitEventTimeout (SDL_Event *ev, int timeout)
 }
 
 SDL_Renderer *
-SDL_CreateRenderer (SDL_Window *window, int index, Uint32 flags)
+SDL_CreateRenderer (SDL_Window *win, int index, Uint32 flags)
 {
 	static SDL_Renderer *(*real) (SDL_Window *, int, Uint32);
 	if (real == NULL)
 		real = (SDL_Renderer *(*) (SDL_Window *, int, Uint32)) dlsym (RTLD_NEXT, "SDL_CreateRenderer");
-	SDL_Renderer *r = real (window, index, flags);
-	if (r != NULL)
+	SDL_Renderer *r = real (win, index, flags);
+	if (r != NULL) {
 		renderer = r;
+		window = win;
+	}
 	return r;
 }
 

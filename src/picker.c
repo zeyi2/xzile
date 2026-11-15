@@ -693,7 +693,7 @@ item_event (const TuiEvent *ev, void *data)
 {
 	Picker *p = data;
 	if (ev->kind == TUI_WHEEL) {
-		p->wheel += ev->wheel * 3;
+		p->wheel += ev->wheel * term_wheel_lines ();
 		return true;
 	}
 	if (ev->kind != TUI_PRESS)

@@ -272,6 +272,8 @@ typedef unsigned Keystroke;
 #define KBD_DRAG_MOUSE_2 00447u
 #define KBD_DRAG_MOUSE_3 00450u
 #define KBD_IS_MOUSE(k) ((k) >= KBD_MOUSE_1 && (k) <= KBD_DRAG_MOUSE_3)
+/* The rows a notch of the wheel scrolls. */
+#define WHEEL_LINES 3
 
 typedef struct {
 	Keystroke *v;
@@ -371,6 +373,9 @@ bool term_clipboard_set (const char *text, size_t len);
 char *term_clipboard_get (size_t *len);
 /* The cell of the last mouse event; false if there is no mouse. */
 bool term_mouse_position (size_t *y, size_t *x);
+/* The rows each of the last wheel keys scrolls: WHEEL_LINES for a
+   notch, fewer for a touchpad that scrolls finer. */
+int term_wheel_lines (void);
 
 /*--------------------------------------------------------------------------
  * Terminal emulator (vterm.c).

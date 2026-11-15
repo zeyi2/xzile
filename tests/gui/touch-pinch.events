@@ -1,0 +1,71 @@
+# Two fingers on a touch screen.
+sleep 200
+size start
+# Moved together, they pan, and stay a pan when they then spread.
+touch 1 300 200
+touch 2 400 200
+touchmove 1 300 230
+touchmove 2 400 230
+touchmove 1 300 260
+touchmove 2 400 260
+touchmove 1 250 260
+touchmove 2 450 260
+sleep 300
+size panned
+same start panned
+untouch 1
+untouch 2
+sleep 100
+# Spreading them to twice as far apart doubles the font size, from 14
+# to 28, which fourteen Command-minus take back to 14. The wheel does
+# nothing during the pinch, but does once the fingers have rested.
+touch 1 300 200
+touch 2 400 200
+touchmove 1 290 200
+touchmove 2 410 200
+touchmove 1 275 200
+touchmove 2 425 200
+touchmove 1 250 200
+touchmove 2 450 200
+sleep 100
+wheel 2 0 0 -5
+sleep 500
+wheel 2 0 0 -1
+sleep 300
+size pinched
+differ start pinched
+click 0 0
+sleep 200
+text X
+untouch 2
+untouch 1
+sleep 100
+# A third finger is no pinch; lifting it leaves two that are.
+touch 1 300 200
+touch 2 400 200
+touch 3 350 300
+touchmove 1 200 200
+touchmove 2 500 200
+untouch 3
+sleep 300
+size three
+same pinched three
+untouch 1
+untouch 2
+down - gui
+down - gui
+down - gui
+down - gui
+down - gui
+down - gui
+down - gui
+down - gui
+down - gui
+down - gui
+down - gui
+down - gui
+down - gui
+down - gui
+sleep 300
+size back
+same start back

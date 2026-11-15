@@ -59,7 +59,10 @@ What the window adds to the terminal editor:
   `M-x load-theme`. The `cursor` face sets the cursor colour.
 - Click to move point and select a window, drag to select, and scroll
   the window under the pointer with the wheel or a touchpad, in the
-  direction the system scrolls ("natural" scrolling included).
+  direction the system scrolls ("natural" scrolling included). On a
+  Mac's trackpad the text scrolls a line at a time, rather than three
+  a notch, so it follows the fingers; a mostly sideways swipe does
+  not scroll it.
 - Click a `FILE:LINE[:COL]` reference in a terminal or `*compilation*`
   to visit that place in the window on the left (a sole window is
   split side by side for it), or a name in Dired to visit that file
@@ -78,10 +81,16 @@ What the window adds to the terminal editor:
 - Kills and yanks use the system clipboard; middle-click pastes.
 - Command (macOS) or Super shortcuts: ⌘C copy, ⌘X cut, ⌘V paste,
   ⌘Z undo, ⌘S save, ⌘O open, ⌘F search, ⌘A select all, ⌘W close
-  window, ⌘Q quit, and ⌘= ⌘- ⌘0 (or Ctrl and the wheel, or a pinch)
-  to zoom, a font size a notch. Pinches come from a Mac's trackpad and
-  from touch screens; SDL2 does not report a Linux touchpad's, so use
-  Ctrl and two fingers there.
+  window, ⌘Q quit, and ⌘= ⌘- ⌘0 (or Ctrl or ⌘ and the wheel, or a
+  pinch) to zoom, a font size a notch. Whether the wheel zooms is
+  settled when it starts turning, so pressing or letting go of Ctrl
+  or ⌘ while it turns, or while a touchpad's scroll coasts, stops it
+  rather than switching between scrolling and zooming. A pinch on a
+  Mac's trackpad is the one macOS recognises, so a two-finger scroll
+  never zooms; on a touch screen two fingers zoom once they have
+  spread or closed more than they moved together. The wheel does
+  nothing during a pinch. SDL2 does not report a Linux touchpad's
+  pinch, so use Ctrl and two fingers there.
 - Option/Alt is Meta, as in a terminal.
 
 The font is the best monospace font installed (JetBrains Mono, Fira

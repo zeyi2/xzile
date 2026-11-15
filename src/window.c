@@ -578,14 +578,12 @@ mwheel_scroll (long n)
 	return true;
 }
 
-#define MWHEEL_LINES 3
-
 static bool
 F_mwheel_scroll_up (long uniarg, Args *args)
 {
 	(void) uniarg;
 	(void) args;
-	return mwheel_scroll (MWHEEL_LINES);
+	return mwheel_scroll (term_wheel_lines ());
 }
 
 static bool
@@ -593,7 +591,7 @@ F_mwheel_scroll_down (long uniarg, Args *args)
 {
 	(void) uniarg;
 	(void) args;
-	return mwheel_scroll (-MWHEEL_LINES);
+	return mwheel_scroll (-term_wheel_lines ());
 }
 
 void

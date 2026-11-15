@@ -1235,3 +1235,9 @@ term_mouse_position (size_t *y, size_t *x)
 	*x = mouse_x;
 	return have_mouse;
 }
+
+int
+term_wheel_lines (void)
+{
+	return WHEEL_LINES;
+}

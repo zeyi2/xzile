@@ -42,6 +42,10 @@
 
 #include <SDL.h>
 #include <SDL_ttf.h>
+#ifdef __APPLE__
+#include <dlfcn.h>
+#include <SDL_syswm.h>
+#endif
 
 #include "../modes/gui_preview.h"
 
@@ -1046,6 +1050,67 @@ check_font_variables (void)
 }
 
 
+#ifdef __APPLE__
+/* SDL2 does not pass on the trackpad's pinch, NSEventTypeMagnify, which
+   macOS tells apart from scrolling as in any other application. SDL's
+   view is given a magnifyWithEvent: method, through the Objective-C
+   runtime that SDL has loaded: it runs while SDL reads events, and
+   pushes each on as a magnify_event (see magnify). */
+typedef void *ObjcId;
+typedef void *ObjcSel;
+
+enum { MAGNIFY_BEGAN, MAGNIFY_CHANGED, MAGNIFY_ENDED };
+#define NS_EVENT_PHASE_BEGAN 0x1
+#define NS_EVENT_PHASE_ENDED 0x8
+#define NS_EVENT_PHASE_CANCELLED 0x10
+
+static Uint32 magnify_event = (Uint32) -1;
+static void *objc_msg_send;
+static ObjcSel sel_magnification, sel_phase;
+
+static void
+magnify_with_event (ObjcId self, ObjcSel cmd, ObjcId event)
+{
+	(void) self;
+	(void) cmd;
+	double m = ((double (*) (ObjcId, ObjcSel)) objc_msg_send) (event, sel_magnification);
+	unsigned long phase = ((unsigned long (*) (ObjcId, ObjcSel)) objc_msg_send) (event, sel_phase);
+	SDL_Event ev;
+	memset (&ev, 0, sizeof ev);
+	ev.type = magnify_event;
+	ev.user.timestamp = SDL_GetTicks ();
+	ev.user.code = (phase & NS_EVENT_PHASE_BEGAN) ? MAGNIFY_BEGAN
+		: (phase & (NS_EVENT_PHASE_ENDED | NS_EVENT_PHASE_CANCELLED)) ? MAGNIFY_ENDED
+		: MAGNIFY_CHANGED;
+	/* In millionths, which is finer than the trackpad. */
+	ev.user.data1 = (void *) (intptr_t) lround (m * 1e6);
+	SDL_PushEvent (&ev);
+}
+
+static void
+macos_gestures_init (void)
+{
+	SDL_SysWMinfo info;
+	SDL_VERSION (&info.version);
+	if (!SDL_GetWindowWMInfo (window, &info) || info.subsystem != SDL_SYSWM_COCOA)
+		return;
+	objc_msg_send = dlsym (RTLD_DEFAULT, "objc_msgSend");
+	ObjcSel (*sel) (const char *) = (ObjcSel (*) (const char *)) dlsym (RTLD_DEFAULT, "sel_registerName");
+	void *(*class_of) (ObjcId) = (void *(*) (ObjcId)) dlsym (RTLD_DEFAULT, "object_getClass");
+	bool (*add_method) (void *, ObjcSel, void (*) (void), const char *) =
+		(bool (*) (void *, ObjcSel, void (*) (void), const char *)) dlsym (RTLD_DEFAULT, "class_addMethod");
+	if (objc_msg_send == NULL || sel == NULL || class_of == NULL || add_method == NULL)
+		return;
+	ObjcId view = ((ObjcId (*) (ObjcId, ObjcSel)) objc_msg_send) ((ObjcId) info.info.cocoa.window,
+								    sel ("contentView"));
+	if (view == NULL || (magnify_event = SDL_RegisterEvents (1)) == (Uint32) -1)
+		return;
+	sel_magnification = sel ("magnification");
+	sel_phase = sel ("phase");
+	add_method (class_of (view), sel ("magnifyWithEvent:"), (void (*) (void)) magnify_with_event, "v@:@");
+}
+#endif
+
 /*--------------------------------------------------------------------------
  * Initialisation.
  *--------------------------------------------------------------------------*/
@@ -1129,11 +1194,6 @@ term_init (void)
 #ifdef SDL_HINT_IME_SHOW_UI
 	SDL_SetHint (SDL_HINT_IME_SHOW_UI, "1");
 #endif
-#ifdef SDL_HINT_TRACKPAD_IS_TOUCH_ONLY
-	/* Otherwise SDL drops the touches of a Mac's trackpad, and with
-	   them pinches. Its pointer, clicks and scrolling are unchanged. */
-	SDL_SetHint (SDL_HINT_TRACKPAD_IS_TOUCH_ONLY, "1");
-#endif
 	if (SDL_Init (SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0 || TTF_Init () != 0) {
 		fprintf (stderr, "%s: cannot open a window: %s\n"
 			 "Use `%s' to edit in a terminal.\n", program_name, SDL_GetError (), PACKAGE);
@@ -1152,6 +1212,9 @@ term_init (void)
 		exit (EXIT_FAILURE);
 	}
 	gui_preview_init (renderer);
+#ifdef __APPLE__
+	macos_gestures_init ();
+#endif
 
 	initialized = true;
 	update_scale ();
@@ -1326,8 +1389,14 @@ static size_t mouse_y, mouse_x;
 static bool mouse_down;
 static int shell_button;	/* The button (1-3) pressed in a program reading the mouse. */
 static float wheel_acc;
-static double pinch_dist;	/* How far the fingers have spread in this pinch, */
-static bool pinching;		/* and whether that has made it a pinch. */
+static int wheel_lines = WHEEL_LINES;	/* Rows each wheel key scrolls. */
+/* A pause this long between two wheel events starts a new turn. */
+#define WHEEL_PAUSE_MS 200
+static Uint32 wheel_last;	/* When the wheel last turned, */
+static bool wheel_zooms;	/* and whether that turn zooms. */
+#ifdef __APPLE__
+static Uint32 precise_last;	/* When a touchpad last scrolled. */
+#endif
 static bool suppress_text;	/* The last event was a key down that was handled. */
 static bool composing;		/* An input method has uncommitted text. */
 static Keystroke altgr_key = KBD_NOKEY;	/* A Right Alt key waiting for its text, */
@@ -1639,50 +1708,142 @@ grid_pixels (int wx, int wy, double *px, double *py)
 	*py = (double) wy * scale - pad;
 }
 
-/* A pinch zooms as Ctrl and the wheel do, at the pointer. SDL gives
-   the change in the fingers' distance from their centre, as a fraction
-   of the touchpad or screen: PINCH_STEP of it is a font size, and
-   PINCH_DOUBLE doubles a preview. Two fingers moved together, as to
-   scroll, change it by less than PINCH_START. */
-#define PINCH_START 0.01
-#define PINCH_STEP 0.03
-#define PINCH_DOUBLE 0.12
+/*
+ * Pinches. A Mac's trackpad's come from macOS (see macos_gestures_init),
+ * which tells them apart from scrolling; a touch screen's from two
+ * fingers (see touch_changed). A pinch zooms what is under the pointer,
+ * or between the fingers: a preview by the change in their spread, and
+ * the text in proportion to it, from the size it had when the pinch
+ * began. While a pinch goes on, the wheel does nothing.
+ */
 
-static void
-pinch (const SDL_MultiGestureEvent *ev)
+/* A pinch that has not moved for this long is over, even if its end
+   was lost. */
+#define PINCH_IDLE_MS 300
+/* How far past a size the text must be pinched to take another, so
+   that it does not flicker between two as the fingers shake. */
+#define PINCH_HYSTERESIS 0.75
+
+static struct {
+	bool active;
+	Uint32 last;		/* When it last moved. */
+	double base;		/* The font size when it began, */
+	double scale;		/* and how much it has scaled that since. */
+} pinch;
+
+static bool
+pinch_going (Uint32 now)
 {
-	double d = ev->dDist;
-	pinch_dist += d;
-	if (!pinching) {
-		if (fabs (pinch_dist) < PINCH_START)
-			return;
-		pinching = true;
-		d = pinch_dist;
+	return pinch.active && !SDL_TICKS_PASSED (now, pinch.last + PINCH_IDLE_MS);
+}
+
+/* Scale by `factor' at window pixel `wx', `wy'. */
+static void
+pinch_by (double factor, int wx, int wy, Uint32 now)
+{
+	if (!pinch_going (now)) {
+		pinch.active = true;
+		pinch.base = font_size;
+		pinch.scale = 1;
 	}
-	int wx, wy;
-	if (SDL_GetTouchDeviceType (ev->touchId) == SDL_TOUCH_DEVICE_DIRECT) {
-		/* On a touch screen, between the fingers. */
-		int w, h;
-		SDL_GetWindowSize (window, &w, &h);
-		wx = (int) (ev->x * w);
-		wy = (int) (ev->y * h);
-	} else
-		SDL_GetMouseState (&wx, &wy);
+	pinch.last = now;
+	if (!(factor > 0))
+		return;
 	size_t cy, cx;
 	pixel_to_cell (wx, wy, &cy, &cx);
 	if (preview_at (cy, cx)) {
 		double px, py;
 		grid_pixels (wx, wy, &px, &py);
-		if (preview_pointer_zoom (cy, cx, px, py, pow (2, d / PINCH_DOUBLE)))
+		if (preview_pointer_zoom (cy, cx, px, py, factor))
 			redisplay_after_output ();
-	} else
-		zoom_by (d / PINCH_STEP);
+		return;
+	}
+	pinch.scale = fmin (fmax (pinch.scale * factor, MIN_FONT_SIZE / pinch.base), MAX_FONT_SIZE / pinch.base);
+	double size = pinch.base * pinch.scale;
+	if (fabs (size - font_size) >= PINCH_HYSTERESIS)
+		set_zoom (zoom + (round (size) - font_size));
+}
+
+static void
+pinch_end (void)
+{
+	pinch.active = false;
+}
+
+#ifdef __APPLE__
+static void
+magnify (const SDL_UserEvent *ev)
+{
+	int wx, wy;
+	SDL_GetMouseState (&wx, &wy);
+	if (ev->code == MAGNIFY_BEGAN)
+		pinch_end ();
+	pinch_by (1 + (double) (intptr_t) ev->data1 / 1e6, wx, wy, ev->timestamp);
+	if (ev->code == MAGNIFY_ENDED)
+		pinch_end ();
+}
+#endif
+
+/* Two fingers on a touch screen. Once they have moved TOUCH_DECIDE
+   logical pixels, they are a pinch if they spread or closed more than
+   they moved together, and otherwise a pan, which does nothing (nor
+   does SDL's pointer, which follows the first finger), until one is
+   lifted. The fingers are those SDL has down, as events can be lost. */
+#define TOUCH_DECIDE 24
+
+static struct {
+	enum { TOUCH_NONE, TOUCH_UNDECIDED, TOUCH_PINCH, TOUCH_PAN } mode;
+	SDL_TouchID id;
+	SDL_FingerID a, b;
+	double dist0, cx0, cy0;	/* Where they were put down, */
+	double last;		/* and their last distance. */
+} touch;
+
+static void
+touch_changed (const SDL_TouchFingerEvent *ev)
+{
+	SDL_TouchID id = ev->touchId;
+	if (SDL_GetTouchDeviceType (id) != SDL_TOUCH_DEVICE_DIRECT)
+		return;
+	SDL_Finger *f0 = SDL_GetNumTouchFingers (id) == 2 ? SDL_GetTouchFinger (id, 0) : NULL;
+	SDL_Finger *f1 = f0 != NULL ? SDL_GetTouchFinger (id, 1) : NULL;
+	if (f1 == NULL) {
+		if (touch.mode == TOUCH_PINCH)
+			pinch_end ();
+		touch.mode = TOUCH_NONE;
+		return;
+	}
+	int w, h;
+	SDL_GetWindowSize (window, &w, &h);
+	double x0 = f0->x * w, y0 = f0->y * h, x1 = f1->x * w, y1 = f1->y * h;
+	double dist = hypot (x1 - x0, y1 - y0), cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+	if (touch.mode == TOUCH_NONE || touch.id != id ||
+	    !((touch.a == f0->id && touch.b == f1->id) || (touch.a == f1->id && touch.b == f0->id))) {
+		if (touch.mode == TOUCH_PINCH)
+			pinch_end ();
+		touch.mode = TOUCH_UNDECIDED;
+		touch.id = id;
+		touch.a = f0->id;
+		touch.b = f1->id;
+		touch.dist0 = touch.last = dist;
+		touch.cx0 = cx;
+		touch.cy0 = cy;
+		return;
+	}
+	if (touch.mode == TOUCH_UNDECIDED) {
+		double spread = fabs (dist - touch.dist0), moved = hypot (cx - touch.cx0, cy - touch.cy0);
+		if (spread < TOUCH_DECIDE && moved < TOUCH_DECIDE)
+			return;
+		touch.mode = spread > moved ? TOUCH_PINCH : TOUCH_PAN;
+	}
+	if (touch.mode == TOUCH_PINCH && touch.last > 0)
+		pinch_by (dist / touch.last, (int) cx, (int) cy, ev->timestamp);
+	touch.last = dist;
 }
 
 static void
 handle_event (const SDL_Event *ev)
-{
-	/* SDL sends the text of a key straight after its key down. Later
+{	/* SDL sends the text of a key straight after its key down. Later
 	   text, such as an input method's commit, is never the key's. */
 	bool key_handled = suppress_text;
 	suppress_text = false;
@@ -1778,6 +1939,8 @@ handle_event (const SDL_Event *ev)
 		break;
 	}
 	case SDL_MOUSEMOTION: {
+		if (ev->motion.which == SDL_TOUCH_MOUSEID && touch.mode != TOUCH_NONE)
+			break;
 		size_t y, x;
 		pixel_to_cell (ev->motion.x, ev->motion.y, &y, &x);
 		if (preview_drag) {
@@ -1828,30 +1991,54 @@ handle_event (const SDL_Event *ev)
 		   reversed them for "natural" scrolling, which turning them
 		   back would undo. */
 		float dy = ev->wheel.preciseY, dx = ev->wheel.preciseX;
+		Uint32 t = ev->wheel.timestamp;
+		SDL_Keymod mod = SDL_GetModState ();
+		/* A turn of the wheel, or a swipe and the momentum that goes on
+		   after it, zooms if Ctrl or Command was held as it began and
+		   scrolls if not. Pressing or releasing them during it, as to
+		   type ⌘S, stops it instead. */
+		bool zoom_mod = (mod & (KMOD_CTRL | KMOD_GUI)) != 0;
+		if (wheel_last == 0 || SDL_TICKS_PASSED (t, wheel_last + WHEEL_PAUSE_MS))
+			wheel_zooms = zoom_mod;
+		wheel_last = t;
+		if (zoom_mod != wheel_zooms || pinch_going (t))
+			break;
+		/* Notches for each amount; for a touchpad on macOS, which gives
+		   lines, a line is a third of one. */
+		double notch = 1;
+#ifdef __APPLE__
+		if (dy != truncf (dy) || dx != truncf (dx))
+			precise_last = t;
+		if (precise_last != 0 && !SDL_TICKS_PASSED (t, precise_last + WHEEL_PAUSE_MS))
+			notch = 1.0 / WHEEL_LINES;
+#endif
 		int wx, wy;
 		SDL_GetMouseState (&wx, &wy);
 		size_t cy, cx;
 		pixel_to_cell (wx, wy, &cy, &cx);
-		SDL_Keymod mod = SDL_GetModState ();
 		if (preview_at (cy, cx)) {
 			/* Zoom about the pointer, or move by three lines a notch. */
-			double px, py;
+			double px, py, step = WHEEL_LINES * cell_h * notch;
 			grid_pixels (wx, wy, &px, &py);
-			bool moved = (mod & (KMOD_CTRL | KMOD_GUI))
-				? dy != 0 && preview_pointer_zoom (cy, cx, px, py, pow (1.25, dy))
+			bool moved = wheel_zooms
+				? dy != 0 && preview_pointer_zoom (cy, cx, px, py, pow (1.25, dy * notch))
 				: (mod & KMOD_SHIFT)
-				? preview_pointer_scroll (cy, cx, 3.0 * cell_h * (dx - dy), 0, false)
-				: preview_pointer_scroll (cy, cx, 3.0 * cell_h * dx, -3.0 * cell_h * dy, true);
+				? preview_pointer_scroll (cy, cx, step * (dx - dy), 0, false)
+				: preview_pointer_scroll (cy, cx, step * dx, -step * dy, true);
 			if (moved)
 				redisplay_after_output ();
 			break;
 		}
-		if (mod & (KMOD_CTRL | KMOD_GUI)) {
-			zoom_by (dy);
+		if (wheel_zooms) {
+			zoom_by (dy * notch);
 			break;
 		}
+		/* A swipe mostly sideways does not scroll the text. */
+		if (fabsf (dx) > 2 * fabsf (dy))
+			break;
 		mouse_y = cy;
 		mouse_x = cx;
+		wheel_lines = (int) lround (WHEEL_LINES * notch);
 		/* Turning back does not first use up the last part notch. */
 		if ((wheel_acc > 0 && dy < 0) || (wheel_acc < 0 && dy > 0))
 			wheel_acc = 0;
@@ -1862,16 +2049,10 @@ handle_event (const SDL_Event *ev)
 		break;
 	}
 	case SDL_FINGERDOWN:
+	case SDL_FINGERMOTION:
 	case SDL_FINGERUP:
-		/* Each finger put down or lifted starts a pinch afresh. */
-		pinch_dist = 0;
-		pinching = false;
-		break;
-	case SDL_MULTIGESTURE:
-		if (ev->mgesture.numFingers == 2)
-			pinch (&ev->mgesture);
-		break;
-	case SDL_WINDOWEVENT:
+		touch_changed (&ev->tfinger);
+		break;	case SDL_WINDOWEVENT:
 		switch (ev->window.event) {
 		case SDL_WINDOWEVENT_SIZE_CHANGED:
 		case SDL_WINDOWEVENT_DISPLAY_CHANGED:
@@ -1885,6 +2066,8 @@ handle_event (const SDL_Event *ev)
 			if (!focused) {
 				tui_pointer_moved (false, 0, 0);
 				point_at (false, 0, 0);
+				pinch_end ();
+				touch.mode = TOUCH_NONE;
 			}
 			render ();
 			break;
@@ -1909,6 +2092,10 @@ handle_event (const SDL_Event *ev)
 	default:
 		if (ev->type == gui_preview_event () && gui_preview_poll ())
 			redisplay_after_output ();
+#ifdef __APPLE__
+		else if (ev->type == magnify_event)
+			magnify (&ev->user);
+#endif
 		break;
 	}
 }
@@ -2078,4 +2265,10 @@ term_mouse_position (size_t *y, size_t *x)
 	*y = mouse_y;
 	*x = mouse_x;
 	return true;
+}
+
+int
+term_wheel_lines (void)
+{
+	return wheel_lines;
 }

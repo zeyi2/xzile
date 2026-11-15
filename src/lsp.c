@@ -1024,7 +1024,7 @@ popup_event (const TuiEvent *ev, void *data)
 {
 	(void) data;
 	if (ev->kind == TUI_WHEEL) {
-		cs.top = MAX (0, MIN (cs.top + ev->wheel * 3, (int) cs.nshown - POPUP_ROWS));
+		cs.top = MAX (0, MIN (cs.top + ev->wheel * term_wheel_lines (), (int) cs.nshown - POPUP_ROWS));
 		return true;
 	}
 	if (ev->kind != TUI_PRESS)

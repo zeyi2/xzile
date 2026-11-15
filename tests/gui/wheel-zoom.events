@@ -1,6 +1,5 @@
-# Ctrl and the wheel, and a pinch, zoom the text a font size for each
-# notch or PINCH_STEP, however many events a touchpad splits it into;
-# Command-minus zooms out by one again.
+# Ctrl and the wheel zoom the text a font size a notch, however many
+# events a touchpad splits it into; Command-minus zooms out by one.
 sleep 200
 size start
 wheel 2 0 0 0.25 ctrl
@@ -14,27 +13,19 @@ down - gui
 sleep 300
 size back
 same start back
-# Two fingers moved together, as to scroll, do not zoom.
-move 2 0
-finger
-pinch 0.005
-pinch -0.004
-pinch 0.004
+# A turn that began without Ctrl, such as the momentum of a swipe, does
+# not zoom when Ctrl is pressed during it, nor does one begun with it
+# once it is released.
+wheel 2 0 0 0.5
+wheel 2 0 0 1 ctrl
+wheel 2 0 0 1 ctrl
 sleep 300
-size scrolled
-same start scrolled
-# 0.078 is 2.6 steps: two in, then two out again.
-finger
-pinch 0.008
-pinch 0.07
+wheel 2 0 0 1 ctrl
+wheel 2 0 0 1
+wheel 2 0 0 1
 sleep 300
-size pinched
-differ start pinched
+size momentum
 down - gui
 sleep 300
-size one
-differ start one
-down - gui
-sleep 300
-size two
-same start two
+size momentum-back
+same start momentum-back

@@ -945,7 +945,7 @@ scrollbar_event (const TuiEvent *ev, void *data)
 	case TUI_RELEASE:
 		return true;
 	case TUI_WHEEL: {
-		double to = d->s.offset + ev->wheel * 3;
+		double to = d->s.offset + ev->wheel * term_wheel_lines ();
 		d->scroll_to (to < 0 ? 0 : to > range ? range : to, d->data, ev->a, ev->b);
 		return true;
 	}
