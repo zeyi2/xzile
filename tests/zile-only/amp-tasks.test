@@ -1,0 +1,290 @@
+#!/bin/sh
+# Amp mode: the task list of M-x amp-tasks, and the threads' terminals
+#
+# Copyright (c) 2026 Zeyi2 <zeyi2@nekoarch.cc>
+#
+# This file is part of XZile.
+#
+# XZile is free software; you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 3, or (at your option)
+# any later version.
+#
+# XZile is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, see <https://www.gnu.org/licenses/>.
+
+# Run by run-tests.sh with XZILE set. amp-program is a shell script
+# standing in for the Amp CLI, which logs how it is run. Prints why on
+# failure.
+
+set -u
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/xzile-amp.XXXXXX") || exit 1
+trap 'rm -rf "$work"' EXIT
+H=$work/home
+mkdir "$H" "$work/bin" "$work/alpha"
+FAKE_AMP_DIR=$work
+FAKE_AMP_LOG=$work/log
+export FAKE_AMP_DIR FAKE_AMP_LOG
+
+fail () {
+	printf '%s\n' "$*"
+	exit 1
+}
+
+# What `amp threads list --json', `amp top --stream-jsonl' and `amp
+# threads continue' print. $work/total threads are listed (5 if it is
+# missing); top gives a second snapshot 3 seconds after the first if
+# $work/top-more exists; the TUI exits on RET.
+cat > "$work/bin/amp" <<'SH'
+#!/bin/sh
+log=$FAKE_AMP_LOG
+case "$1 $2" in
+"threads list")
+	echo "list $*" >> "$log"
+	if [ -f "$FAKE_AMP_DIR/list-fails" ]; then
+		echo "Error: not logged in" >&2
+		exit 1
+	fi
+	offset=0 limit=100
+	while [ $# -gt 0 ]; do
+		case $1 in
+		--offset) offset=$2; shift ;;
+		--limit) limit=$2; shift ;;
+		esac
+		shift
+	done
+	total=$(cat "$FAKE_AMP_DIR/total" 2>/dev/null || echo 5)
+	a=file://$FAKE_AMP_DIR/alpha
+	printf '['
+	i=$offset sep=
+	while [ "$i" -lt "$total" ] && [ "$i" -lt $((offset + limit)) ]; do
+		case $i in
+		0) t='{"id":"T-aaa1","title":"Fix the parser","updated":"2026-01-01T00:00:00.000Z","tree":"'$a'","messageCount":3}' ;;
+		1) t='{"id":"T-aaa2","title":"Write the docs","updated":"2026-01-01T00:00:00.000Z","tree":"'$a'","messageCount":3}' ;;
+		2) t='{"id":"T-bbb1","title":"Ship it","updated":"2025-12-01T00:00:00.000Z","tree":"file:///nowhere/beta","messageCount":3}' ;;
+		3) t='{"id":"T-ccc1","title":"Old thing","updated":"2025-11-01T00:00:00.000Z","tree":"file:///nowhere/gamma","messageCount":3}' ;;
+		4) t='{"id":"T-ddd1","title":"No tree","updated":"2025-10-01T00:00:00.000Z","messageCount":1}' ;;
+		*) t='{"id":"T-p'$i'","title":"Page thread '$i'","updated":"2025-01-01T00:00:00.000Z","tree":"file:///nowhere/old","messageCount":1}' ;;
+		esac
+		printf '%s%s' "$sep" "$t"
+		sep=,
+		i=$((i + 1))
+	done
+	printf ']\n'
+	;;
+"top --stream-jsonl")
+	echo "top" >> "$log"
+	echo '{"updatedAt":"2026-01-02T00:00:00.000Z","threads":[],"reconnecting":false}'
+	echo 'Warning: not a snapshot'
+	echo '{"updatedAt":"2026-01-02T00:00:00.000Z","threads":[{"id":"T-aaa1","title":"Fix the parser","url":"u","project":"Alpha","status":"working","updatedAt":"2026-01-02T00:00:00.000Z","working":true,"executorConnected":true},{"id":"T-bbb1","title":"Ship it","project":"Beta","status":"12m","working":false,"executorConnected":true},{"id":"T-ccc1","title":"Old thing","project":"Gamma","status":"3d","working":false,"executorConnected":false},{"id":"T-new1","title":"Brand new","project":"Alpha","status":"working","updatedAt":"2026-01-03T00:00:00.000Z","working":true,"executorConnected":true}],"reconnecting":false}'
+	if [ -f "$FAKE_AMP_DIR/top-more" ]; then
+		sleep 3
+		echo '{"updatedAt":"2026-01-02T00:00:00.000Z","threads":[{"id":"T-new2","title":"Newer still","project":"Beta","status":"working","updatedAt":"2026-01-04T00:00:00.000Z","working":true,"executorConnected":true},{"id":"T-aaa1","title":"Fix the parser","project":"Alpha","status":"working","updatedAt":"2026-01-02T00:00:00.000Z","working":true,"executorConnected":true},{"id":"T-bbb1","title":"Ship it","project":"Beta","status":"12m","working":false,"executorConnected":true},{"id":"T-new1","title":"Brand new","project":"Alpha","status":"working","updatedAt":"2026-01-03T00:00:00.000Z","working":true,"executorConnected":true}],"reconnecting":true}'
+	fi
+	exec sleep 600
+	;;
+"threads continue")
+	if [ -t 0 ] && [ -t 1 ]; then tty=yes; else tty=no; fi
+	echo "continue $3 tty=$tty dir=$(pwd)" >> "$log"
+	printf 'Amp TUI for %s\n' "$3"
+	read -r line
+	;;
+*)
+	echo "fake amp: unknown command: $*" >&2
+	exit 2
+	;;
+esac
+SH
+chmod +x "$work/bin/amp"
+
+# Run the editor in $work on the Lisp `$1', with amp-program set,
+# then quit, killing any terminals.
+edit () {
+	rm -f "$work/log" "$work/out"
+	printf '(setq amp-program "%s")\n%s\n(execute-kbd-macro "\\C-x\\C-cyes\\r")\n' "$work/bin/amp" "$1" > "$work/keys.el"
+	errors=$(cd "$work" && HOME=$H "$XZILE" --no-init-file --load "$work/keys.el" </dev/null 2>&1 >/dev/null)
+	[ $? -eq 0 ] || fail "$1: exit status: $errors"
+	[ -z "$errors" ] || fail "$1: output on stderr: $errors"
+	touch "$work/out" "$work/log"
+}
+
+# Lisp adding the current buffer to $work/out, and coming back to it,
+# the buffer $1 (*Amp Tasks* by default), with point at its start.
+dump () {
+	printf '(mark-whole-buffer)
+(copy-region-as-kill (point) (mark))
+(find-file "%s")
+(goto-char (point-max))
+(yank)
+(save-buffer)
+(switch-to-buffer "%s")' "$work/out" "${1:-*Amp Tasks*}"
+}
+
+# The line of $work/out for the thread titled $1.
+row () {
+	grep -E "^. [a-z]+ +[A-Za-z-]+ +[0-9a-z-]+ +$1\$" "$work/out"
+}
+
+# 1. The list has each thread with its live status and project from
+# amp top, merged by ID: unknown for those top does not report, the
+# project of a listed thread top does not report learned from others of
+# its tree. A thread only top knows of comes first.
+edit "(amp-tasks)
+(sit-for 1.5)
+$(dump)"
+head -n 1 "$work/out" | grep -q '^  Amp tasks: 6 threads, 2 working, 1 idle (live)$' ||
+	fail "step 1: header: $(cat "$work/out")"
+sed -n 4p "$work/out" | grep -q '^  STATUS  *PROJECT  *UPDATED  *TITLE$' || fail "step 1: columns: $(cat "$work/out")"
+sed -n 5p "$work/out" | grep -q 'Brand new$' || fail "step 1: new thread not first: $(cat "$work/out")"
+row 'Brand new' | grep -q '^  working  Alpha ' || fail "step 1: Brand new: $(cat "$work/out")"
+row 'Fix the parser' | grep -q '^  working  Alpha ' || fail "step 1: Fix the parser: $(cat "$work/out")"
+row 'Write the docs' | grep -q '^  unknown  Alpha ' || fail "step 1: Write the docs: $(cat "$work/out")"
+row 'Ship it' | grep -q '^  idle     Beta ' || fail "step 1: Ship it: $(cat "$work/out")"
+row 'Old thing' | grep -q '^  offline  Gamma ' || fail "step 1: Old thing: $(cat "$work/out")"
+row 'No tree' | grep -q '^  unknown  -  ' || fail "step 1: No tree: $(cat "$work/out")"
+[ "$(LC_ALL=C sort "$work/log")" = "list threads list --json --limit 100
+top" ] || fail "step 1: amp was run as: $(cat "$work/log")"
+
+# 2. RET opens a thread's Amp on a pseudo-terminal, in the directory it
+# was started in, and selects it; RET again, and M-x amp-tasks, reuse
+# it; C-o shows another, staying in the list. > marks both.
+edit "(amp-tasks)
+(sit-for 1.5)
+(goto-line 6)
+(execute-kbd-macro \"\\r\")
+(sit-for 1)
+$(dump '*amp: Fix the parser*')
+(other-window 1)
+(goto-line 6)
+(execute-kbd-macro \"\\r\")
+(sit-for 0.5)
+(amp-tasks)
+(goto-line 6)
+(amp-tasks-open)
+(sit-for 0.5)
+(other-window 1)
+(goto-line 7)
+(execute-kbd-macro \"\\C-o\")
+(sit-for 1)
+$(dump)
+(list-buffers)
+(switch-to-buffer \"*Buffer List*\")
+$(dump)"
+[ "$(grep -c '^continue' "$work/log")" -eq 2 ] || fail "step 2: amp was run as: $(cat "$work/log")"
+grep -q "^continue T-aaa1 tty=yes dir=$work/alpha\$" "$work/log" || fail "step 2: $(cat "$work/log")"
+grep -q "^continue T-aaa2 tty=yes dir=$work/alpha\$" "$work/log" || fail "step 2: $(cat "$work/log")"
+# The terminal has no text but on the screen: the list is there once.
+[ "$(grep -c '^  Amp tasks:' "$work/out")" -eq 1 ] || fail "step 2: selection: $(cat "$work/out")"
+row 'Fix the parser' | grep -q '^> working' || fail "step 2: not marked: $(cat "$work/out")"
+row 'Write the docs' | grep -q '^> unknown' || fail "step 2: not marked: $(cat "$work/out")"
+row 'Ship it' | grep -q '^  idle' || fail "step 2: marked: $(cat "$work/out")"
+[ "$(grep -c '\*amp: Fix the parser\*' "$work/out")" -eq 1 ] || fail "step 2: buffers: $(cat "$work/out")"
+grep -q '\*amp: Write the docs\*' "$work/out" || fail "step 2: buffers: $(cat "$work/out")"
+
+# 3. When Amp exits, its thread is no longer marked; RET starts it
+# again in the same buffer. Killing that buffer unmarks it too.
+edit "(amp-tasks)
+(sit-for 1.5)
+(goto-line 6)
+(amp-tasks-open)
+(sit-for 1)
+(execute-kbd-macro \"\\r\")
+(sit-for 1)
+(other-window 1)
+$(dump)
+(goto-line 6)
+(amp-tasks-open)
+(sit-for 1)
+(other-window 1)
+$(dump)
+(list-buffers)
+(switch-to-buffer \"*Buffer List*\")
+$(dump)
+(execute-kbd-macro \"\\C-xk*amp: Fix the parser*\\ryes\\r\")
+$(dump)"
+[ "$(grep -c '^continue T-aaa1 tty=yes' "$work/log")" -eq 2 ] || fail "step 3: amp was run as: $(cat "$work/log")"
+[ "$(grep -c 'Fix the parser$' "$work/out")" -eq 3 ] || fail "step 3: $(cat "$work/out")"
+grep 'Fix the parser$' "$work/out" | sed -n 1p | grep -q '^  working' || fail "step 3: still marked: $(cat "$work/out")"
+grep 'Fix the parser$' "$work/out" | sed -n 2p | grep -q '^> working' || fail "step 3: not marked: $(cat "$work/out")"
+grep 'Fix the parser$' "$work/out" | sed -n 3p | grep -q '^  working' || fail "step 3: still marked: $(cat "$work/out")"
+[ "$(grep -c '\*amp: Fix the parser\*' "$work/out")" -eq 1 ] || fail "step 3: buffers: $(cat "$work/out")"
+
+# 4. As amp top reports changes, point stays on its thread; one top no
+# longer reports becomes unknown. g lists the threads again, keeping
+# point on its thread too.
+touch "$work/top-more"
+note_id="(amp-tasks-copy-id)
+(switch-to-buffer \"*scratch*\")
+(goto-char (point-max))
+(yank)
+(insert \" \")
+(switch-to-buffer \"*Amp Tasks*\")"
+edit "(amp-tasks)
+(sit-for 1.5)
+(goto-line 8)
+(forward-char 3)
+(switch-to-buffer \"*scratch*\")
+(erase-buffer)
+(switch-to-buffer \"*Amp Tasks*\")
+$note_id
+(sit-for 3)
+$note_id
+(execute-kbd-macro \"g\")
+(sit-for 1)
+$note_id
+$(dump)
+(switch-to-buffer \"*scratch*\")
+$(dump)"
+rm -f "$work/top-more"
+head -n 1 "$work/out" | grep -q '(reconnecting...)$' || fail "step 4: header: $(cat "$work/out")"
+sed -n 5p "$work/out" | grep -q 'Newer still$' || fail "step 4: new thread not first: $(cat "$work/out")"
+row 'Old thing' | grep -q '^  unknown  Gamma ' || fail "step 4: Old thing: $(cat "$work/out")"
+tail -n 1 "$work/out" | grep -q '^T-bbb1 T-bbb1 T-bbb1 $' || fail "step 4: point moved: $(cat "$work/out")"
+[ "$(grep -c '^list' "$work/log")" -eq 2 ] && [ "$(grep -c '^top' "$work/log")" -eq 1 ] ||
+	fail "step 4: amp was run as: $(cat "$work/log")"
+
+# 5. / shows the threads of one project; with no project, all of them.
+edit "(amp-tasks)
+(sit-for 1.5)
+(amp-tasks-filter \"Alpha\")
+$(dump)
+(amp-tasks-filter \"\")
+$(dump)"
+head -n 1 "$work/out" | grep -q '^  Amp tasks in Alpha: 3 of 6 threads, 2 working (live)$' ||
+	fail "step 5: header: $(cat "$work/out")"
+[ "$(grep -c 'Ship it$' "$work/out")" -eq 1 ] || fail "step 5: $(cat "$work/out")"
+[ "$(grep -c 'Fix the parser$' "$work/out")" -eq 2 ] || fail "step 5: $(cat "$work/out")"
+
+# 6. A full page can be followed by more with +; g then lists as many.
+echo 150 > "$work/total"
+edit "(amp-tasks)
+(sit-for 1.5)
+$(dump)
+(execute-kbd-macro \"+\")
+(sit-for 1.5)
+(execute-kbd-macro \"g\")
+(sit-for 1.5)
+$(dump)"
+rm -f "$work/total"
+grep -q '^  Amp tasks: 101 threads' "$work/out" || fail "step 6: first page: $(head -n 1 "$work/out")"
+grep -q '^  + lists 100 more$' "$work/out" || fail "step 6: no more: $(cat "$work/out")"
+tail -n 1 "$work/out" | grep -q 'Page thread 149$' || fail "step 6: last: $(tail -n 3 "$work/out")"
+[ "$(grep -c '^  + lists' "$work/out")" -eq 1 ] || fail "step 6: more after the last page"
+grep -q '^list threads list --json --limit 100 --offset 100$' "$work/log" &&
+	grep -q '^list threads list --json --limit 200$' "$work/log" || fail "step 6: amp was run as: $(cat "$work/log")"
+
+# 7. Why amp cannot list the threads is said.
+touch "$work/list-fails"
+edit "(amp-tasks)
+(sit-for 1.5)
+$(dump)"
+rm -f "$work/list-fails"
+head -n 1 "$work/out" | grep -q '^  Amp tasks: cannot list threads: Error: not logged in$' ||
+	fail "step 7: $(cat "$work/out")"
+exit 0

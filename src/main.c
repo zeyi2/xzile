@@ -368,6 +368,7 @@ main (int argc, char **argv)
 	html_mode_init ();
 	markdown_mode_init ();
 	archive_mode_init ();
+	amp_mode_init ();
 	selectors_init ();
 	eval_init ();
 	file_init ();

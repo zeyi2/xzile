@@ -591,6 +591,7 @@ typedef struct Preview Preview;
 typedef struct Html Html;
 typedef struct Markdown Markdown;
 typedef struct Archive Archive;
+typedef struct Amp Amp;
 typedef struct Mode Mode;
 typedef struct CommentStyle CommentStyle;
 typedef struct Remote Remote;
@@ -668,6 +669,8 @@ struct Buffer {
 	Html *html;		/* HTML preview window state, or NULL. */
 	Markdown *markdown;	/* Markdown live preview state, or NULL. */
 	Archive *archive;	/* Archive listing state, or NULL. */
+	Amp *amp;		/* Amp task list state, or NULL. */
+	char *amp_thread;	/* The Amp thread a terminal runs, or NULL. */
 	char *mode_label;	/* Mode line name overriding the highlighter's. */
 	LspDoc *lsp;		/* Language server state, or NULL. */
 
@@ -866,9 +869,9 @@ typedef struct {
 } LinkSpan;
 
 /* What a click on a link does: visit a file in another window (see
-   window_for_link), list a directory in the same window, or either, as
-   a remote name turns out to be. */
-enum LinkKind { LINK_FILE, LINK_DIR, LINK_FILE_OR_DIR };
+   window_for_link), list a directory in the same window, either, as a
+   remote name turns out to be, or show a terminal in another window. */
+enum LinkKind { LINK_FILE, LINK_DIR, LINK_FILE_OR_DIR, LINK_TERMINAL };
 
 /* A link on the screen: row `y', columns [x0, x1). `hint' (to free)
    says, in lines, where it goes and what a click on it does. */
@@ -1201,6 +1204,13 @@ bool shell_process_alive (const Buffer *bp);
 /* An id of the program started last in terminal `bp', different for
    each program started in any terminal; 0 if `bp' is not a terminal. */
 unsigned long shell_session (const Buffer *bp);
+/* Run `argv' on a pseudo-terminal in `dir', or the current buffer's
+   directory if NULL, in the terminal buffer `bp', whose program has
+   exited, or if `bp' is NULL in a new one called `name' (made unique);
+   `program' names it in messages. The buffer becomes current; NULL,
+   having said why, if `argv' cannot be started. */
+Buffer *terminal_start (Buffer *bp, const char *name, const char *const *argv, const char *program,
+			const char *dir);
 bool shell_draw (Window *wp, size_t topline, size_t leftcol);
 bool shell_cursor (Window *wp, size_t *y, size_t *x);
 bool shell_send_paste (Buffer *bp, const char *text);
@@ -1374,6 +1384,19 @@ void html_mode_init (void);
 Buffer *archive_visit (const char *filename);
 void archive_free (Buffer *bp);
 void archive_mode_init (void);
+
+/* Amp threads, listed with their live status and opened in their TUI
+   in terminals (modes/amp.c). */
+
+void amp_free (Buffer *bp);
+/* Note that a terminal running Amp for a thread started or exited. */
+void amp_sessions_changed (void);
+/* The thread title amp_follow_link would open at byte `i' of the line
+   at offset `lo' of `bp', described in `*target' (to free); false if
+   there is none. */
+bool amp_link_at (Buffer *bp, size_t lo, size_t i, LinkSpan *span, char **target);
+bool amp_follow_link (size_t o);
+void amp_mode_init (void);
 
 /*--------------------------------------------------------------------------
  * Speech input (speech.c).

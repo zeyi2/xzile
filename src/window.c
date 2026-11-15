@@ -417,8 +417,9 @@ move_point_to_cell (size_t y, size_t x)
 static bool link_followed;
 
 /* Follow the link, if any, at row `y', column `x' of the current
-   window, at point if `on_text': a file name in Dired, or a reference
-   to a place in a file in a terminal or a compilation buffer. */
+   window, at point if `on_text': a file name in Dired, a thread in the
+   Amp task list, or a reference to a place in a file in a terminal or
+   a compilation buffer. */
 static bool
 follow_link (size_t y, size_t x, bool on_text)
 {
@@ -428,6 +429,8 @@ follow_link (size_t y, size_t x, bool on_text)
 		return false;
 	if (cur_bp->dired != NULL)
 		return dired_follow_link (buffer_pt (cur_bp));
+	if (cur_bp->amp != NULL)
+		return amp_follow_link (buffer_pt (cur_bp));
 	if (cur_bp->shell != NULL || cur_bp->compilation != NULL)
 		return follow_reference_at (cur_wp, buffer_pt (cur_bp));
 	return false;
@@ -468,6 +471,8 @@ link_hint (Window *wp, const char *target, enum LinkKind kind)
 		action = "Click to list it in this window";
 	else if (kind == LINK_FILE_OR_DIR)
 		action = "Click to open it, or to list it here if it is a directory";
+	else if (kind == LINK_TERMINAL)
+		action = "Click to open it in a terminal in another window";
 	else if (window_left_of (wp) != NULL)
 		action = "Click to open it in the window on the left";
 	else if (head_wp->next == NULL && wp->fwidth >= LINK_SPLIT_WIDTH)
@@ -506,6 +511,10 @@ link_at (size_t y, size_t x, ScreenLink *link)
 		if (bp->dired != NULL) {
 			if (!dired_link_at (bp, lo, i, &span, &target, &kind))
 				return false;
+		} else if (bp->amp != NULL) {
+			if (!amp_link_at (bp, lo, i, &span, &target))
+				return false;
+			kind = LINK_TERMINAL;
 		} else if ((bp->shell == NULL && bp->compilation == NULL) || !references_followable (bp) ||
 			   !reference_line_link_at (bp, lo, i, &span, &target))
 			return false;

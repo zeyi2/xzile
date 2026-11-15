@@ -226,6 +226,8 @@ on_process_exit (Process *p, int status, void *owner)
 	vterm_write (sh->vt, msg, strlen (msg));
 	free (msg);
 	enter_line_mode (sh);
+	if (sh->bp->amp_thread != NULL)
+		amp_sessions_changed ();
 }
 
 
@@ -971,11 +973,12 @@ init_maps (void)
 }
 
 /* Start `argv' in the terminal buffer `bp', whose program has exited,
-   or if `bp' is NULL in a new buffer called `name' (made unique). On
+   or if `bp' is NULL in a new buffer called `name' (made unique), in
+   the local directory `dir', or the current buffer's if NULL. On
    another machine, `r' is it and `rdir' the directory there. */
 static bool
 start_terminal (Buffer *bp, const char *name, const char *const *argv, const char *exec_path, const char *program,
-		Remote *r, const char *rdir)
+		Remote *r, const char *rdir, const char *dir)
 {
 	init_maps ();
 
@@ -993,7 +996,9 @@ start_terminal (Buffer *bp, const char *name, const char *const *argv, const cha
 		"INSIDE_XZILE=1",
 		NULL
 	};
-	sh->proc = process_start (argv, exec_path, cur_bp->dir, true, rows, cols, env,
+	if (dir == NULL)
+		dir = cur_bp->dir;
+	sh->proc = process_start (argv, exec_path, dir, true, rows, cols, env,
 				  on_output, on_process_exit, sh);
 	if (sh->proc == NULL) {
 		minibuf_error ("Cannot start %s", program);
@@ -1005,7 +1010,7 @@ start_terminal (Buffer *bp, const char *name, const char *const *argv, const cha
 	}
 
 	/* Copy first: `bp' may be the current buffer. */
-	char *dir = xstrdup (cur_bp->dir);
+	char *own_dir = xstrdup (dir);
 	if (bp == NULL) {
 		bp = buffer_new (NULL);
 		bp->name = buffer_unique_name (name);
@@ -1014,13 +1019,19 @@ start_terminal (Buffer *bp, const char *name, const char *const *argv, const cha
 	} else
 		shell_free (bp);
 	free (bp->dir);
-	bp->dir = dir;
+	bp->dir = own_dir;
 	bp->remote = r;
 	bp->shell = sh;
 	sh->bp = bp;
 	enter_char_mode (sh);
 	buffer_switch_to (bp, true);
 	return true;
+}
+
+Buffer *
+terminal_start (Buffer *bp, const char *name, const char *const *argv, const char *program, const char *dir)
+{
+	return start_terminal (bp, name, argv, NULL, program, NULL, NULL, dir) ? cur_bp : NULL;
 }
 
 static char *
@@ -1064,7 +1075,7 @@ start_remote_terminal (Buffer *bp, const char *name, Remote *r, const char *dir,
 				: strlen (shell));
 	char *base = path_basename (first);
 	char *shown = xasprintf ("%s on ssh:%s", base, remote_label (r));
-	bool ok = start_terminal (bp, name, argv, NULL, shown, r, dir);
+	bool ok = start_terminal (bp, name, argv, NULL, shown, r, dir, NULL);
 	free (shown);
 	free (base);
 	free (first);
@@ -1127,7 +1138,7 @@ F_shell (long uniarg, Args *args)
 		char *base = path_basename (shell);
 		char *argv0 = xstrcat3 ("-", base, "");
 		const char *argv[] = { argv0, NULL };
-		ok = start_terminal (bp, name, argv, shell, base, NULL, NULL);
+		ok = start_terminal (bp, name, argv, shell, base, NULL, NULL, NULL);
 		free (argv0);
 		free (base);
 		free (shell);
@@ -1169,7 +1180,7 @@ F_term (long uniarg, Args *args)
 		const char *argv[] = { "/bin/sh", "-c", cmd, NULL };
 		char *first = xstrndup (program, strcspn (program, " \t"));
 		char *base = path_basename (first);
-		ok = start_terminal (NULL, "*terminal*", argv, NULL, base, NULL, NULL);
+		ok = start_terminal (NULL, "*terminal*", argv, NULL, base, NULL, NULL, NULL);
 		free (base);
 		free (first);
 		free (cmd);

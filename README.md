@@ -291,6 +291,66 @@ Single members cannot be viewed or extracted, nor archives changed in
 place, and remote archives are visited as files. zip and 7z listings
 do not say where links point, so those links are checked once
 extracted. A `.rar` needs a 7-Zip that reads RAR, and cannot be made.
+
+### Amp tasks
+
+`M-x amp-tasks` lists your [Amp](https://ampcode.com) threads in a
+read-only buffer, `*Amp Tasks*`, as Dired lists files: each thread's
+live status, project, age and title, newest first. It is a workbench
+for many threads at once: open each in its Amp TUI beside the list,
+and come back to the list to see which are working.
+
+```
+  Amp tasks: 54 threads, 1 working, 3 idle (live)
+  RET opens a thread, C-o shows it, / picks a project, g refreshes, q quits
+
+  STATUS   PROJECT       UPDATED  TITLE
+  working  xzile         26m      Amp tasks mode
+> idle     workspace     30m      Amp TUI research
+  offline  llvm-project  5h       RISC-V frame sizing
+  unknown  llvm-project  2d       GlobalISel memset expansion
+```
+
+| Key | Command | |
+|-----|---------|-|
+| `RET` `o` | `amp-tasks-open` | open the thread in its TUI in another window, and select it |
+| `C-o` | `amp-tasks-display` | the same, staying in the list |
+| `/` | `amp-tasks-filter` | show one project's threads (RET picks the one at point), or all |
+| `g` | `amp-tasks-refresh` | list the threads again |
+| `+` | `amp-tasks-more` | list 100 older threads |
+| `w` | `amp-tasks-copy-id` | copy the thread's ID |
+| `n` `p` | `next-line`, `previous-line` | move |
+| `q` | `quit-window` | bury the buffer |
+
+A click on a title opens the thread too. The thread opens in a terminal
+buffer, `*amp: TITLE*`, running `amp threads continue ID` on a
+pseudo-terminal (on a pipe Amp would run in execute mode), in the
+directory the thread was started in if it is on this machine. Each
+thread has one such terminal: opening it again, from the list or with
+`M-x amp-tasks`, goes back to it while Amp runs there, and starts Amp
+again in the same buffer once it has exited. `>` marks the threads
+whose terminal is running. The terminal is shown in a window showing
+another thread already, else in another window; a sole window is
+split, side by side if it is 140 columns wide or more. `C-x o` comes
+back to the list.
+
+Everything comes from the Amp CLI's JSON output, `amp-program`
+(`amp`): the threads from `amp threads list --json`, a hundred at a
+time, and their status and project names from one `amp top
+--stream-jsonl`, started with the list and kept running while it
+lives, whose snapshots are merged into it by thread ID as they come.
+Point stays on its thread as the list changes. A thread `amp top` does
+not report is shown as `unknown`; one it reports that is not listed
+yet (a new one) comes first. The list has no project, only the
+directory a thread was started in, so a thread `amp top` does not
+report takes the project it gave for another thread started in the
+same directory, or else the directory's name. `/` filters by these
+names. If `amp top` stops, the header says why, and `g` starts it
+again.
+
+`amp top --stream-jsonl` is experimental: a line that is not a
+snapshot is ignored. Archived threads are not listed, as `amp threads
+list` does not list them.
 ### Speech input
 
 `C-x C-d` (`speech-input`) turns speech into text, in `xzile` and the

@@ -66,6 +66,18 @@ GNU Zile NEWS                                         -*- outline -*-
   Z extracts the archives marked or at point, and c (archive-compress)
   makes a .zip, .tar.gz, .tar.bz2, .tar.xz, .tar.zst or .7z archive of
   the files, asking before replacing one.
+
+  Amp tasks: M-x amp-tasks lists your Amp threads as Dired lists
+  files, with each one's live status (working, idle, offline, or
+  unknown), project, age and title, from `amp threads list --json'
+  and one `amp top --stream-jsonl' merged by thread ID, following
+  changes as they come and keeping point on its thread. RET or a
+  click opens a thread's Amp TUI in a terminal in another window,
+  running `amp threads continue' on a pseudo-terminal; each thread has
+  one, reused while Amp runs there and marked `>'. C-o shows it
+  without leaving the list, / shows one project's threads, g lists
+  them again, + lists more and w copies the ID. amp-program names the
+  Amp CLI.
   Dired, a directory editor as in Emacs. Open it with C-x d (dired),
   C-x C-j (dired-jump), or by visiting a directory. In a Dired buffer:
 

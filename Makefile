@@ -114,6 +114,7 @@ CORE_OBJS = \
 # need only the C library (archives are read and written by tar, unzip
 # and zip, or 7z); what draws images and PDFs is in xzile-gui alone.
 MODE_OBJS = \
+	modes/amp.o \
 	modes/archive.o \
 	modes/archive_list.o \
 	modes/html.o \
@@ -185,7 +186,7 @@ GUI_RENDER_OBJS = modes/image_decode.o modes/pdf_render.o
 $(OBJS) src/gui.o $(GUI_MODE_OBJS) $(GUI_RENDER_OBJS) src/estr-test.o src/layout-test.o src/tui-test.o modes/preview-test.o modes/archive-test.o src/lsp-test.o src/vterm-test.o: src/xzile.h
 src/screen.o src/term.o src/gui.o src/tui.o modes/gui_preview.o: src/screen.h
 src/tui.o src/term_redisplay.o src/picker.o src/window.o src/bind.o src/term.o src/gui.o src/tui-test.o src/speech.o src/lsp.o: src/tui.h
-src/lsp.o src/lsp_json.o src/lsp_worker.o src/lsp-test.o: src/lsp.h
+src/lsp.o src/lsp_json.o src/lsp_worker.o src/lsp-test.o modes/amp.o: src/lsp.h
 modes/image.o modes/image_probe.o modes/pdf.o modes/preview.o modes/preview_view.o: modes/preview.h
 $(GUI_MODE_OBJS) $(GUI_RENDER_OBJS) modes/preview-test.o: modes/preview.h
 src/gui.o modes/gui_preview.o: modes/gui_preview.h
