@@ -3,6 +3,7 @@
 /layout-test
 /tui-test
 /lsp-test
+/vterm-test
 /mkdotzile
 /dotzile.sample
 /xzile-gui

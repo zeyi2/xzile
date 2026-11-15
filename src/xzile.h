@@ -421,6 +421,8 @@ int vterm_cols (const VTerm *t);
 const VCell *vterm_cell (const VTerm *t, int y, int x);
 void vterm_cursor (const VTerm *t, int *y, int *x);
 bool vterm_cursor_visible (const VTerm *t);
+/* End synchronized output, as when the program has exited. */
+void vterm_end_sync (VTerm *t);
 bool vterm_app_cursor (const VTerm *t);
 bool vterm_bracketed_paste (const VTerm *t);
 bool vterm_mouse_tracking (const VTerm *t);

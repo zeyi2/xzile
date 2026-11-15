@@ -96,6 +96,7 @@ static struct {
 	unsigned commands;	/* Commands done. */
 	unsigned error_after;	/* The error goes once more are done. */
 	bool shown;
+	bool on_top;		/* The panel stays at the top until the session ends. */
 	bool wave_shown;
 	SpeechWave wave;
 } sp;
@@ -160,6 +161,7 @@ end_session (void)
 	sb_free (&sp.line);
 	sb_init (&sp.line);
 	sp.state = IDLE;
+	sp.on_top = false;
 	hide ();
 }
 
@@ -776,9 +778,13 @@ draw (void *data)
 	TuiRegionSpec spec = { TUI_KEY (SPEECH_KIND, 0), panel_event, NULL, 0, 0, 0, TUI_CURSOR_DEFAULT, true };
 
 	/* Above the bottom mode line, unless that would hide the cursor,
-	   or the minibuffer is read, perhaps with a picker there. */
+	   or the minibuffer is read, perhaps with a picker there. Once at
+	   the top it stays there: a program in a terminal may move the
+	   cursor up and down as it redraws, and the panel would flicker. */
 	int py = height - 2 - ph;
 	if (term_minibuf_active () || ((int) cy >= py && (int) cy < py + ph))
+		sp.on_top = true;
+	if (sp.on_top)
 		py = height >= ph + 6 ? 1 : 0;
 	tui_render (tui_clickable (&spec, tui_panel (&panel, body)), (TuiRect) { (width - pw) / 2, py, pw, ph });
 	free (badge);

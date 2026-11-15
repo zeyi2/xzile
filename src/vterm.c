@@ -65,6 +65,10 @@ struct VTerm {
 	int top, bot;		/* Scrolling region, inclusive. */
 	bool origin, autowrap, insert;
 	bool app_cursor, app_keypad, cursor_visible, bracketed_paste;
+	/* Synchronized output (mode 2026): the cursor shown is the one
+	   when the update began, not where the redraw has moved it. */
+	bool synced, sync_visible;
+	int sync_cy, sync_cx;
 	int mouse_mode;		/* 0, or the DECSET mode: 9, 1000, 1002 or 1003. */
 	int mouse_enc;		/* 0 (X10 bytes), or 1005, 1006 or 1015. */
 	bool *tabs;
@@ -221,6 +225,7 @@ reset (VTerm *t)
 	t->app_cursor = t->app_keypad = false;
 	t->cursor_visible = true;
 	t->bracketed_paste = false;
+	t->synced = false;
 	t->mouse_mode = t->mouse_enc = 0;
 	t->g0_graphics = t->g1_graphics = t->shift_out = false;
 	t->on_alt = false;
@@ -314,6 +319,7 @@ vterm_resize (VTerm *t, int rows, int cols)
 	t->wrap_pending = false;
 	t->top = 0;
 	t->bot = rows - 1;
+	t->synced = false;
 	reset_tabs (t);
 }
 
@@ -341,14 +347,20 @@ vterm_cell (const VTerm *t, int y, int x)
 void
 vterm_cursor (const VTerm *t, int *y, int *x)
 {
-	*y = t->cy;
-	*x = t->cx;
+	*y = t->synced ? t->sync_cy : t->cy;
+	*x = t->synced ? t->sync_cx : t->cx;
 }
 
 bool
 vterm_cursor_visible (const VTerm *t)
 {
-	return t->cursor_visible;
+	return t->synced ? t->sync_visible : t->cursor_visible;
+}
+
+void
+vterm_end_sync (VTerm *t)
+{
+	t->synced = false;
 }
 
 bool
@@ -622,6 +634,14 @@ set_mode (VTerm *t, bool on)
 				}
 				break;
 			case 2004: t->bracketed_paste = on; break;
+			case 2026:
+				if (on && !t->synced) {
+					t->sync_cy = t->cy;
+					t->sync_cx = t->cx;
+					t->sync_visible = t->cursor_visible;
+				}
+				t->synced = on;
+				break;
 			case 9:
 			case 1000:
 			case 1002:
@@ -738,6 +758,10 @@ csi_dispatch (VTerm *t, char f)
 	if (t->inter != 0) {
 		if (t->inter == '!' && f == 'p')	/* DECSTR: soft reset */
 			reset (t);
+		else if (t->inter == '$' && f == 'p' && t->private_mark == '?' && param0 (t, 0) == 2026) {
+			/* DECRQM, for the one mode programs ask about before using it. */
+			reply (t, t->synced ? "\033[?2026;1$y" : "\033[?2026;2$y");
+		}
 		/* DECSCUSR (SP q) and others are ignored. */
 		return;
 	}

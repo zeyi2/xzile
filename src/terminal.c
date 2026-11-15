@@ -221,6 +221,8 @@ on_process_exit (Process *p, int status, void *owner)
 	else
 		msg = xasprintf ("\r\nProcess %s killed by signal %d\r\n", sh->program,
 				 WIFSIGNALED (status) ? WTERMSIG (status) : 0);
+	/* A program that dies within a synchronized update never ends it. */
+	vterm_end_sync (sh->vt);
 	vterm_write (sh->vt, msg, strlen (msg));
 	free (msg);
 	enter_line_mode (sh);

@@ -109,11 +109,14 @@ chmod +x "$work/bin/xzile-speech"
 # in raw mode and appends each byte it reads to a file of its own in
 # $FIXTURE_DIR, named so that the files sort in the order the programs
 # started; with FIXTURE_MODE=bracketed it asks for bracketed paste.
-# It shows what it reads, and C-d ends it.
+# It shows what it reads, and C-d ends it. With FIXTURE_MODE=jumpy, B
+# moves its cursor near the bottom and T to the top, as a full-screen
+# program does as it redraws.
 cat > "$work/bin/fixture" <<'EOF'
 #!/usr/bin/env python3
 import os, time, tty
 bracketed = os.environ.get('FIXTURE_MODE') == 'bracketed'
+jumpy = os.environ.get('FIXTURE_MODE') == 'jumpy'
 path = os.path.join(os.environ['FIXTURE_DIR'], '%020d-%d.in' % (time.time_ns(), os.getpid()))
 tty.setraw(0)
 open(path, 'wb').close()
@@ -129,6 +132,10 @@ while True:
     with open(path, 'ab') as f:
         f.write(data)
     os.write(1, ('got %r\r\n' % data.decode('utf-8', 'replace')).encode())
+    if jumpy and b'B' in data:
+        os.write(1, b'\x1b[20;1H')
+    if jumpy and b'T' in data:
+        os.write(1, b'\x1b[1;1H')
     if b'\x04' in data:
         break
 EOF
@@ -680,6 +687,31 @@ for mode, env, stop in (('late', {}, False), ('text', {'FAKE_DELAY': '1.5'}, Tru
         ed.pump(2.5)
         gets(ed, fx, b'', 'cancelled speech input')
     ed.quit()
+
+# Once the cursor of a terminal program goes under the panel, the panel
+# moves to the top and stays there while the program moves the cursor
+# about; the next session starts at the bottom again.
+def panel_rows(ed):
+    return [i for i, r in enumerate(ed.scr.cells) if 'Listening' in ''.join(r)]
+reset()
+ed = Editor('terminal cursor moves', env={'FIXTURE_MODE': 'jumpy'})
+fx = start_shell(ed)
+if fx:
+    ed.keys('\x18\x04', 0.8)
+    ed.expect('Listening')
+    ed.check(min(panel_rows(ed), default=0) > 12, 'the panel is not at the bottom: rows %r' % panel_rows(ed))
+    ed.keys('B', 0.5)
+    ed.check(max(panel_rows(ed), default=99) < 12, 'the panel hides the cursor: rows %r' % panel_rows(ed))
+    for k in 'TBT':
+        ed.keys(k, 0.3)
+        ed.check(max(panel_rows(ed), default=99) < 12, 'the panel left the top: rows %r' % panel_rows(ed))
+    ed.keys('\x07', 0.4)
+    ed.expect('Cancelled speech input')
+    ed.keys('\x18\x04', 0.8)
+    ed.expect('Listening')
+    ed.check(min(panel_rows(ed), default=0) > 12, 'the next session is not at the bottom: rows %r' % panel_rows(ed))
+    ed.keys('\x07', 0.4)
+ed.quit()
 # Without the model, it asks first; downloading goes on while editing,
 # shows how far it got, and can be cancelled.
 have_model(False)
