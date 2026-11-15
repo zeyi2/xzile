@@ -764,6 +764,7 @@ term_redisplay (void)
 
 	/* Update gutter width for each window from its buffer's line-number settings. */
 	winnode_each_leaf (root_node, update_gutter_width, NULL);
+	amp_redisplay ();
 
 	/* Calculate the start column if the line at point has to be truncated.
 	 * Effective text width is ewidth minus the gutter. */

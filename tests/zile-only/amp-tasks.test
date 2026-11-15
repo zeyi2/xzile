@@ -39,8 +39,9 @@ fail () {
 
 # What `amp threads list --json', `amp top --stream-jsonl' and `amp
 # threads continue' print. $work/total threads are listed (5 if it is
-# missing); top gives a second snapshot 3 seconds after the first if
-# $work/top-more exists; the TUI exits on RET.
+# missing); top waits a second first if $work/top-slow exists, and
+# gives a second snapshot 3 seconds after the first if $work/top-more
+# exists; the TUI exits on RET.
 cat > "$work/bin/amp" <<'SH'
 #!/bin/sh
 log=$FAKE_AMP_LOG
@@ -69,7 +70,7 @@ case "$1 $2" in
 		1) t='{"id":"T-aaa2","title":"Write the docs","updated":"2026-01-01T00:00:00.000Z","tree":"'$a'","messageCount":3}' ;;
 		2) t='{"id":"T-bbb1","title":"Ship it","updated":"2025-12-01T00:00:00.000Z","tree":"file:///nowhere/beta","messageCount":3}' ;;
 		3) t='{"id":"T-ccc1","title":"Old thing","updated":"2025-11-01T00:00:00.000Z","tree":"file:///nowhere/gamma","messageCount":3}' ;;
-		4) t='{"id":"T-ddd1","title":"No tree","updated":"2025-10-01T00:00:00.000Z","messageCount":1}' ;;
+		4) t='{"id":"T-ddd1","title":"No tree, and a title too long for a narrow window","updated":"2025-10-01T00:00:00.000Z","messageCount":1}' ;;
 		*) t='{"id":"T-p'$i'","title":"Page thread '$i'","updated":"2025-01-01T00:00:00.000Z","tree":"file:///nowhere/old","messageCount":1}' ;;
 		esac
 		printf '%s%s' "$sep" "$t"
@@ -80,6 +81,7 @@ case "$1 $2" in
 	;;
 "top --stream-jsonl")
 	echo "top" >> "$log"
+	[ -f "$FAKE_AMP_DIR/top-slow" ] && sleep 1
 	echo '{"updatedAt":"2026-01-02T00:00:00.000Z","threads":[],"reconnecting":false}'
 	echo 'Warning: not a snapshot'
 	echo '{"updatedAt":"2026-01-02T00:00:00.000Z","threads":[{"id":"T-aaa1","title":"Fix the parser","url":"u","project":"Alpha","status":"working","updatedAt":"2026-01-02T00:00:00.000Z","working":true,"executorConnected":true},{"id":"T-bbb1","title":"Ship it","project":"Beta","status":"12m","working":false,"executorConnected":true},{"id":"T-ccc1","title":"Old thing","project":"Gamma","status":"3d","working":false,"executorConnected":false},{"id":"T-new1","title":"Brand new","project":"Alpha","status":"working","updatedAt":"2026-01-03T00:00:00.000Z","working":true,"executorConnected":true}],"reconnecting":false}'
@@ -126,28 +128,74 @@ dump () {
 (switch-to-buffer "%s")' "$work/out" "${1:-*Amp Tasks*}"
 }
 
-# The line of $work/out for the thread titled $1.
-row () {
-	grep -E "^. [a-z]+ +[A-Za-z-]+ +[0-9a-z-]+ +$1\$" "$work/out"
+# Lisp adding the text from point to the end of its line in *Amp Tasks*
+# to *scratch*, a line each time.
+note_line="(set-mark-command)
+(end-of-line)
+(copy-region-as-kill (mark) (point))
+(switch-to-buffer \"*scratch*\")
+(goto-char (point-max))
+(yank)
+(newline)
+(switch-to-buffer \"*Amp Tasks*\")"
+
+# Lisp adding the ID of the thread at point to *scratch*.
+note_id="(amp-tasks-copy-id)
+(switch-to-buffer \"*scratch*\")
+(goto-char (point-max))
+(yank)
+(insert \" \")
+(switch-to-buffer \"*Amp Tasks*\")"
+
+clear_scratch="(switch-to-buffer \"*scratch*\")
+(erase-buffer)
+(switch-to-buffer \"*Amp Tasks*\")"
+
+# The lines of the standard input in short: a space as `▾ NAME COUNT'
+# (▸ if folded), a thread as `T STATUS TITLE NUMBER', with `>' before
+# if it has a terminal running Amp, its age left out.
+short () {
+	LC_ALL=C sed -E -e 's/ (─)+ / /' \
+		-e 's/^(>?) +([a-z]+) +[0-9a-z-]+ +/\1T \2 /' \
+		-e 's/ {2,}([1-9])$/ \1/' -e 's/^ +//'
 }
 
-# 1. The list has each thread with its live status and project from
-# amp top, merged by ID: unknown for those top does not report, the
-# project of a listed thread top does not report learned from others of
-# its tree. A thread only top knows of comes first.
+# The $1th listing dumped in $work/out, from its Spaces line, in short.
+listing () {
+	awk -v n="$1" '/^  Amp tasks/ { k++ } k == n' "$work/out" | sed -n '4,$p' | short
+}
+
+# The threads titled $1 in $work/out, in short.
+row () {
+	short < "$work/out" | grep -E "^>?T [a-z]+ $1( [1-9])?\$"
+}
+
+all="Spaces 4
+▾ Alpha 3
+T working Brand new 1
+T working Fix the parser 2
+T unknown Write the docs 3
+▾ Beta 1
+T idle Ship it 4
+▾ Gamma 1
+T offline Old thing 5
+▾ No project 1
+T unknown No tree, and a title too long for a narrow window 6"
+
+# 1. The threads are grouped in spaces, one a project, by name with
+# the threads of no project last, each with its count; the threads of
+# a space are newest first, and the first nine are numbered. Each has
+# its live status and project from amp top, merged by ID: unknown for
+# those top does not report, the project of a listed thread top does
+# not report learned from others of its tree.
 edit "(amp-tasks)
 (sit-for 1.5)
 $(dump)"
 head -n 1 "$work/out" | grep -q '^  Amp tasks: 6 threads, 2 working, 1 idle (live)$' ||
 	fail "step 1: header: $(cat "$work/out")"
-sed -n 4p "$work/out" | grep -q '^  STATUS  *PROJECT  *UPDATED  *TITLE$' || fail "step 1: columns: $(cat "$work/out")"
-sed -n 5p "$work/out" | grep -q 'Brand new$' || fail "step 1: new thread not first: $(cat "$work/out")"
-row 'Brand new' | grep -q '^  working  Alpha ' || fail "step 1: Brand new: $(cat "$work/out")"
-row 'Fix the parser' | grep -q '^  working  Alpha ' || fail "step 1: Fix the parser: $(cat "$work/out")"
-row 'Write the docs' | grep -q '^  unknown  Alpha ' || fail "step 1: Write the docs: $(cat "$work/out")"
-row 'Ship it' | grep -q '^  idle     Beta ' || fail "step 1: Ship it: $(cat "$work/out")"
-row 'Old thing' | grep -q '^  offline  Gamma ' || fail "step 1: Old thing: $(cat "$work/out")"
-row 'No tree' | grep -q '^  unknown  -  ' || fail "step 1: No tree: $(cat "$work/out")"
+sed -n 2p "$work/out" | grep -q '^  RET opens, TAB folds, 1-9 open by number, / filters, g refreshes, q quits$' ||
+	fail "step 1: hint: $(cat "$work/out")"
+[ "$(listing 1)" = "$all" ] || fail "step 1: $(cat "$work/out")"
 [ "$(LC_ALL=C sort "$work/log")" = "list threads list --json --limit 100
 top" ] || fail "step 1: amp was run as: $(cat "$work/log")"
 
@@ -156,20 +204,20 @@ top" ] || fail "step 1: amp was run as: $(cat "$work/log")"
 # it; C-o shows another, staying in the list. > marks both.
 edit "(amp-tasks)
 (sit-for 1.5)
-(goto-line 6)
+(goto-line 7)
 (execute-kbd-macro \"\\r\")
 (sit-for 1)
 $(dump '*amp: Fix the parser*')
 (other-window 1)
-(goto-line 6)
+(goto-line 7)
 (execute-kbd-macro \"\\r\")
 (sit-for 0.5)
 (amp-tasks)
-(goto-line 6)
+(goto-line 7)
 (amp-tasks-open)
 (sit-for 0.5)
 (other-window 1)
-(goto-line 7)
+(goto-line 8)
 (execute-kbd-macro \"\\C-o\")
 (sit-for 1)
 $(dump)
@@ -181,9 +229,9 @@ grep -q "^continue T-aaa1 tty=yes dir=$work/alpha\$" "$work/log" || fail "step 2
 grep -q "^continue T-aaa2 tty=yes dir=$work/alpha\$" "$work/log" || fail "step 2: $(cat "$work/log")"
 # The terminal has no text but on the screen: the list is there once.
 [ "$(grep -c '^  Amp tasks:' "$work/out")" -eq 1 ] || fail "step 2: selection: $(cat "$work/out")"
-row 'Fix the parser' | grep -q '^> working' || fail "step 2: not marked: $(cat "$work/out")"
-row 'Write the docs' | grep -q '^> unknown' || fail "step 2: not marked: $(cat "$work/out")"
-row 'Ship it' | grep -q '^  idle' || fail "step 2: marked: $(cat "$work/out")"
+row 'Fix the parser' | grep -q '^>T working' || fail "step 2: not marked: $(cat "$work/out")"
+row 'Write the docs' | grep -q '^>T unknown' || fail "step 2: not marked: $(cat "$work/out")"
+row 'Ship it' | grep -q '^T idle' || fail "step 2: marked: $(cat "$work/out")"
 [ "$(grep -c '\*amp: Fix the parser\*' "$work/out")" -eq 1 ] || fail "step 2: buffers: $(cat "$work/out")"
 grep -q '\*amp: Write the docs\*' "$work/out" || fail "step 2: buffers: $(cat "$work/out")"
 
@@ -191,14 +239,14 @@ grep -q '\*amp: Write the docs\*' "$work/out" || fail "step 2: buffers: $(cat "$
 # again in the same buffer. Killing that buffer unmarks it too.
 edit "(amp-tasks)
 (sit-for 1.5)
-(goto-line 6)
+(goto-line 7)
 (amp-tasks-open)
 (sit-for 1)
 (execute-kbd-macro \"\\r\")
 (sit-for 1)
 (other-window 1)
 $(dump)
-(goto-line 6)
+(goto-line 7)
 (amp-tasks-open)
 (sit-for 1)
 (other-window 1)
@@ -209,29 +257,26 @@ $(dump)
 (execute-kbd-macro \"\\C-xk*amp: Fix the parser*\\ryes\\r\")
 $(dump)"
 [ "$(grep -c '^continue T-aaa1 tty=yes' "$work/log")" -eq 2 ] || fail "step 3: amp was run as: $(cat "$work/log")"
-[ "$(grep -c 'Fix the parser$' "$work/out")" -eq 3 ] || fail "step 3: $(cat "$work/out")"
-grep 'Fix the parser$' "$work/out" | sed -n 1p | grep -q '^  working' || fail "step 3: still marked: $(cat "$work/out")"
-grep 'Fix the parser$' "$work/out" | sed -n 2p | grep -q '^> working' || fail "step 3: not marked: $(cat "$work/out")"
-grep 'Fix the parser$' "$work/out" | sed -n 3p | grep -q '^  working' || fail "step 3: still marked: $(cat "$work/out")"
+[ "$(row 'Fix the parser' | wc -l)" -eq 3 ] || fail "step 3: $(cat "$work/out")"
+row 'Fix the parser' | sed -n 1p | grep -q '^T working' || fail "step 3: still marked: $(cat "$work/out")"
+row 'Fix the parser' | sed -n 2p | grep -q '^>T working' || fail "step 3: not marked: $(cat "$work/out")"
+row 'Fix the parser' | sed -n 3p | grep -q '^T working' || fail "step 3: still marked: $(cat "$work/out")"
 [ "$(grep -c '\*amp: Fix the parser\*' "$work/out")" -eq 1 ] || fail "step 3: buffers: $(cat "$work/out")"
 
-# 4. As amp top reports changes, point stays on its thread; one top no
-# longer reports becomes unknown. g lists the threads again, keeping
-# point on its thread too.
+# 4. As amp top reports changes, point stays on its thread, and the
+# spaces folded stay so; a thread top no longer reports becomes
+# unknown, in the space it was in. g lists the threads again, keeping
+# point on its thread and the spaces folded too.
 touch "$work/top-more"
-note_id="(amp-tasks-copy-id)
-(switch-to-buffer \"*scratch*\")
-(goto-char (point-max))
-(yank)
-(insert \" \")
-(switch-to-buffer \"*Amp Tasks*\")"
 edit "(amp-tasks)
 (sit-for 1.5)
-(goto-line 8)
+(goto-line 11)
+(amp-tasks-toggle)
+(goto-line 5)
+(amp-tasks-toggle)
+(goto-line 7)
 (forward-char 3)
-(switch-to-buffer \"*scratch*\")
-(erase-buffer)
-(switch-to-buffer \"*Amp Tasks*\")
+$clear_scratch
 $note_id
 (sit-for 3)
 $note_id
@@ -243,25 +288,132 @@ $(dump)
 $(dump)"
 rm -f "$work/top-more"
 head -n 1 "$work/out" | grep -q '(reconnecting...)$' || fail "step 4: header: $(cat "$work/out")"
-sed -n 5p "$work/out" | grep -q 'Newer still$' || fail "step 4: new thread not first: $(cat "$work/out")"
-row 'Old thing' | grep -q '^  unknown  Gamma ' || fail "step 4: Old thing: $(cat "$work/out")"
+[ "$(listing 1 | sed -n '1,8p')" = "Spaces 4
+▸ Alpha 3
+▾ Beta 2
+T working Newer still 1
+T idle Ship it 2
+▸ Gamma 1
+▾ No project 1
+T unknown No tree, and a title too long for a narrow window 3" ] || fail "step 4: $(cat "$work/out")"
 tail -n 1 "$work/out" | grep -q '^T-bbb1 T-bbb1 T-bbb1 $' || fail "step 4: point moved: $(cat "$work/out")"
 [ "$(grep -c '^list' "$work/log")" -eq 2 ] && [ "$(grep -c '^top' "$work/log")" -eq 1 ] ||
 	fail "step 4: amp was run as: $(cat "$work/log")"
 
-# 5. / shows the threads of one project; with no project, all of them.
+# 5. Point left on the first thread when the list comes stays on the
+# first thread as amp top, coming later, tells the threads' projects.
+touch "$work/top-slow"
+edit "(amp-tasks)
+(sit-for 2.5)
+$clear_scratch
+$note_id
+$(dump)
+(switch-to-buffer \"*scratch*\")
+$(dump)"
+rm -f "$work/top-slow"
+[ "$(listing 1 | sed -n '2,3p')" = "▾ Alpha 3
+T working Brand new 1" ] || fail "step 5: $(cat "$work/out")"
+tail -n 1 "$work/out" | grep -q '^T-new1 $' || fail "step 5: point: $(cat "$work/out")"
+# 6. TAB on a thread folds its space, leaving point on the space; RET
+# there unfolds it. n and p move between the spaces and threads, to
+# their names and titles. On the Spaces line, SPC folds every space and
+# c unfolds them all. The threads shown are numbered again.
 edit "(amp-tasks)
 (sit-for 1.5)
+$clear_scratch
+(goto-line 7)
+(execute-kbd-macro \"\\t\")
+$note_line
+(execute-kbd-macro \"\\r\")
+(execute-kbd-macro \"n\")
+$note_line
+(execute-kbd-macro \"\\t\")
+(execute-kbd-macro \"n\")
+$note_line
+(execute-kbd-macro \"n\")
+$note_line
+$(dump)
+(goto-line 4)
+(execute-kbd-macro \" \")
+$(dump)
+(goto-line 4)
+(execute-kbd-macro \"c\")
+$(dump)
+(goto-line 6)
+(execute-kbd-macro \"pp\")
+$note_line
+(switch-to-buffer \"*scratch*\")
+$(dump)"
+[ "$(listing 1 | sed -n '2,4p')" = "▸ Alpha 3
+▾ Beta 1
+T idle Ship it 1" ] || fail "step 6: folding: $(cat "$work/out")"
+[ "$(listing 2)" = "Spaces 4
+▸ Alpha 3
+▸ Beta 1
+▸ Gamma 1
+▸ No project 1" ] || fail "step 6: folding all: $(cat "$work/out")"
+[ "$(listing 3 | head -n 11)" = "$all" ] || fail "step 6: unfolding all: $(cat "$work/out")"
+[ "$(tail -n 5 "$work/out" | short)" = "Alpha 3
+Brand new 1
+Beta 1
+Ship it 1
+Spaces 4" ] || fail "step 6: moving: $(cat "$work/out")"
+
+# 7. A digit opens the thread numbered so, as RET does; folding a
+# space numbers the threads shown again.
+edit "(amp-tasks)
+(sit-for 1.5)
+(execute-kbd-macro \"2\")
+(sit-for 1)
+(other-window 1)
+(goto-line 5)
+(amp-tasks-toggle)
+$(dump)
+(execute-kbd-macro \"1\")
+(sit-for 1)
+(other-window 1)"
+[ "$(grep '^continue' "$work/log" | cut -d' ' -f2)" = "T-aaa1
+T-bbb1" ] || fail "step 7: amp was run as: $(cat "$work/log")"
+[ "$(listing 1 | sed -n '2,4p')" = "▸ Alpha 3
+▾ Beta 1
+T idle Ship it 1" ] || fail "step 7: $(cat "$work/out")"
+
+# 8. / shows the threads of one space, unfolded; with none, all of
+# them.
+edit "(amp-tasks)
+(sit-for 1.5)
+(goto-line 5)
+(amp-tasks-toggle)
 (amp-tasks-filter \"Alpha\")
 $(dump)
 (amp-tasks-filter \"\")
 $(dump)"
 head -n 1 "$work/out" | grep -q '^  Amp tasks in Alpha: 3 of 6 threads, 2 working (live)$' ||
-	fail "step 5: header: $(cat "$work/out")"
-[ "$(grep -c 'Ship it$' "$work/out")" -eq 1 ] || fail "step 5: $(cat "$work/out")"
-[ "$(grep -c 'Fix the parser$' "$work/out")" -eq 2 ] || fail "step 5: $(cat "$work/out")"
+	fail "step 8: header: $(cat "$work/out")"
+[ "$(listing 1)" = "Spaces 1
+▾ Alpha 3
+T working Brand new 1
+T working Fix the parser 2
+T unknown Write the docs 3" ] || fail "step 8: $(cat "$work/out")"
+[ "$(listing 2)" = "$all" ] || fail "step 8: all: $(cat "$work/out")"
 
-# 6. A full page can be followed by more with +; g then lists as many.
+# 9. In a narrow window, titles are cut short so that the numbers stay
+# in sight; the list widens again with its window.
+edit "(amp-tasks)
+(sit-for 1.5)
+(split-window-right)
+(sit-for 0.2)
+$(dump)
+(delete-other-windows)
+(sit-for 0.2)
+$(dump)"
+[ -z "$(awk '/^  Amp tasks/ { k++ } k == 1' "$work/out" | sed 1d | tr -d '\200-\277' | LC_ALL=C awk 'length > 40')" ] ||
+	fail "step 9: too wide: $(cat "$work/out")"
+sed -n 2p "$work/out" | grep -q '^  RET opens, TAB folds, q quits$' || fail "step 9: hint: $(cat "$work/out")"
+listing 1 | grep -q '^T unknown No tree, and a ti[a-z]*… 6$' || fail "step 9: not cut: $(cat "$work/out")"
+[ "$(listing 2)" = "$all" ] || fail "step 9: still cut: $(cat "$work/out")"
+
+# 10. A full page can be followed by more with +; g then lists as many.
 echo 150 > "$work/total"
 edit "(amp-tasks)
 (sit-for 1.5)
@@ -272,19 +424,22 @@ $(dump)
 (sit-for 1.5)
 $(dump)"
 rm -f "$work/total"
-grep -q '^  Amp tasks: 101 threads' "$work/out" || fail "step 6: first page: $(head -n 1 "$work/out")"
-grep -q '^  + lists 100 more$' "$work/out" || fail "step 6: no more: $(cat "$work/out")"
-tail -n 1 "$work/out" | grep -q 'Page thread 149$' || fail "step 6: last: $(tail -n 3 "$work/out")"
-[ "$(grep -c '^  + lists' "$work/out")" -eq 1 ] || fail "step 6: more after the last page"
+grep -q '^  Amp tasks: 101 threads' "$work/out" || fail "step 10: first page: $(head -n 1 "$work/out")"
+grep -q '^  + lists 100 more$' "$work/out" || fail "step 10: no more: $(cat "$work/out")"
+[ "$(listing 2 | grep -Ec '^T unknown Page thread [0-9]+( [1-9])?$')" -eq 145 ] &&
+	[ "$(listing 2 | grep -A 1 '^T unknown Page thread' | tail -n 2)" = "T unknown Page thread 149
+▾ No project 1" ] || fail "step 10: last: $(cat "$work/out")"
+[ "$(grep -c '^  + lists' "$work/out")" -eq 1 ] || fail "step 10: more after the last page"
+listing 2 | grep -q '^▾ old 145$' || fail "step 10: space: $(cat "$work/out")"
 grep -q '^list threads list --json --limit 100 --offset 100$' "$work/log" &&
-	grep -q '^list threads list --json --limit 200$' "$work/log" || fail "step 6: amp was run as: $(cat "$work/log")"
+	grep -q '^list threads list --json --limit 200$' "$work/log" || fail "step 10: amp was run as: $(cat "$work/log")"
 
-# 7. Why amp cannot list the threads is said.
+# 11. Why amp cannot list the threads is said.
 touch "$work/list-fails"
 edit "(amp-tasks)
 (sit-for 1.5)
 $(dump)"
 rm -f "$work/list-fails"
 head -n 1 "$work/out" | grep -q '^  Amp tasks: cannot list threads: Error: not logged in$' ||
-	fail "step 7: $(cat "$work/out")"
+	fail "step 11: $(cat "$work/out")"
 exit 0

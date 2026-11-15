@@ -67,17 +67,22 @@ GNU Zile NEWS                                         -*- outline -*-
   makes a .zip, .tar.gz, .tar.bz2, .tar.xz, .tar.zst or .7z archive of
   the files, asking before replacing one.
 
-  Amp tasks: M-x amp-tasks lists your Amp threads as Dired lists
-  files, with each one's live status (working, idle, offline, or
-  unknown), project, age and title, from `amp threads list --json'
-  and one `amp top --stream-jsonl' merged by thread ID, following
-  changes as they come and keeping point on its thread. RET or a
-  click opens a thread's Amp TUI in a terminal in another window,
-  running `amp threads continue' on a pseudo-terminal; each thread has
-  one, reused while Amp runs there and marked `>'. C-o shows it
-  without leaving the list, / shows one project's threads, g lists
-  them again, + lists more and w copies the ID. amp-program names the
-  Amp CLI.
+  Amp tasks: M-x amp-tasks lists your Amp threads as the sidebar of
+  the Amp app does: in a space for each project, with its count, the
+  project's threads newest first, each with its live status (working,
+  idle, offline, or unknown), age and title, from `amp threads list
+  --json' and one `amp top --stream-jsonl' merged by thread ID,
+  following changes as they come and keeping point on its thread.
+  RET or a click opens a thread's Amp TUI in a terminal in another
+  window, running `amp threads continue' on a pseudo-terminal; each
+  thread has one, reused while Amp runs there and marked `>'. The
+  digits 1 to 9 open the threads numbered so at the right. TAB, SPC
+  or c (or RET on a space) folds or unfolds a space, or on the Spaces
+  line all of them; the spaces folded stay so as the list changes. n
+  and p move between threads and spaces. C-o shows a thread without
+  leaving the list, / shows one space, g lists the threads again, +
+  lists more and w copies the ID. Titles are cut short in a narrow
+  window. amp-program names the Amp CLI.
   Dired, a directory editor as in Emacs. Open it with C-x d (dired),
   C-x C-j (dired-jump), or by visiting a directory. In a Dired buffer:
 

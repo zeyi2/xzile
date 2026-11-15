@@ -473,6 +473,8 @@ link_hint (Window *wp, const char *target, enum LinkKind kind)
 		action = "Click to open it, or to list it here if it is a directory";
 	else if (kind == LINK_TERMINAL)
 		action = "Click to open it in a terminal in another window";
+	else if (kind == LINK_FOLD)
+		action = "Click to fold or unfold it";
 	else if (window_left_of (wp) != NULL)
 		action = "Click to open it in the window on the left";
 	else if (head_wp->next == NULL && wp->fwidth >= LINK_SPLIT_WIDTH)
@@ -512,9 +514,8 @@ link_at (size_t y, size_t x, ScreenLink *link)
 			if (!dired_link_at (bp, lo, i, &span, &target, &kind))
 				return false;
 		} else if (bp->amp != NULL) {
-			if (!amp_link_at (bp, lo, i, &span, &target))
+			if (!amp_link_at (bp, lo, i, &span, &target, &kind))
 				return false;
-			kind = LINK_TERMINAL;
 		} else if ((bp->shell == NULL && bp->compilation == NULL) || !references_followable (bp) ||
 			   !reference_line_link_at (bp, lo, i, &span, &target))
 			return false;

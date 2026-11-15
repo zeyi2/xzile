@@ -1,4 +1,4 @@
-/* Amp mode: Amp threads listed as Dired lists files
+/* Amp mode: Amp threads listed as the sidebar of the Amp app lists them
 
    Copyright (c) 2026 Zeyi2 <zeyi2@nekoarch.cc>
 
@@ -28,6 +28,11 @@
    in, so the project names snapshots give are remembered, for the
    thread and for the other threads of its tree.
 
+   The threads are shown in a space for each project, newest first, the
+   first nine numbered for the digit that opens them. A space can be
+   folded; the spaces folded are remembered by name, so that they stay
+   folded as the list is laid out again.
+
    RET opens a thread in a terminal buffer running `amp threads
    continue ID' on a pseudo-terminal, so that Amp shows its TUI rather
    than running in execute mode, in another window. Each thread has one
@@ -43,14 +48,17 @@
 
 #define PAGE 100		/* Threads listed at a time. */
 #define MAX_OUTPUT (64u << 20)	/* Of a list, or of a snapshot line. */
-#define HEADER_LINES 4		/* Before the first thread. */
-#define PROJECT_WIDTH 24	/* At most, in columns. */
+#define HEADER_LINES 4		/* Before the first space. */
+#define MIN_WIDTH 40		/* Of the listing, in columns. */
+#define MIN_TITLE 8		/* Columns kept for a title in a narrow window. */
+#define MIN_RULE 3		/* Columns of the rule after a space's name. */
 #define NAME_WIDTH 40		/* Of a title in a terminal's buffer name. */
 /* A sole window at least this wide is split side by side for a thread,
    so that both halves are wide enough for a TUI or the list. */
 #define SPLIT_WIDTH 140
 
-#define ALL_PROJECTS "All projects"
+#define ALL_SPACES "All spaces"
+#define NO_SPACE "No project"
 
 enum Status { ST_UNKNOWN, ST_WORKING, ST_IDLE, ST_OFFLINE, ST_OTHER };
 
@@ -70,10 +78,41 @@ typedef struct {
 /* A thread as shown, its parts as bytes of its line. */
 typedef struct {
 	char *id, *title;
+	char *space;		/* The name of its space. */
 	enum Status status;
 	bool open;		/* It has a terminal running Amp. */
-	size_t status_col, status_len, project_col, project_len, age_col, age_len, title_col, title_len;
+	int number;		/* The digit that opens it, 1 to 9; or 0. */
+	size_t line;
+	size_t status_col, status_len, age_col, age_len, title_col, title_len, number_col;
 } Row;
+
+/* A space: the threads of one project, under a line that folds them. */
+typedef struct {
+	char *name;		/* "" for the threads of no project. */
+	size_t count, line;
+	bool folded;
+	size_t mark_col, mark_len, name_col, name_len, rule_col;
+} Space;
+
+enum LineKind { LINE_TEXT, LINE_SPACES, LINE_SPACE, LINE_THREAD };
+
+typedef struct {
+	enum LineKind kind;
+	size_t index;		/* Of its space or thread. */
+} Line;
+
+/* The listing as shown. */
+typedef struct {
+	char *text;
+	Row *rows;
+	size_t nrows;
+	Space *spaces;
+	size_t nspaces;
+	Line *lines;		/* All but the empty one after the last newline. */
+	size_t nlines;
+	size_t *starts;		/* Of each line, and of the end. */
+	size_t footer_line;	/* The line saying + lists more, or 0. */
+} Layout;
 
 struct Amp {
 	Buffer *bp;
@@ -103,13 +142,14 @@ struct Amp {
 	Map *projects;		/* Names snapshots gave, by thread ID, */
 	Map *tree_projects;	/* and by tree; owned. */
 
-	char *filter;		/* The project shown, or NULL for all. */
-	Row *rows;
-	size_t nrows;
-	char *text;		/* As shown. */
-	size_t footer_line;	/* The line saying + lists more, or 0. */
+	char *filter;		/* The space shown, or NULL for all. */
+	Map *folded;		/* The spaces folded, by name. */
+	size_t width;		/* Of the listing, in columns. */
+	Layout shown;
+	bool settled;		/* The list and threads from amp top have been shown. */
+	bool auto_placed;	/* Point was put on the first thread, */
+	size_t auto_o;		/* here. */
 };
-
 static Amp *tasks;
 static Binding *amp_map;
 
@@ -166,8 +206,9 @@ text_width (const char *s, size_t len)
 	return w;
 }
 
-/* Add `s' to `sb' cut to `width' columns, and padded to them if `pad'. */
-static void
+/* Add `s' to `sb' cut to `width' columns, and padded to them if `pad';
+   the columns of `s' added. */
+static size_t
 add_cut (StrBuf *sb, const char *s, size_t width, bool pad)
 {
 	size_t len = strlen (s), w = 0, i = 0;
@@ -183,8 +224,42 @@ add_cut (StrBuf *sb, const char *s, size_t width, bool pad)
 		i += n;
 	}
 	sb_addn (sb, s, i);
-	for (; pad && w < width; w++)
+	for (size_t p = w; pad && p < width; p++)
 		sb_addc (sb, ' ');
+	return w;
+}
+
+/* Add `s' to `sb' cut to `width' columns, ending in an ellipsis if it
+   is cut; the columns added. */
+static size_t
+add_title (StrBuf *sb, const char *s, size_t width)
+{
+	size_t len = strlen (s), w = text_width (s, len);
+	if (w <= width) {
+		sb_addn (sb, s, len);
+		return w;
+	}
+	if (width == 0)
+		return 0;
+	w = add_cut (sb, s, width - 1, false);
+	sb_add (sb, "…");
+	return w + 1;
+}
+
+/* Add a rule `width' columns long to `sb'. */
+static void
+add_rule (StrBuf *sb, size_t width)
+{
+	for (size_t i = 0; i < width; i++)
+		sb_add (sb, "─");
+}
+
+static int
+compare_names (const void *p, const void *q)
+{
+	const char *a = *(char *const *) p, *b = *(char *const *) q;
+	int c = strcasecmp (a, b);
+	return c != 0 ? c : strcmp (a, b);
 }
 
 /* Seconds since the epoch of a UTC time such as
@@ -367,17 +442,22 @@ live_clear (Amp *a)
 }
 
 static void
-rows_clear (Amp *a)
+layout_free (Layout *l)
 {
-	for (size_t i = 0; i < a->nrows; i++) {
-		free (a->rows[i].id);
-		free (a->rows[i].title);
+	for (size_t i = 0; i < l->nrows; i++) {
+		free (l->rows[i].id);
+		free (l->rows[i].title);
+		free (l->rows[i].space);
 	}
-	free (a->rows);
-	a->rows = NULL;
-	a->nrows = 0;
+	for (size_t i = 0; i < l->nspaces; i++)
+		free (l->spaces[i].name);
+	free (l->rows);
+	free (l->spaces);
+	free (l->lines);
+	free (l->starts);
+	free (l->text);
+	memset (l, 0, sizeof *l);
 }
-
 static Listed *
 listed_get (const Amp *a, const char *id)
 {
@@ -548,6 +628,7 @@ typedef struct {
 	enum Status st;
 	bool timed;
 	int64_t when;
+	size_t order;
 } View;
 
 static void
@@ -576,12 +657,13 @@ view_newer (const void *p, const void *q)
 	const View *a = p, *b = q;
 	if (a->timed != b->timed)
 		return a->timed ? -1 : 1;
-	return a->when > b->when ? -1 : a->when < b->when;
+	if (a->timed && a->when != b->when)
+		return a->when > b->when ? -1 : 1;
+	return a->order < b->order ? -1 : a->order > b->order;
 }
 
-/* All the threads known, in the order shown: those `amp top' knows of
-   that were not listed (new ones, most likely), newest first, then
-   those listed, in their order. */
+/* All the threads known, newest first: those `amp top' knows of that
+   were not listed (new ones, most likely), and those listed. */
 static View *
 all_views (const Amp *a, size_t *n)
 {
@@ -590,9 +672,11 @@ all_views (const Amp *a, size_t *n)
 	for (size_t i = 0; i < a->nlive; i++)
 		if (listed_get (a, a->live[i].id) == NULL)
 			view_of (a, a->live[i].id, NULL, &a->live[i], &v[k++]);
-	qsort (v, k, sizeof *v, view_newer);
 	for (size_t i = 0; i < a->nlisted; i++)
 		view_of (a, a->listed[i].id, &a->listed[i], live_get (a, a->listed[i].id), &v[k++]);
+	for (size_t i = 0; i < k; i++)
+		v[i].order = i;
+	qsort (v, k, sizeof *v, view_newer);
 	*n = k;
 	return v;
 }
@@ -612,11 +696,37 @@ live_state (const Amp *a)
 	return xstrdup (a->reconnecting ? "reconnecting..." : "live");
 }
 
-static char *
-make_listing (Amp *a, Row **rows_out, size_t *nrows_out, size_t **starts_out, size_t *nlines_out)
+/* Spaces by name, the threads of no project last. */
+static int
+compare_spaces (const void *p, const void *q)
+{
+	const char *a = *(char *const *) p, *b = *(char *const *) q;
+	if ((*a == '\0') != (*b == '\0'))
+		return *a == '\0' ? 1 : -1;
+	return compare_names (p, q);
+}
+
+/* Add a rule to `sb' and then `count', ending at column `width' of a
+   line whose first `used' columns are taken. */
+static void
+add_rule_count (StrBuf *sb, size_t used, size_t width, size_t count)
+{
+	char n[32];
+	snprintf (n, sizeof n, "%zu", count);
+	used += 2 + strlen (n);
+	sb_addc (sb, ' ');
+	add_rule (sb, width >= used + MIN_RULE ? width - used : MIN_RULE);
+	sb_addc (sb, ' ');
+	sb_add (sb, n);
+}
+
+/* Lay out what is known of the threads in the listing of `a', in the
+   spaces of their projects, `a->width' columns wide. */
+static void
+make_layout (Amp *a, Layout *L)
 {
 	learn_tree_projects (a);
-	size_t nall;
+	size_t nall, width = a->width;
 	View *all = all_views (a, &nall);
 	View *v = xmalloc ((nall + 1) * sizeof *v);
 	size_t n = 0, working = 0, idle = 0;
@@ -627,26 +737,45 @@ make_listing (Amp *a, Row **rows_out, size_t *nrows_out, size_t **starts_out, si
 			idle += all[i].st == ST_IDLE;
 		}
 
-	size_t sw = strlen ("STATUS"), pw = strlen ("PROJECT"), aw = strlen ("UPDATED");
+	StrVec names = { NULL, 0, 0 };
+	Map *counts = map_new ();
+	char (*ages)[16] = xmalloc ((n + 1) * sizeof *ages);
+	size_t sw = 0, aw = 0;
+	int64_t now = (int64_t) time (NULL);
 	for (size_t i = 0; i < n; i++) {
+		uintptr_t c = (uintptr_t) map_get (counts, v[i].project);
+		if (c == 0)
+			sv_push (&names, v[i].project);
+		map_set (counts, v[i].project, (void *) (c + 1));
+		if (v[i].timed)
+			format_age (now - v[i].when, ages[i], sizeof ages[i]);
+		else
+			snprintf (ages[i], sizeof ages[i], "-");
 		sw = MAX (sw, text_width (v[i].status, strlen (v[i].status)));
-		pw = MAX (pw, MIN (text_width (v[i].project, strlen (v[i].project)), (size_t) PROJECT_WIDTH));
+		aw = MAX (aw, strlen (ages[i]));
 	}
+	if (names.n > 1)
+		qsort (names.v, names.n, sizeof *names.v, compare_spaces);
 
+	memset (L, 0, sizeof *L);
+	size_t cap = n + names.n + HEADER_LINES + 3;
+	L->lines = xzalloc (cap * sizeof *L->lines);
+	L->starts = xmalloc ((cap + 1) * sizeof *L->starts);
+	L->rows = xzalloc ((n + 1) * sizeof *L->rows);
+	L->spaces = xzalloc ((names.n + 1) * sizeof *L->spaces);
 	StrBuf sb;
 	sb_init (&sb);
-	size_t cap = n + HEADER_LINES + 4, nlines = 0;
-	size_t *starts = xmalloc (cap * sizeof *starts);
-#define NEW_LINE() (starts[nlines++] = sb.len)
+#define NEW_LINE(kind_, index_) \
+	(L->lines[L->nlines] = (Line) { (kind_), (index_) }, L->starts[L->nlines] = sb.len, L->nlines++)
 
 	char *state = live_state (a);
-	NEW_LINE ();
+	NEW_LINE (LINE_TEXT, 0);
 	if (!a->listed_once && a->list_error != NULL)
 		sb_addf (&sb, "  Amp tasks: cannot list threads: %s", a->list_error);
 	else {
 		sb_add (&sb, "  Amp tasks");
 		if (a->filter != NULL)
-			sb_addf (&sb, " in %s", a->filter);
+			sb_addf (&sb, " in %s", *a->filter != '\0' ? a->filter : NO_SPACE);
 		sb_add (&sb, ": ");
 		if (!a->listed_once && a->list_proc != NULL && n == 0)
 			sb_add (&sb, "listing threads...");
@@ -665,146 +794,246 @@ make_listing (Amp *a, Row **rows_out, size_t *nrows_out, size_t **starts_out, si
 	free (state);
 	sb_addc (&sb, '\n');
 
-	NEW_LINE ();
+	NEW_LINE (LINE_TEXT, 0);
 	if (a->listed_once && a->list_error != NULL)
 		sb_addf (&sb, "  Cannot list threads: %s; g tries again", a->list_error);
 	else if (a->listed_once && a->list_proc != NULL)
 		sb_add (&sb, "  Listing threads...");
-	else
-		sb_add (&sb, "  RET opens a thread, C-o shows it, / picks a project, g refreshes, q quits");
+	else {
+		const char *hint = "  RET opens, TAB folds, 1-9 open by number, / filters, g refreshes, q quits";
+		sb_add (&sb, strlen (hint) <= width ? hint : "  RET opens, TAB folds, q quits");
+	}
 	sb_addc (&sb, '\n');
-	NEW_LINE ();
+	NEW_LINE (LINE_TEXT, 0);
 	sb_addc (&sb, '\n');
 
-	NEW_LINE ();
 	if (n == 0) {
+		NEW_LINE (LINE_TEXT, 0);
 		if (a->filter != NULL)
-			sb_addf (&sb, "  No threads in %s; / shows the others", a->filter);
+			sb_addf (&sb, "  No threads in %s; / shows the others", *a->filter != '\0' ? a->filter : NO_SPACE);
 		else if (a->listed_once)
 			sb_add (&sb, "  No threads");
 	} else {
-		sb_add (&sb, "  ");
-		add_cut (&sb, "STATUS", sw, true);
-		sb_add (&sb, "  ");
-		add_cut (&sb, "PROJECT", pw, true);
-		sb_add (&sb, "  ");
-		add_cut (&sb, "UPDATED", aw, true);
-		sb_add (&sb, "  TITLE");
+		NEW_LINE (LINE_SPACES, 0);
+		sb_add (&sb, "  Spaces");
+		add_rule_count (&sb, 8, width, names.n);
 	}
 	sb_addc (&sb, '\n');
 
-	Row *rows = xzalloc ((n + 1) * sizeof *rows);
-	int64_t now = (int64_t) time (NULL);
-	for (size_t i = 0; i < n; i++) {
-		Row *r = &rows[i];
-		size_t lo = NEW_LINE ();
-		Buffer *term = task_terminal (v[i].id);
-		r->id = xstrdup (v[i].id);
-		r->title = xstrdup (v[i].title);
-		r->status = v[i].st;
-		r->open = term != NULL && shell_process_alive (term);
-		sb_add (&sb, r->open ? "> " : "  ");
-		r->status_col = sb.len - lo;
-		r->status_len = strlen (v[i].status);
-		add_cut (&sb, v[i].status, sw, true);
+	int number = 0;
+	for (size_t s = 0; s < names.n; s++) {
+		Space *sp = &L->spaces[L->nspaces];
+		sp->name = xstrdup (names.v[s]);
+		sp->count = (uintptr_t) map_get (counts, sp->name);
+		sp->folded = map_get (a->folded, sp->name) != NULL;
+		sp->line = L->nlines;
+		size_t lo = sb.len;
+		NEW_LINE (LINE_SPACE, L->nspaces);
+		L->nspaces++;
 		sb_add (&sb, "  ");
-		r->project_col = sb.len - lo;
-		add_cut (&sb, *v[i].project != '\0' ? v[i].project : "-", pw, false);
-		r->project_len = sb.len - lo - r->project_col;
-		for (size_t w = text_width (sb.s + lo + r->project_col, r->project_len); w < pw; w++)
-			sb_addc (&sb, ' ');
-		sb_add (&sb, "  ");
-		char age[32];
-		if (v[i].timed)
-			format_age (now - v[i].when, age, sizeof age);
-		else
-			snprintf (age, sizeof age, "-");
-		r->age_col = sb.len - lo;
-		r->age_len = strlen (age);
-		add_cut (&sb, age, aw, true);
-		sb_add (&sb, "  ");
-		r->title_col = sb.len - lo;
-		r->title_len = strlen (v[i].title);
-		sb_add (&sb, v[i].title);
+		sp->mark_col = sb.len - lo;
+		sb_add (&sb, sp->folded ? "▸" : "▾");
+		sp->mark_len = sb.len - lo - sp->mark_col;
+		sb_addc (&sb, ' ');
+		sp->name_col = sb.len - lo;
+		char count[32];
+		snprintf (count, sizeof count, "%zu", sp->count);
+		/* Room for the rule and the count after it. */
+		size_t rest = 4 + 2 + MIN_RULE + strlen (count);
+		size_t nw = add_title (&sb, *sp->name != '\0' ? sp->name : NO_SPACE,
+				       MAX (width > rest ? width - rest : 0, (size_t) MIN_TITLE));
+		sp->name_len = sb.len - lo - sp->name_col;
+		sp->rule_col = sb.len - lo;
+		add_rule_count (&sb, 4 + nw, width, sp->count);
 		sb_addc (&sb, '\n');
+		if (sp->folded)
+			continue;
+
+		for (size_t i = 0; i < n; i++) {
+			if (strcmp (v[i].project, sp->name) != 0)
+				continue;
+			Row *r = &L->rows[L->nrows];
+			r->line = L->nlines;
+			lo = sb.len;
+			NEW_LINE (LINE_THREAD, L->nrows);
+			L->nrows++;
+			Buffer *term = task_terminal (v[i].id);
+			r->id = xstrdup (v[i].id);
+			r->title = xstrdup (v[i].title);
+			r->space = xstrdup (v[i].project);
+			r->status = v[i].st;
+			r->open = term != NULL && shell_process_alive (term);
+			r->number = number < 9 ? ++number : 0;
+			sb_add (&sb, r->open ? ">   " : "    ");
+			r->status_col = sb.len - lo;
+			r->status_len = strlen (v[i].status);
+			add_cut (&sb, v[i].status, sw, true);
+			sb_add (&sb, "  ");
+			r->age_col = sb.len - lo;
+			r->age_len = strlen (ages[i]);
+			add_cut (&sb, ages[i], aw, true);
+			sb_add (&sb, "  ");
+			r->title_col = sb.len - lo;
+			/* The title is cut so that the number stays in sight. */
+			size_t used = 4 + sw + 2 + aw + 2 + (r->number != 0 ? 3 : 0);
+			size_t room = MAX (width > used ? width - used : 0, (size_t) MIN_TITLE);
+			size_t tw = add_title (&sb, v[i].title, room);
+			r->title_len = sb.len - lo - r->title_col;
+			if (r->number != 0) {
+				for (; tw < room; tw++)
+					sb_addc (&sb, ' ');
+				sb_add (&sb, "  ");
+				r->number_col = sb.len - lo;
+				sb_addc (&sb, (char) ('0' + r->number));
+			}
+			sb_addc (&sb, '\n');
+		}
 	}
-	a->footer_line = 0;
 	if (a->more) {
-		NEW_LINE ();
+		NEW_LINE (LINE_TEXT, 0);
 		sb_addc (&sb, '\n');
-		a->footer_line = nlines;
-		NEW_LINE ();
+		L->footer_line = L->nlines;
+		NEW_LINE (LINE_TEXT, 0);
 		sb_addf (&sb, "  + lists %d more", PAGE);
 		sb_addc (&sb, '\n');
 	}
 #undef NEW_LINE
-	/* The line after the last newline. */
-	starts[nlines] = sb.len;
+	L->starts[L->nlines] = sb.len;
+	L->text = sb_take (&sb);
 
+	sv_clear (&names);
+	free (names.v);
+	map_free (counts, NULL);
+	free (ages);
 	free (v);
 	free (all);
-	*rows_out = rows;
-	*nrows_out = n;
-	*starts_out = starts;
-	*nlines_out = nlines;
-	return sb_take (&sb);
 }
 
-/* Where a window's point, or the buffer's, was: on the thread `id',
-   `col' bytes after its title if `in_title', else on line `line'. */
+static bool
+is_item (const Line *ln)
+{
+	return ln->kind == LINE_SPACES || ln->kind == LINE_SPACE || ln->kind == LINE_THREAD;
+}
+
+/* Where the text of line `line' of `L' starts: the title of a thread,
+   or the name of a space. */
+static size_t
+item_col (const Layout *L, size_t line)
+{
+	const Line *ln = &L->lines[line];
+	if (ln->kind == LINE_THREAD)
+		return L->rows[ln->index].title_col;
+	if (ln->kind == LINE_SPACE)
+		return L->spaces[ln->index].name_col;
+	return ln->kind == LINE_SPACES ? 2 : 0;
+}
+
+/* The nearest line from `line' of `L' that is a thread or a space,
+   looking forward if `forward', and from `line' itself if `from'; or
+   NOPOS. */
+static size_t
+next_item (const Layout *L, size_t line, bool forward, bool from)
+{
+	if (forward) {
+		for (size_t i = from ? line : line + 1; i < L->nlines; i++)
+			if (is_item (&L->lines[i]))
+				return i;
+	} else
+		for (size_t i = MIN (from ? line + 1 : line, L->nlines); i > 0; i--)
+			if (is_item (&L->lines[i - 1]))
+				return i - 1;
+	return NOPOS;
+}
+
+/* Where a window's point, or the buffer's, was: on line `line', `col'
+   bytes from its start, or from the thread's title or space's name it
+   was in if `in_text'. */
 typedef struct {
 	Marker *m;		/* A window's point, or NULL for the buffer's. */
-	char *id;
+	char *id, *space;	/* The thread and space it was on, or NULL. */
 	size_t line, col;
-	bool in_title;
+	bool in_text;
 } Place;
 
 static void
 note_place (const Amp *a, size_t o, Marker *m, Place *pl)
 {
+	const Layout *L = &a->shown;
 	Buffer *bp = a->bp;
-	pl->m = m;
-	pl->line = buffer_offset_to_line (bp, o);
+	*pl = (Place) { m, NULL, NULL, buffer_offset_to_line (bp, o), 0, false };
 	pl->col = o - buffer_start_of_line (bp, o);
-	pl->id = NULL;
-	pl->in_title = false;
-	if (pl->line >= HEADER_LINES && pl->line - HEADER_LINES < a->nrows) {
-		const Row *r = &a->rows[pl->line - HEADER_LINES];
-		pl->id = xstrdup (r->id);
-		if (pl->col >= r->title_col) {
-			pl->in_title = true;
-			pl->col -= r->title_col;
-		}
+	if (pl->line >= L->nlines)
+		return;
+	const Line *ln = &L->lines[pl->line];
+	if (ln->kind == LINE_THREAD) {
+		pl->id = xstrdup (L->rows[ln->index].id);
+		pl->space = xstrdup (L->rows[ln->index].space);
+	} else if (ln->kind == LINE_SPACE)
+		pl->space = xstrdup (L->spaces[ln->index].name);
+	size_t text = item_col (L, pl->line);
+	if (is_item (ln) && pl->col >= text) {
+		pl->col -= text;
+		pl->in_text = true;
 	}
 }
 
-/* The offset of `pl' in the new listing, `had_rows' if the old one had
-   any. */
+/* The offset of `pl' in the listing `L', `had_rows' if the one before
+   had threads in it. */
 static size_t
-place_offset (const Amp *a, const Place *pl, const size_t *starts, size_t nlines, bool had_rows)
+place_offset (const Layout *L, const Place *pl, bool had_rows)
 {
 	size_t line = pl->line, col = pl->col;
-	bool on_row = false;
-	for (size_t i = 0; pl->id != NULL && i < a->nrows && !on_row; i++)
-		if (strcmp (a->rows[i].id, pl->id) == 0) {
-			line = HEADER_LINES + i;
-			on_row = true;
-			if (pl->in_title)
-				col += a->rows[i].title_col;
+	bool found = false, in_text = pl->in_text;
+	for (size_t i = 0; pl->id != NULL && i < L->nrows && !found; i++)
+		if (strcmp (L->rows[i].id, pl->id) == 0) {
+			line = L->rows[i].line;
+			found = true;
 		}
-	if (!on_row && a->nrows > 0 && ((pl->id != NULL || !had_rows) || line >= HEADER_LINES + a->nrows)) {
-		/* Its thread is gone, or the threads have come: the nearest. */
-		if (pl->id != NULL || line >= HEADER_LINES)
-			line = MIN (MAX (line, (size_t) HEADER_LINES), HEADER_LINES + a->nrows - 1);
-		else
-			line = HEADER_LINES;
-		col = a->rows[line - HEADER_LINES].title_col;
-	}
-	line = MIN (line, nlines > 0 ? nlines - 1 : 0);
-	size_t len = starts[line + 1] - starts[line];
-	if (len > 0 && line + 1 < nlines)
-		len--;		/* The newline. */
-	return starts[line] + MIN (col, len);
+	/* A thread folded away goes to its space. */
+	for (size_t i = 0; pl->space != NULL && i < L->nspaces && !found; i++)
+		if (strcmp (L->spaces[i].name, pl->space) == 0) {
+			line = L->spaces[i].line;
+			found = true;
+			if (pl->id != NULL)
+				col = 0, in_text = true;
+		}
+	if (!found && (pl->id != NULL || pl->space != NULL)) {
+		/* Gone: the nearest thread or space. */
+		size_t near = next_item (L, line, true, true);
+		if (near == NOPOS)
+			near = next_item (L, line, false, false);
+		if (near != NOPOS)
+			line = near, col = 0, in_text = true;
+	} else if (!found && !had_rows && L->nrows > 0)
+		/* The threads have come: the first. */
+		line = L->rows[0].line, col = 0, in_text = true;
+	line = MIN (line, L->nlines > 0 ? L->nlines - 1 : 0);
+	if (in_text && line < L->nlines && is_item (&L->lines[line]))
+		col += item_col (L, line);
+	size_t len = L->starts[line + 1] - L->starts[line];
+	if (len > 0 && L->text[L->starts[line + 1] - 1] == '\n')
+		len--;
+	return L->starts[line] + MIN (col, len);
+}
+
+/* The columns the listing of `a' may take: those of the narrowest
+   window showing it, but one. */
+static size_t
+list_width (const Amp *a)
+{
+	size_t w = 0;
+	for (Window *wp = head_wp; wp != NULL; wp = wp->next)
+		if (wp->bp == a->bp && find_leaf_for (wp) != NULL) {
+			size_t ew = wp->ewidth > wp->gutter_width ? wp->ewidth - wp->gutter_width : 0;
+			if (w == 0 || ew < w)
+				w = ew;
+		}
+	if (w == 0 && a->width != 0)
+		return a->width;
+	if (w == 0 && cur_wp != NULL)
+		w = cur_wp->ewidth > cur_wp->gutter_width ? cur_wp->ewidth - cur_wp->gutter_width : 0;
+	/* A line as wide as the window would be marked as cut. */
+	return MAX (w > 1 ? w - 1 : 0, (size_t) MIN_WIDTH);
 }
 
 /* Show what is known of the threads in the listing of `a', keeping each
@@ -813,15 +1042,17 @@ static void
 render (Amp *a)
 {
 	Buffer *bp = a->bp;
-	Row *rows;
-	size_t nrows, *starts, nlines;
-	char *text = make_listing (a, &rows, &nrows, &starts, &nlines);
-	if (a->text != NULL && strcmp (a->text, text) == 0) {
-		rows_clear (a);
-		a->rows = rows;
-		a->nrows = nrows;
-		free (starts);
-		free (text);
+	a->width = list_width (a);
+	Layout L;
+	make_layout (a, &L);
+	/* Until both the list and threads from amp top have come, threads
+	   move between spaces as their projects are learned: point left
+	   on the first thread stays on the first. */
+	bool on_first = !a->settled && a->auto_placed && buffer_pt (bp) == a->auto_o;
+	a->settled = a->listed_once && (a->nlive > 0 || a->top_proc == NULL);
+	if (a->shown.text != NULL && strcmp (a->shown.text, L.text) == 0) {
+		layout_free (&a->shown);
+		a->shown = L;
 		return;
 	}
 
@@ -830,37 +1061,47 @@ render (Amp *a)
 		nplaces++;
 	Place *places = xmalloc (nplaces * sizeof *places);
 	size_t k = 0;
-	note_place (a, buffer_pt (bp), NULL, &places[k++]);
+	note_place (a, on_first ? 0 : buffer_pt (bp), NULL, &places[k++]);
 	for (Window *wp = head_wp; wp != NULL; wp = wp->next)
 		if (wp->bp == bp && wp != cur_wp && wp->saved_pt != NULL)
 			note_place (a, wp->saved_pt->o, wp->saved_pt, &places[k++]);
 
-	bool had_rows = a->nrows > 0;
-	rows_clear (a);
-	a->rows = rows;
-	a->nrows = nrows;
-	free (a->text);
-	a->text = text;
+	bool had_rows = a->shown.nrows > 0 && !on_first;
+	layout_free (&a->shown);
+	a->shown = L;
 
 	bp->readonly = false;
 	buffer_goto_offset (bp, 0);
-	buffer_replace_estr (bp, buffer_length (bp), ev_cstr (text));
+	buffer_replace_estr (bp, buffer_length (bp), ev_cstr (L.text));
 	bp->readonly = true;
 	bp->modified = false;
 
 	for (size_t i = 0; i < k; i++) {
-		size_t o = place_offset (a, &places[i], starts, nlines, had_rows);
+		size_t o = place_offset (&a->shown, &places[i], had_rows);
 		if (places[i].m != NULL)
 			places[i].m->o = o;
 		else {
 			buffer_goto_offset (bp, o);
 			bp->goalc = buffer_calculate_goalc (bp, o);
+			a->auto_placed = !had_rows && places[i].id == NULL && places[i].space == NULL &&
+				a->shown.nrows > 0;
+			a->auto_o = o;
 		}
 		free (places[i].id);
+		free (places[i].space);
 	}
 	free (places);
-	free (starts);
 	thisflag |= FLAG_NEED_RESYNC;
+}
+
+void
+amp_redisplay (void)
+{
+	if (tasks == NULL || list_width (tasks) == tasks->width)
+		return;
+	render (tasks);
+	if (cur_wp->bp == tasks->bp)
+		window_resync (cur_wp);
 }
 
 static int
@@ -875,18 +1116,28 @@ amp_scan_line (const Mode *mode, Buffer *bp, size_t line_idx, size_t start_o, si
 	Amp *a = bp->amp;
 	if (a == NULL)
 		return SYNTAX_STATE_NORMAL;
+	const Layout *L = &a->shown;
+	const Line *ln = line_idx < L->nlines ? &L->lines[line_idx] : NULL;
 #define PAINT(from, n, face) \
 	for (size_t i_ = (from); i_ < MIN (len, (size_t) (from) + (n)); i_++) \
 		face_names[i_] = (face)
 
-	if (line_idx == 0)
+	if (ln == NULL)
+		;
+	else if (line_idx == 0)
 		PAINT (2, len, a->list_error != NULL && !a->listed_once ? FACE_ERROR : FACE_FONT_LOCK_TYPE);
 	else if (line_idx == 1)
 		PAINT (2, len, a->list_error != NULL ? FACE_ERROR : FACE_FONT_LOCK_COMMENT);
-	else if (line_idx == HEADER_LINES - 1 || (a->footer_line != 0 && line_idx == a->footer_line))
-		PAINT (2, len, FACE_FONT_LOCK_COMMENT);
-	else if (line_idx >= HEADER_LINES && line_idx - HEADER_LINES < a->nrows) {
-		const Row *r = &a->rows[line_idx - HEADER_LINES];
+	else if (ln->kind == LINE_SPACES) {
+		PAINT (2, 6, FACE_FONT_LOCK_TYPE);
+		PAINT (8, len, FACE_FONT_LOCK_COMMENT);
+	} else if (ln->kind == LINE_SPACE) {
+		const Space *sp = &L->spaces[ln->index];
+		PAINT (sp->mark_col, sp->mark_len, FACE_FONT_LOCK_COMMENT);
+		PAINT (sp->name_col, sp->name_len, FACE_FONT_LOCK_CONSTANT);
+		PAINT (sp->rule_col, len, FACE_FONT_LOCK_COMMENT);
+	} else if (ln->kind == LINE_THREAD) {
+		const Row *r = &L->rows[ln->index];
 		static const char *const status_faces[] = {
 			[ST_UNKNOWN] = FACE_FONT_LOCK_COMMENT,
 			[ST_WORKING] = FACE_SUCCESS,
@@ -897,15 +1148,16 @@ amp_scan_line (const Mode *mode, Buffer *bp, size_t line_idx, size_t start_o, si
 		if (r->open)
 			PAINT (0, 1, FACE_FONT_LOCK_KEYWORD);
 		PAINT (r->status_col, r->status_len, status_faces[r->status]);
-		PAINT (r->project_col, r->project_len, FACE_FONT_LOCK_CONSTANT);
 		PAINT (r->age_col, r->age_len, FACE_FONT_LOCK_COMMENT);
-	}
+		if (r->number != 0)
+			PAINT (r->number_col, 1, FACE_FONT_LOCK_COMMENT);
+	} else if (line_idx == HEADER_LINES - 1 || (L->footer_line != 0 && line_idx == L->footer_line))
+		PAINT (2, len, FACE_FONT_LOCK_COMMENT);
 #undef PAINT
 	return SYNTAX_STATE_NORMAL;
 }
 
 static const Mode amp_mode = { "Amp", amp_scan_line, NULL, NULL, 0 };
-
 
 /* Running amp. */
 
@@ -1103,12 +1355,12 @@ amp_free (Buffer *bp)
 	map_free (a->live_ids, NULL);
 	map_free (a->projects, free);
 	map_free (a->tree_projects, free);
-	rows_clear (a);
+	layout_free (&a->shown);
 	free (a->list_error);
 	free (a->top_noise);
 	free (a->top_error);
 	free (a->filter);
-	free (a->text);
+	map_free (a->folded, NULL);
 	free (a);
 	bp->amp = NULL;
 	if (tasks == a)
@@ -1229,25 +1481,26 @@ check_tasks (void)
 	return cur_bp->amp;
 }
 
+/* The line of the listing at `o', or NULL. */
+static const Line *
+line_at (const Amp *a, size_t o)
+{
+	size_t line = buffer_offset_to_line (a->bp, o);
+	return line < a->shown.nlines ? &a->shown.lines[line] : NULL;
+}
+
 /* The thread on the line at `o', or NULL. */
 static const Row *
 row_at (const Amp *a, size_t o)
 {
-	size_t line = buffer_offset_to_line (a->bp, o);
-	return line >= HEADER_LINES && line - HEADER_LINES < a->nrows ? &a->rows[line - HEADER_LINES] : NULL;
+	const Line *ln = line_at (a, o);
+	return ln != NULL && ln->kind == LINE_THREAD ? &a->shown.rows[ln->index] : NULL;
 }
 
 static bool
-open_at_point (bool select)
+open_row (const Row *r, bool select)
 {
-	Amp *a = check_tasks ();
-	if (a == NULL)
-		return false;
-	const Row *r = row_at (a, buffer_pt (cur_bp));
-	if (r == NULL) {
-		minibuf_error ("No thread on this line");
-		return false;
-	}
+	/* Copied: opening it shows the listing again. */
 	char *id = xstrdup (r->id), *title = xstrdup (r->title);
 	bool ok = open_task (id, title, select);
 	free (id);
@@ -1255,16 +1508,74 @@ open_at_point (bool select)
 	return ok;
 }
 
+/* Fold or unfold what the line at point is in: its space, or on the
+   Spaces line every space (all are folded unless all are already). */
+static bool
+toggle_at_point (Amp *a)
+{
+	const Line *ln = line_at (a, buffer_pt (a->bp));
+	const Layout *L = &a->shown;
+	if (ln == NULL || ln->kind == LINE_TEXT) {
+		minibuf_error ("No space on this line");
+		return false;
+	}
+	if (ln->kind == LINE_SPACES) {
+		bool fold = false;
+		for (size_t i = 0; i < L->nspaces; i++)
+			fold |= !L->spaces[i].folded;
+		for (size_t i = 0; i < L->nspaces; i++)
+			if (fold)
+				map_set (a->folded, L->spaces[i].name, (void *) 1);
+			else
+				map_remove (a->folded, L->spaces[i].name);
+	} else if (ln->kind == LINE_SPACE && L->spaces[ln->index].folded)
+		map_remove (a->folded, L->spaces[ln->index].name);
+	else
+		map_set (a->folded, ln->kind == LINE_SPACE ? L->spaces[ln->index].name : L->rows[ln->index].space,
+			 (void *) 1);
+	render (a);
+	return true;
+}
+
+/* Open the thread at point, or fold or unfold the space there. */
+static bool
+open_at_point (bool select)
+{
+	Amp *a = check_tasks ();
+	if (a == NULL)
+		return false;
+	const Line *ln = line_at (a, buffer_pt (cur_bp));
+	if (ln != NULL && ln->kind == LINE_THREAD)
+		return open_row (&a->shown.rows[ln->index], select);
+	if (select && ln != NULL && (ln->kind == LINE_SPACE || ln->kind == LINE_SPACES))
+		return toggle_at_point (a);
+	minibuf_error ("No thread on this line");
+	return false;
+}
+
 bool
-amp_link_at (Buffer *bp, size_t lo, size_t i, LinkSpan *span, char **target)
+amp_link_at (Buffer *bp, size_t lo, size_t i, LinkSpan *span, char **target, enum LinkKind *kind)
 {
 	if (bp->amp == NULL)
 		return false;
-	const Row *r = row_at (bp->amp, lo);
+	const Line *ln = line_at (bp->amp, lo);
+	const Layout *L = &bp->amp->shown;
+	if (ln != NULL && ln->kind == LINE_SPACE) {
+		const Space *sp = &L->spaces[ln->index];
+		if (i < sp->name_col || i >= sp->name_col + sp->name_len)
+			return false;
+		*span = (LinkSpan) { sp->name_col, sp->name_col + sp->name_len };
+		*target = xasprintf ("%s: %zu thread%s", *sp->name != '\0' ? sp->name : NO_SPACE, sp->count,
+				     sp->count == 1 ? "" : "s");
+		*kind = LINK_FOLD;
+		return true;
+	}
+	const Row *r = ln != NULL && ln->kind == LINE_THREAD ? &L->rows[ln->index] : NULL;
 	if (r == NULL || r->title_len == 0 || i < r->title_col || i >= r->title_col + r->title_len)
 		return false;
 	*span = (LinkSpan) { r->title_col, r->title_col + r->title_len };
 	*target = xasprintf ("Amp thread %s", r->id);
+	*kind = LINK_TERMINAL;
 	return true;
 }
 
@@ -1275,7 +1586,8 @@ amp_follow_link (size_t o)
 	size_t lo = buffer_start_of_line (bp, o);
 	LinkSpan span;
 	char *target;
-	if (!amp_link_at (bp, lo, o - lo, &span, &target))
+	enum LinkKind kind;
+	if (!amp_link_at (bp, lo, o - lo, &span, &target, &kind))
 		return false;
 	free (target);
 	open_at_point (true);
@@ -1297,17 +1609,24 @@ init_amp_map (void)
 		{ "\\RET", "amp-tasks-open" },
 		{ "o", "amp-tasks-open" },
 		{ "\\C-o", "amp-tasks-display" },
+		{ "\\TAB", "amp-tasks-toggle" },
+		{ "\\SPC", "amp-tasks-toggle" },
+		{ "c", "amp-tasks-toggle" },
 		{ "g", "amp-tasks-refresh" },
 		{ "+", "amp-tasks-more" },
 		{ "/", "amp-tasks-filter" },
 		{ "w", "amp-tasks-copy-id" },
-		{ "n", "next-line" },
-		{ "p", "previous-line" },
+		{ "n", "amp-tasks-next" },
+		{ "p", "amp-tasks-previous" },
 		{ "q", "quit-window" },
 	};
 	amp_map = keymap_new ();
 	for (size_t i = 0; i < sizeof bindings / sizeof bindings[0]; i++)
 		keymap_bind (amp_map, bindings[i].keys, bindings[i].func);
+	for (char d = '1'; d <= '9'; d++) {
+		char key[2] = { d, '\0' };
+		keymap_bind (amp_map, key, "amp-tasks-open-number");
+	}
 }
 
 static bool
@@ -1336,6 +1655,7 @@ F_amp_tasks (long uniarg, Args *args)
 	a->live_ids = map_new ();
 	a->projects = map_new ();
 	a->tree_projects = map_new ();
+	a->folded = map_new ();
 	Buffer *bp = buffer_new (NULL);
 	bp->name = buffer_unique_name ("*Amp Tasks*");
 	free (bp->dir);
@@ -1374,6 +1694,82 @@ F_amp_tasks_display (long uniarg, Args *args)
 }
 
 static bool
+F_amp_tasks_toggle (long uniarg, Args *args)
+{
+	(void) uniarg;
+	(void) args;
+	Amp *a = check_tasks ();
+	return a != NULL && toggle_at_point (a);
+}
+
+/* Move over `n' threads and spaces, back if `n' is negative, to the
+   title or name of the last. */
+static bool
+move_items (long n)
+{
+	Amp *a = check_tasks ();
+	if (a == NULL)
+		return false;
+	const Layout *L = &a->shown;
+	size_t line = buffer_offset_to_line (cur_bp, buffer_pt (cur_bp)), to = NOPOS;
+	for (long k = labs (n); k > 0; k--) {
+		size_t next = next_item (L, line, n > 0, false);
+		if (next == NOPOS)
+			break;
+		line = to = next;
+	}
+	if (to == NOPOS)
+		return false;
+	size_t o = L->starts[to] + item_col (L, to);
+	buffer_goto_offset (cur_bp, o);
+	cur_bp->goalc = buffer_calculate_goalc (cur_bp, o);
+	return true;
+}
+
+static bool
+F_amp_tasks_next (long uniarg, Args *args)
+{
+	long n = 1;
+	if (!noarg (args) && !int_or_uniarg (args, &n, uniarg))
+		return false;
+	return move_items (n);
+}
+
+static bool
+F_amp_tasks_previous (long uniarg, Args *args)
+{
+	long n = 1;
+	if (!noarg (args) && !int_or_uniarg (args, &n, uniarg))
+		return false;
+	return move_items (-n);
+}
+
+static bool
+F_amp_tasks_open_number (long uniarg, Args *args)
+{
+	Amp *a = check_tasks ();
+	if (a == NULL)
+		return false;
+	long n = 0;
+	if (noarg (args)) {
+		Keystroke key = lastkey ();
+		if (key >= '1' && key <= '9')
+			n = (long) (key - '0');
+	} else if (!int_or_uniarg (args, &n, uniarg))
+		return false;
+	for (size_t i = 0; i < a->shown.nrows; i++)
+		if (a->shown.rows[i].number == n && n != 0) {
+			const Row *r = &a->shown.rows[i];
+			size_t o = a->shown.starts[r->line] + r->title_col;
+			buffer_goto_offset (cur_bp, o);
+			cur_bp->goalc = buffer_calculate_goalc (cur_bp, o);
+			return open_row (r, true);
+		}
+	minibuf_error ("No thread numbered %ld", n);
+	return false;
+}
+
+static bool
 F_amp_tasks_refresh (long uniarg, Args *args)
 {
 	(void) uniarg;
@@ -1408,14 +1804,6 @@ F_amp_tasks_more (long uniarg, Args *args)
 	return true;
 }
 
-static int
-compare_names (const void *p, const void *q)
-{
-	const char *a = *(char *const *) p, *b = *(char *const *) q;
-	int c = strcasecmp (a, b);
-	return c != 0 ? c : strcmp (a, b);
-}
-
 static bool
 F_amp_tasks_filter (long uniarg, Args *args)
 {
@@ -1436,7 +1824,8 @@ F_amp_tasks_filter (long uniarg, Args *args)
 					sv_push (&names, v[i].project);
 				map_set (counts, v[i].project, (void *) (c + 1));
 			}
-		qsort (names.v, names.n, sizeof *names.v, compare_names);
+		if (names.n > 1)
+			qsort (names.v, names.n, sizeof *names.v, compare_names);
 		sv_push (&notes, a->filter != NULL ? "show every thread" : "shown");
 		for (size_t i = 0; i < names.n; i++) {
 			uintptr_t c = (uintptr_t) map_get (counts, names.v[i]);
@@ -1444,22 +1833,20 @@ F_amp_tasks_filter (long uniarg, Args *args)
 			sv_push (&notes, note);
 			free (note);
 		}
-		/* Without a filter, RET picks the project of the thread at
-		   point; with one, it shows them all again. */
+		/* Without a filter, RET picks the space of the thread or space
+		   at point; with one, it shows them all again. */
 		int def = 0;
-		const Row *r = row_at (a, buffer_pt (cur_bp));
-		const View *rv = NULL;
-		for (size_t i = 0; r != NULL && rv == NULL && i < n; i++)
-			if (strcmp (v[i].id, r->id) == 0)
-				rv = &v[i];
-		for (size_t i = 0; a->filter == NULL && rv != NULL && i < names.n; i++)
-			if (strcmp (names.v[i], rv->project) == 0)
+		const Line *ln = line_at (a, buffer_pt (cur_bp));
+		const char *here = ln == NULL ? NULL : ln->kind == LINE_THREAD ? a->shown.rows[ln->index].space
+			: ln->kind == LINE_SPACE ? a->shown.spaces[ln->index].name : NULL;
+		for (size_t i = 0; a->filter == NULL && here != NULL && i < names.n; i++)
+			if (strcmp (names.v[i], here) == 0)
 				def = (int) i + 1;
 		StrVec items = { NULL, 0, 0 };
-		sv_push (&items, ALL_PROJECTS);
+		sv_push (&items, ALL_SPACES);
 		for (size_t i = 0; i < names.n; i++)
 			sv_push (&items, names.v[i]);
-		choice = picker_read_name ("Show project: ", &items, &notes, NULL, true, def);
+		choice = picker_read_name ("Show space: ", &items, &notes, NULL, true, def);
 		sv_clear (&items);
 		free (items.v);
 		sv_clear (&names);
@@ -1473,9 +1860,11 @@ F_amp_tasks_filter (long uniarg, Args *args)
 	}
 	free (a->filter);
 	a->filter = NULL;
-	if (*choice != '\0' && strcmp (choice, ALL_PROJECTS) != 0)
+	if (*choice != '\0' && strcmp (choice, ALL_SPACES) != 0) {
 		a->filter = choice;
-	else
+		/* What is asked for is shown. */
+		map_remove (a->folded, choice);
+	} else
 		free (choice);
 	render (a);
 	return true;
@@ -1505,34 +1894,51 @@ void
 amp_mode_init (void)
 {
 	lisp_func_new ("amp-tasks", F_amp_tasks, true,
-		       "List your Amp threads, with their projects and live status, to open\n"
+		       "List your Amp threads in their spaces, with their live status, to open\n"
 		       "each in its Amp TUI.\n"
-		       "The threads are those `amp threads list' gives, newest first; their\n"
-		       "status (working, idle, offline, or unknown if `amp top' does not\n"
-		       "report the thread) and project names come from one `amp top', kept\n"
-		       "running while the list is, and the list follows it as it changes.\n"
+		       "A space holds the threads of one project, as `amp top' names it (or\n"
+		       "else the directory the thread was started in), newest first. The\n"
+		       "threads are those `amp threads list' gives; their status (working,\n"
+		       "idle, offline, or unknown if `amp top' does not report the thread)\n"
+		       "comes from one `amp top', kept running while the list is, and the\n"
+		       "list follows it as it changes.\n"
 		       "\n"
 		       "RET, `o' or a click on a title opens the thread in another window,\n"
 		       "running `amp threads continue' in a terminal, or switches to the one\n"
 		       "already running; `>' marks the threads that have one. C-x o comes\n"
-		       "back. C-o shows the thread without leaving the list. `/' shows the\n"
-		       "threads of one project, `g' lists them again, `+' lists more, `w'\n"
-		       "copies the thread ID, `n' and `p' move and `q' quits.\n"
+		       "back. C-o shows the thread without leaving the list. The digits 1\n"
+		       "to 9 open the threads numbered so at the right.\n"
+		       "TAB, or RET on a space, folds or unfolds the space; on the Spaces\n"
+		       "line, every space. `/' shows the threads of one space, `g' lists\n"
+		       "them again, `+' lists more, `w' copies the thread ID, `n' and `p'\n"
+		       "move between threads and spaces and `q' quits.\n"
 		       "The program run is `amp-program'.");
 	lisp_func_new ("amp-tasks-open", F_amp_tasks_open, true,
 		       "Open the Amp thread on this line in its TUI, in another window, and\n"
-		       "select it. The thread has one terminal, reused while Amp runs there.");
+		       "select it; on a space, fold or unfold it. The thread has one\n"
+		       "terminal, reused while Amp runs there.");
 	lisp_func_new ("amp-tasks-display", F_amp_tasks_display, true,
 		       "Show the Amp thread on this line in its TUI, in another window,\n"
 		       "staying in the list.");
+	lisp_func_new ("amp-tasks-toggle", F_amp_tasks_toggle, true,
+		       "Fold the space of the thread on this line, or fold or unfold the\n"
+		       "space on it. On the Spaces line, fold every space, or unfold them\n"
+		       "all if they are folded.");
+	lisp_func_new ("amp-tasks-next", F_amp_tasks_next, true,
+		       "Move to the next thread or space, or the ARGth.");
+	lisp_func_new ("amp-tasks-previous", F_amp_tasks_previous, true,
+		       "Move to the previous thread or space, or the ARGth.");
+	lisp_func_new ("amp-tasks-open-number", F_amp_tasks_open_number, true,
+		       "Open the Amp thread numbered N at the right, as amp-tasks-open does.\n"
+		       "Typed as a digit, N is that digit.");
 	lisp_func_new ("amp-tasks-refresh", F_amp_tasks_refresh, true,
 		       "List the Amp threads again, and restart `amp top' if it stopped.");
 	lisp_func_new ("amp-tasks-more", F_amp_tasks_more, true,
 		       "List the next page of older Amp threads.");
 	lisp_func_new ("amp-tasks-filter", F_amp_tasks_filter, true,
-		       "Show only the Amp threads of PROJECT, or all if it is empty.\n"
-		       "Interactively, RET picks the project of the thread at point, or all\n"
-		       "of them if one is shown already.");
+		       "Show only the Amp threads of the space PROJECT, or all if it is\n"
+		       "empty. Interactively, RET picks the space at point, or all of them\n"
+		       "if one is shown already.");
 	lisp_func_new ("amp-tasks-copy-id", F_amp_tasks_copy_id, true,
 		       "Copy the ID of the Amp thread on this line into the kill ring.");
 }

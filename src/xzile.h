@@ -870,8 +870,9 @@ typedef struct {
 
 /* What a click on a link does: visit a file in another window (see
    window_for_link), list a directory in the same window, either, as a
-   remote name turns out to be, or show a terminal in another window. */
-enum LinkKind { LINK_FILE, LINK_DIR, LINK_FILE_OR_DIR, LINK_TERMINAL };
+   remote name turns out to be, show a terminal in another window, or
+   fold or unfold a group of lines. */
+enum LinkKind { LINK_FILE, LINK_DIR, LINK_FILE_OR_DIR, LINK_TERMINAL, LINK_FOLD };
 
 /* A link on the screen: row `y', columns [x0, x1). `hint' (to free)
    says, in lines, where it goes and what a click on it does. */
@@ -1391,10 +1392,13 @@ void archive_mode_init (void);
 void amp_free (Buffer *bp);
 /* Note that a terminal running Amp for a thread started or exited. */
 void amp_sessions_changed (void);
-/* The thread title amp_follow_link would open at byte `i' of the line
-   at offset `lo' of `bp', described in `*target' (to free); false if
-   there is none. */
-bool amp_link_at (Buffer *bp, size_t lo, size_t i, LinkSpan *span, char **target);
+/* The thread title amp_follow_link would open, or the space name it
+   would fold, at byte `i' of the line at offset `lo' of `bp',
+   described in `*target' (to free); false if there is none. */
+bool amp_link_at (Buffer *bp, size_t lo, size_t i, LinkSpan *span, char **target, enum LinkKind *kind);
+/* Lay out the task list again if the windows showing it have changed
+   width. */
+void amp_redisplay (void);
 bool amp_follow_link (size_t o);
 void amp_mode_init (void);
 

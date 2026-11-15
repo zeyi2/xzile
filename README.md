@@ -295,32 +295,51 @@ extracted. A `.rar` needs a 7-Zip that reads RAR, and cannot be made.
 ### Amp tasks
 
 `M-x amp-tasks` lists your [Amp](https://ampcode.com) threads in a
-read-only buffer, `*Amp Tasks*`, as Dired lists files: each thread's
-live status, project, age and title, newest first. It is a workbench
-for many threads at once: open each in its Amp TUI beside the list,
-and come back to the list to see which are working.
+read-only buffer, `*Amp Tasks*`, laid out as the sidebar of the Amp
+app: under a Spaces line, a space for each project, by name, with its
+count of threads, and in it the project's threads, newest first, each
+with its live status, age and title. It is a workbench for many
+threads at once: open each in its Amp TUI beside the list, and come
+back to the list to see which are working.
 
 ```
-  Amp tasks: 54 threads, 1 working, 3 idle (live)
-  RET opens a thread, C-o shows it, / picks a project, g refreshes, q quits
+  Amp tasks: 54 threads, 1 working, 1 idle (live)
+  RET opens, TAB folds, q quits
 
-  STATUS   PROJECT       UPDATED  TITLE
-  working  xzile         26m      Amp tasks mode
-> idle     workspace     30m      Amp TUI research
-  offline  llvm-project  5h       RISC-V frame sizing
-  unknown  llvm-project  2d       GlobalISel memset expansion
+  Spaces ───────────────────────────────────────────────────────────── 4
+  ▸ CTIT ───────────────────────────────────────────────────────────── 8
+  ▾ llvm-project ──────────────────────────────────────────────────── 31
+    offline  4h   P extension miscompilation hunt                      1
+    offline  6h   RISC-V frame sizing                                  2
+>   idle     6h   Review RV32 P widening shift fix for regressions     3
+    unknown  2d   GlobalISel memset expansion                          4
+  ▾ xzile ──────────────────────────────────────────────────────────── 2
+    working  17m  XZile Amp tasks mode                                 5
+    offline  2h   Exile Amp Mode features                              6
+  ▸ No project ─────────────────────────────────────────────────────── 1
 ```
 
 | Key | Command | |
 |-----|---------|-|
-| `RET` `o` | `amp-tasks-open` | open the thread in its TUI in another window, and select it |
-| `C-o` | `amp-tasks-display` | the same, staying in the list |
-| `/` | `amp-tasks-filter` | show one project's threads (RET picks the one at point), or all |
+| `RET` `o` | `amp-tasks-open` | open the thread in its TUI in another window, and select it; on a space, fold or unfold it |
+| `C-o` | `amp-tasks-display` | open the thread, staying in the list |
+| `1` ... `9` | `amp-tasks-open-number` | open the thread numbered so at the right |
+| `TAB` `SPC` `c` | `amp-tasks-toggle` | fold or unfold the space (on a thread, fold its space; on the Spaces line, fold every space, or unfold them all) |
+| `n` `p` | `amp-tasks-next`, `amp-tasks-previous` | move to the next or previous thread or space |
+| `/` | `amp-tasks-filter` | show one space (RET picks the one at point), or all |
 | `g` | `amp-tasks-refresh` | list the threads again |
 | `+` | `amp-tasks-more` | list 100 older threads |
 | `w` | `amp-tasks-copy-id` | copy the thread's ID |
-| `n` `p` | `next-line`, `previous-line` | move |
 | `q` | `quit-window` | bury the buffer |
+
+The first nine threads shown are numbered at the right edge, and the
+numbers follow what is shown as spaces are folded. A folded space
+(`▸`) shows only its line; the spaces folded stay so as the list
+changes and when it is listed again. In a window too narrow for a
+title, the title is cut short with `…` so that the number stays in
+sight; the list is laid out again as its window's width changes. The
+threads of no project, as `amp top` and the list say, are under
+`No project`, last.
 
 A click on a title opens the thread too. The thread opens in a terminal
 buffer, `*amp: TITLE*`, running `amp threads continue ID` on a
@@ -339,14 +358,20 @@ Everything comes from the Amp CLI's JSON output, `amp-program`
 time, and their status and project names from one `amp top
 --stream-jsonl`, started with the list and kept running while it
 lives, whose snapshots are merged into it by thread ID as they come.
-Point stays on its thread as the list changes. A thread `amp top` does
-not report is shown as `unknown`; one it reports that is not listed
-yet (a new one) comes first. The list has no project, only the
-directory a thread was started in, so a thread `amp top` does not
-report takes the project it gave for another thread started in the
-same directory, or else the directory's name. `/` filters by these
-names. If `amp top` stops, the header says why, and `g` starts it
-again.
+Point stays on its thread as the list changes, or goes to its space if
+the space is folded. A thread `amp top` does not report is shown as
+`unknown`. The list has no project, only the directory a thread was
+started in, so a thread `amp top` does not report takes the project it
+gave for another thread started in the same directory, or else the
+directory's name. If `amp top` stops, the header says why, and `g`
+starts it again.
+
+The Amp app shows more than these commands give: under each title, a
+line of what the thread did last, and the threads a thread handed off
+to, nested under it. Neither `amp threads list --json` nor `amp top
+--stream-jsonl` gives these; only `amp threads export`, a thread at a
+time, has the last message, and no field the CLI prints links a thread
+to the one it came from, so the list shows neither.
 
 `amp top --stream-jsonl` is experimental: a line that is not a
 snapshot is ignored. Archived threads are not listed, as `amp threads
