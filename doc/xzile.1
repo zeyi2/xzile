@@ -50,13 +50,15 @@ In Dired, Z extracts the archives marked or at point, and c
 (\fBarchive-compress\fR) makes an archive of the files, of the kind its
 name says (\fI.zip\fR, \fI.tar.gz\fR, ...).
 .PP
-\fBamp-tasks\fR lists your Amp threads in a space for each project,
-newest first, with their live status, from \fBamp threads list \-\-json\fR
-and one \fBamp top \-\-stream\-jsonl\fR, the Amp CLI \fBamp-program\fR
-names.
+\fBamp-tasks\fR lists your Amp threads (with Puck conversations under
+Puck, and a space for each project), newest first, with their live
+status, from \fBamp threads list \-\-json\fR and one \fBamp top
+\-\-stream\-jsonl\fR, the Amp CLI \fBamp-program\fR names.
 RET opens a thread's Amp TUI in a terminal in another window, running
 \fBamp threads continue\fR on a pseudo-terminal, reused while Amp runs
-there; the digits 1 to 9 open the threads numbered so.
+there; the digits 1 to 9 open the threads numbered so, and P opens Puck.
+a archives or unarchives a thread (in the list or in its terminal
+buffer), u unarchives it, and A toggles showing archived threads.
 TAB, SPC or c folds or unfolds a space, n and p move between threads
 and spaces, C-o shows a thread, / shows one space, g lists them again.
 .PP

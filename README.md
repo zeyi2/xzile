@@ -296,26 +296,29 @@ extracted. A `.rar` needs a 7-Zip that reads RAR, and cannot be made.
 
 `M-x amp-tasks` lists your [Amp](https://ampcode.com) threads in a
 read-only buffer, `*Amp Tasks*`, laid out as the sidebar of the Amp
-app: under a Spaces line, a space for each project, by name, with its
-count of threads, and in it the project's threads, newest first, each
-with its live status, age and title. It is a workbench for many
-threads at once: open each in its Amp TUI beside the list, and come
-back to the list to see which are working.
+app: Puck conversations first under a Puck section, then under a
+Spaces line, a space for each project, by name, with its count of
+threads, and in it the project's threads, newest first, each with its
+live status, age and title. It is a workbench for many threads at
+once: open each in its Amp TUI beside the list, and come back to the
+list to see which are working.
 
 ```
-  Amp tasks: 54 threads, 1 working, 1 idle (live)
-  RET opens, TAB folds, q quits
+  Amp tasks: 55 threads, 1 working, 1 idle, 1 Puck (live)
+  RET opens, TAB folds, a archives, A archived, P Puck, q quits
 
+  ▾ Puck ────────────────────────────────────────────────────────────── 1
+    idle     12m  Weekly triage & cross-repo notes                      1
   Spaces ───────────────────────────────────────────────────────────── 4
   ▸ CTIT ───────────────────────────────────────────────────────────── 8
   ▾ llvm-project ──────────────────────────────────────────────────── 31
-    offline  4h   P extension miscompilation hunt                      1
-    offline  6h   RISC-V frame sizing                                  2
->   idle     6h   Review RV32 P widening shift fix for regressions     3
-    unknown  2d   GlobalISel memset expansion                          4
+    offline  4h   P extension miscompilation hunt                      2
+    offline  6h   RISC-V frame sizing                                  3
+>   idle     6h   Review RV32 P widening shift fix for regressions     4
+    unknown  2d   GlobalISel memset expansion                          5
   ▾ xzile ──────────────────────────────────────────────────────────── 2
-    working  17m  XZile Amp tasks mode                                 5
-    offline  2h   Exile Amp Mode features                              6
+    working  17m  XZile Amp tasks mode                                 6
+    offline  2h   Exile Amp Mode features                              7
   ▸ No project ─────────────────────────────────────────────────────── 1
 ```
 
@@ -324,7 +327,11 @@ back to the list to see which are working.
 | `RET` `o` | `amp-tasks-open` | open the thread in its TUI in another window, and select it; on a space, fold or unfold it |
 | `C-o` | `amp-tasks-display` | open the thread, staying in the list |
 | `1` ... `9` | `amp-tasks-open-number` | open the thread numbered so at the right |
+| `P` | `amp-tasks-puck` | open the newest Puck thread in its TUI, or start Puck with `amp -m puck` |
 | `TAB` `SPC` `c` | `amp-tasks-toggle` | fold or unfold the space (on a thread, fold its space; on the Spaces line, fold every space, or unfold them all) |
+| `a` | `amp-tasks-archive` | archive the thread at point (or of the current Amp terminal buffer), or unarchive it if archived |
+| `u` | `amp-tasks-unarchive` | unarchive the thread at point (or of the current Amp terminal buffer) |
+| `A` | `amp-tasks-archived` | toggle showing archived threads in the list |
 | `n` `p` | `amp-tasks-next`, `amp-tasks-previous` | move to the next or previous thread or space |
 | `/` | `amp-tasks-filter` | show one space (RET picks the one at point), or all |
 | `g` | `amp-tasks-refresh` | list the threads again |
@@ -344,14 +351,23 @@ threads of no project, as `amp top` and the list say, are under
 A click on a title opens the thread too. The thread opens in a terminal
 buffer, `*amp: TITLE*`, running `amp threads continue ID` on a
 pseudo-terminal (on a pipe Amp would run in execute mode), in the
-directory the thread was started in if it is on this machine. Each
-thread has one such terminal: opening it again, from the list or with
-`M-x amp-tasks`, goes back to it while Amp runs there, and starts Amp
-again in the same buffer once it has exited. `>` marks the threads
+directory the thread was started in if it is on this machine; `P`
+opens the newest Puck thread, or starts `amp -m puck` in `*amp: Puck*`.
+Each thread has one such terminal: opening it again, from the list or
+with `M-x amp-tasks`, goes back to it while Amp runs there, and starts
+Amp again in the same buffer once it has exited. `>` marks the threads
 whose terminal is running. The terminal is shown in a window showing
 another thread already, else in another window; a sole window is
 split, side by side if it is 140 columns wide or more. `C-x o` comes
 back to the list.
+
+`a` (`amp-tasks-archive`) archives the thread at point with `amp
+threads archive`, or unarchives an archived thread with `amp threads
+archive --unarchive` (`u`, `amp-tasks-unarchive`, always unarchives);
+both also work from inside a thread's terminal buffer. `A`
+(`amp-tasks-archived`) toggles showing archived threads, listing them
+with `amp threads list --json --include-archived` and marking them
+`archived`.
 
 Everything comes from the Amp CLI's JSON output, `amp-program`
 (`amp`): the threads from `amp threads list --json`, a hundred at a
@@ -374,8 +390,7 @@ time, has the last message, and no field the CLI prints links a thread
 to the one it came from, so the list shows neither.
 
 `amp top --stream-jsonl` is experimental: a line that is not a
-snapshot is ignored. Archived threads are not listed, as `amp threads
-list` does not list them.
+snapshot is ignored.
 ### Speech input
 
 `C-x C-d` (`speech-input`) turns speech into text, in `xzile` and the

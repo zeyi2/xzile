@@ -28,15 +28,19 @@
    in, so the project names snapshots give are remembered, for the
    thread and for the other threads of its tree.
 
-   The threads are shown in a space for each project, newest first, the
-   first nine numbered for the digit that opens them. A space can be
-   folded; the spaces folded are remembered by name, so that they stay
-   folded as the list is laid out again.
+   Conversations with Puck, Amp's cross-project assistant, are shown in
+   a Puck section above Spaces; the other threads are shown in a space
+   for each project, newest first, the first nine numbered for the digit
+   that opens them. A space can be folded; the spaces folded are
+   remembered by name, so that they stay folded as the list is laid out
+   again. `a' archives or unarchives the thread at point (or the current
+   thread buffer), and `A' toggles showing archived threads, listed with
+   `amp threads list --json --include-archived'.
 
    RET opens a thread in a terminal buffer running `amp threads
    continue ID' on a pseudo-terminal, so that Amp shows its TUI rather
-   than running in execute mode, in another window. Each thread has one
-   such buffer, found again by its ID. */
+   than running in execute mode, in another window; `P' opens Puck. Each
+   thread has one such buffer, found again by its ID. */
 
 #include "../src/xzile.h"
 #include "../src/lsp.h"
@@ -59,20 +63,23 @@
 
 #define ALL_SPACES "All spaces"
 #define NO_SPACE "No project"
+#define PUCK_SPACE "Puck"
+#define PUCK_ID "puck"
 
-enum Status { ST_UNKNOWN, ST_WORKING, ST_IDLE, ST_OFFLINE, ST_OTHER };
+enum Status { ST_UNKNOWN, ST_WORKING, ST_IDLE, ST_OFFLINE, ST_ARCHIVED, ST_OTHER };
 
 /* A thread as `amp threads list' gives it. */
 typedef struct {
 	char *id, *title, *updated;
 	char *tree;		/* Where it was started, a URI; or NULL. */
 	char *tree_name;	/* The last part of its path, or "". */
+	bool archived, puck;
 } Listed;
 
 /* A thread in the last snapshot of `amp top'. */
 typedef struct {
 	char *id, *title, *project, *status, *updated;
-	bool working, connected;
+	bool working, connected, archived, puck;
 } Live;
 
 /* A thread as shown, its parts as bytes of its line. */
@@ -80,7 +87,7 @@ typedef struct {
 	char *id, *title;
 	char *space;		/* The name of its space. */
 	enum Status status;
-	bool open;		/* It has a terminal running Amp. */
+	bool open, puck;	/* It has a terminal running Amp; it is Puck. */
 	int number;		/* The digit that opens it, 1 to 9; or 0. */
 	size_t line;
 	size_t status_col, status_len, age_col, age_len, title_col, title_len, number_col;
@@ -90,7 +97,7 @@ typedef struct {
 typedef struct {
 	char *name;		/* "" for the threads of no project. */
 	size_t count, line;
-	bool folded;
+	bool folded, puck;
 	size_t mark_col, mark_len, name_col, name_len, rule_col;
 } Space;
 
@@ -126,6 +133,7 @@ struct Amp {
 	Process *list_proc;
 	StrBuf list_out;
 	size_t list_offset, list_limit;
+	bool list_archived;	/* list_proc was given --include-archived. */
 	char *list_error;	/* Why the last list failed, or NULL. */
 
 	/* amp top --stream-jsonl. */
@@ -142,6 +150,13 @@ struct Amp {
 	Map *projects;		/* Names snapshots gave, by thread ID, */
 	Map *tree_projects;	/* and by tree; owned. */
 
+	bool show_archived;	/* Archived threads are shown. */
+	bool unarchived_known;	/* A list without --include-archived has come. */
+	Map *unarchived_ids;	/* Threads listed without --include-archived. */
+	Map *archived_ids;	/* Threads known to be archived, by ID. */
+	Map *user_archived;	/* 1 if archived here, 2 if unarchived here. */
+	Map *puck_ids;		/* Threads known to be Puck, by ID. */
+
 	char *filter;		/* The space shown, or NULL for all. */
 	Map *folded;		/* The spaces folded, by name. */
 	size_t width;		/* Of the listing, in columns. */
@@ -152,6 +167,7 @@ struct Amp {
 };
 static Amp *tasks;
 static Binding *amp_map;
+static Map *thread_archived;	/* 1 if archived, 2 if unarchived, by ID. */
 
 /* truncate-lines, set in the buffer alone: set_variable would set it
    in every buffer. */
@@ -492,6 +508,40 @@ parse_output (const char *s, size_t len, char open, char close)
 	return start < end ? json_parse (s + start, end - start, &err) : NULL;
 }
 
+static bool
+is_puck_name (const char *s)
+{
+	return s != NULL && (strcasecmp (s, "puck") == 0 || strcasecmp (s, "project-puck") == 0);
+}
+
+/* Whether the thread JSON object `t' is a Puck conversation. */
+static bool
+json_is_puck (const Json *t)
+{
+	if (json_true (json_get (t, "puck")) || json_true (json_get (t, "isPuck")) ||
+	    json_true (json_get (t, "fromPuck")))
+		return true;
+	if (is_puck_name (json_field (t, "agentMode")) || is_puck_name (json_field (t, "mode")) ||
+	    is_puck_name (json_field (t, "agent")) || is_puck_name (json_field (t, "project")))
+		return true;
+	if (str_eq (json_field (t, "executorType"), "virtual"))
+		return true;
+	const Json *origin = json_get (t, "origin");
+	return is_puck_name (json_string (origin)) || is_puck_name (json_field (origin, "kind"));
+}
+
+/* -1 if `t' does not say whether it is archived, 1 if true, 0 if false. */
+static int
+json_archived (const Json *t)
+{
+	const Json *v = json_get (t, "archived");
+	if (v == NULL)
+		v = json_get (t, "isArchived");
+	if (v == NULL || v->type != JSON_BOOL)
+		return -1;
+	return v->b ? 1 : 0;
+}
+
 /* Read the threads in the output of `amp threads list --json', adding
    them to those of `a' (or replacing them, if `replace'); false if it
    is not a list. */
@@ -509,6 +559,10 @@ read_list (Amp *a, const char *s, size_t len, bool replace, size_t *count)
 		a->nlisted = 0;
 		map_free (a->listed_ids, NULL);
 		a->listed_ids = map_new ();
+		if (!a->list_archived) {
+			map_free (a->unarchived_ids, NULL);
+			a->unarchived_ids = map_new ();
+		}
 	}
 	a->listed = xrealloc (a->listed, (a->nlisted + j->n + 1) * sizeof *a->listed);
 	*count = j->n;
@@ -521,12 +575,68 @@ read_list (Amp *a, const char *s, size_t len, bool replace, size_t *count)
 		l->id = xstrdup (id);
 		l->title = clean_dup (json_field (t, "title"));
 		l->updated = clean_dup (json_field (t, "updated"));
+		if (l->updated == NULL)
+			l->updated = clean_dup (json_field (t, "updatedAt"));
 		l->tree = xstrdup_or_null (json_field (t, "tree"));
 		l->tree_name = tree_name (l->tree);
+		int arch = json_archived (t);
+		uintptr_t u = (uintptr_t) map_get (a->user_archived, id);
+		if (u == 0 && thread_archived != NULL)
+			u = (uintptr_t) map_get (thread_archived, id);
+		if (arch == 1 || u == 1) {
+			l->archived = true;
+			map_set (a->archived_ids, id, (void *) 1);
+			map_remove (a->unarchived_ids, id);
+		} else if (arch == 0 || u == 2 || !a->list_archived) {
+			l->archived = false;
+			map_remove (a->archived_ids, id);
+			map_set (a->unarchived_ids, id, (void *) 1);
+		} else if (map_get (a->archived_ids, id) != NULL ||
+			   (a->unarchived_known && map_get (a->unarchived_ids, id) == NULL &&
+			    map_get (a->live_ids, id) == NULL)) {
+			l->archived = true;
+			map_set (a->archived_ids, id, (void *) 1);
+		} else
+			l->archived = false;
+		l->puck = json_is_puck (t) || is_puck_name (l->tree_name);
+		if (l->puck)
+			map_set (a->puck_ids, id, (void *) 1);
 		map_set (a->listed_ids, id, (void *) (uintptr_t) a->nlisted);
 	}
+	if (replace && !a->list_archived)
+		a->unarchived_known = true;
 	json_free (j);
 	return true;
+}
+
+static void
+add_live_json (Amp *a, const Json *t, bool force_puck)
+{
+	const char *id = json_field (t, "id");
+	if (!valid_id (id) || map_get (a->live_ids, id) != NULL)
+		return;
+	Live *l = &a->live[a->nlive++];
+	l->id = xstrdup (id);
+	l->title = clean_dup (json_field (t, "title"));
+	l->project = clean_dup (json_field (t, "project"));
+	l->status = clean_dup (json_field (t, "status"));
+	l->updated = clean_dup (json_field (t, "updatedAt"));
+	if (l->updated == NULL)
+		l->updated = clean_dup (json_field (t, "updated"));
+	l->working = json_true (json_get (t, "working"));
+	l->connected = json_true (json_get (t, "executorConnected"));
+	int arch = json_archived (t);
+	l->archived = arch == 1;
+	if (arch == 1)
+		map_set (a->archived_ids, id, (void *) 1);
+	else if (arch == 0)
+		map_remove (a->archived_ids, id);
+	l->puck = force_puck || json_is_puck (t);
+	if (l->puck)
+		map_set (a->puck_ids, id, (void *) 1);
+	map_set (a->live_ids, id, (void *) (uintptr_t) a->nlive);
+	if (l->project != NULL && *l->project != '\0' && !l->puck)
+		remember (a->projects, id, l->project);
 }
 
 /* Take a line of `amp top --stream-jsonl'; false if it is not a
@@ -541,25 +651,17 @@ read_snapshot (Amp *a, const char *s, size_t len)
 		json_free (j);
 		return false;
 	}
+	const Json *puck = json_get (j, "puck");
+	size_t extra = puck != NULL && puck->type == JSON_ARRAY ? puck->n : puck != NULL ? 1 : 0;
 	live_clear (a);
-	a->live = xzalloc ((threads->n + 1) * sizeof *a->live);
-	for (size_t i = 0; i < threads->n; i++) {
-		const Json *t = threads->items[i];
-		const char *id = json_field (t, "id");
-		if (!valid_id (id) || map_get (a->live_ids, id) != NULL)
-			continue;
-		Live *l = &a->live[a->nlive++];
-		l->id = xstrdup (id);
-		l->title = clean_dup (json_field (t, "title"));
-		l->project = clean_dup (json_field (t, "project"));
-		l->status = clean_dup (json_field (t, "status"));
-		l->updated = clean_dup (json_field (t, "updatedAt"));
-		l->working = json_true (json_get (t, "working"));
-		l->connected = json_true (json_get (t, "executorConnected"));
-		map_set (a->live_ids, id, (void *) (uintptr_t) a->nlive);
-		if (l->project != NULL && *l->project != '\0')
-			remember (a->projects, id, l->project);
-	}
+	a->live = xzalloc ((threads->n + extra + 1) * sizeof *a->live);
+	if (puck != NULL && puck->type == JSON_OBJECT)
+		add_live_json (a, puck, true);
+	else if (puck != NULL && puck->type == JSON_ARRAY)
+		for (size_t i = 0; i < puck->n; i++)
+			add_live_json (a, puck->items[i], true);
+	for (size_t i = 0; i < threads->n; i++)
+		add_live_json (a, threads->items[i], false);
 	a->reconnecting = json_true (json_get (j, "reconnecting"));
 	a->top_seen = true;
 	json_free (j);
@@ -573,16 +675,40 @@ learn_tree_projects (Amp *a)
 	for (size_t i = 0; i < a->nlisted; i++) {
 		const Listed *l = &a->listed[i];
 		const char *project = map_get (a->projects, l->id);
-		if (l->tree != NULL && project != NULL)
+		if (l->tree != NULL && project != NULL && !l->puck)
 			remember (a->tree_projects, l->tree, project);
 	}
 }
 
-/* The project of a thread: as `amp top' names it, for the thread or
-   others of its tree, or else the last part of its tree. */
+static bool
+thread_is_puck (const Amp *a, const char *id, const Listed *l, const Live *lv)
+{
+	return (l != NULL && l->puck) || (lv != NULL && lv->puck) ||
+		map_get (a->puck_ids, id) != NULL || strcmp (id, PUCK_ID) == 0;
+}
+
+static bool
+thread_is_archived (const Amp *a, const char *id, const Listed *l, const Live *lv)
+{
+	uintptr_t u = a != NULL ? (uintptr_t) map_get (a->user_archived, id) : 0;
+	if (u == 0 && thread_archived != NULL)
+		u = (uintptr_t) map_get (thread_archived, id);
+	if (u == 1)
+		return true;
+	if (u == 2)
+		return false;
+	return (l != NULL && l->archived) || (lv != NULL && lv->archived) ||
+		(a != NULL && map_get (a->archived_ids, id) != NULL);
+}
+
+/* The project of a thread: Puck for Puck threads, else as `amp top'
+   names it, for the thread or others of its tree, or else the last part
+   of its tree. */
 static const char *
 project_of (const Amp *a, const char *id, const Listed *l, const Live *lv)
 {
+	if (thread_is_puck (a, id, l, lv))
+		return PUCK_SPACE;
 	if (lv != NULL && lv->project != NULL && *lv->project != '\0')
 		return lv->project;
 	const char *p = map_get (a->projects, id);
@@ -626,7 +752,7 @@ task_terminal (const char *id)
 typedef struct {
 	const char *id, *title, *project, *status;
 	enum Status st;
-	bool timed;
+	bool timed, archived, puck;
 	int64_t when;
 	size_t order;
 } View;
@@ -636,9 +762,16 @@ view_of (const Amp *a, const char *id, const Listed *l, const Live *lv, View *v)
 {
 	v->id = id;
 	v->title = lv != NULL && lv->title != NULL && *lv->title != '\0' ? lv->title
-		: l != NULL && l->title != NULL ? l->title : "";
+		: l != NULL && l->title != NULL ? l->title
+		: strcmp (id, PUCK_ID) == 0 ? PUCK_SPACE : "";
+	v->puck = thread_is_puck (a, id, l, lv);
+	v->archived = thread_is_archived (a, id, l, lv);
 	v->project = project_of (a, id, l, lv);
-	v->st = status_of (lv, &v->status);
+	if (v->archived) {
+		v->st = ST_ARCHIVED;
+		v->status = "archived";
+	} else
+		v->st = status_of (lv, &v->status);
 	int64_t t;
 	v->timed = false;
 	if (l != NULL && parse_time (l->updated, &t)) {
@@ -663,17 +796,34 @@ view_newer (const void *p, const void *q)
 }
 
 /* All the threads known, newest first: those `amp top' knows of that
-   were not listed (new ones, most likely), and those listed. */
+   were not listed (new ones, most likely), and those listed. Archived
+   threads are left out unless `a->show_archived' is set. */
 static View *
 all_views (const Amp *a, size_t *n)
 {
-	View *v = xmalloc ((a->nlisted + a->nlive + 1) * sizeof *v);
+	Buffer *puck_term = task_terminal (PUCK_ID);
+	bool extra_puck = puck_term != NULL && shell_process_alive (puck_term) &&
+		listed_get (a, PUCK_ID) == NULL && live_get (a, PUCK_ID) == NULL;
+	View *v = xmalloc ((a->nlisted + a->nlive + 2) * sizeof *v);
 	size_t k = 0;
+	if (extra_puck) {
+		Live lv = { (char *) PUCK_ID, (char *) PUCK_SPACE, (char *) PUCK_SPACE,
+			    (char *) "idle", NULL, false, true, false, true };
+		view_of (a, PUCK_ID, NULL, &lv, &v[k]);
+		if (!v[k].archived || a->show_archived)
+			k++;
+	}
 	for (size_t i = 0; i < a->nlive; i++)
-		if (listed_get (a, a->live[i].id) == NULL)
-			view_of (a, a->live[i].id, NULL, &a->live[i], &v[k++]);
-	for (size_t i = 0; i < a->nlisted; i++)
-		view_of (a, a->listed[i].id, &a->listed[i], live_get (a, a->listed[i].id), &v[k++]);
+		if (listed_get (a, a->live[i].id) == NULL) {
+			view_of (a, a->live[i].id, NULL, &a->live[i], &v[k]);
+			if (!v[k].archived || a->show_archived)
+				k++;
+		}
+	for (size_t i = 0; i < a->nlisted; i++) {
+		view_of (a, a->listed[i].id, &a->listed[i], live_get (a, a->listed[i].id), &v[k]);
+		if (!v[k].archived || a->show_archived)
+			k++;
+	}
 	for (size_t i = 0; i < k; i++)
 		v[i].order = i;
 	qsort (v, k, sizeof *v, view_newer);
@@ -720,6 +870,86 @@ add_rule_count (StrBuf *sb, size_t used, size_t width, size_t count)
 	sb_add (sb, n);
 }
 
+/* Add the space `name' and its threads from `v' to `L' and `sb'. */
+static void
+add_space (Amp *a, Layout *L, StrBuf *sb, const char *name, bool is_puck, size_t count_val,
+	   const View *v, char (*ages)[16], size_t n, size_t sw, size_t aw, int *number)
+{
+	size_t width = a->width;
+	Space *sp = &L->spaces[L->nspaces];
+	sp->name = xstrdup (name);
+	sp->puck = is_puck;
+	sp->count = count_val;
+	sp->folded = map_get (a->folded, sp->name) != NULL;
+	sp->line = L->nlines;
+	size_t lo = sb->len;
+	L->lines[L->nlines] = (Line) { LINE_SPACE, L->nspaces };
+	L->starts[L->nlines] = sb->len;
+	L->nlines++;
+	L->nspaces++;
+	sb_add (sb, "  ");
+	sp->mark_col = sb->len - lo;
+	sb_add (sb, sp->folded ? "▸" : "▾");
+	sp->mark_len = sb->len - lo - sp->mark_col;
+	sb_addc (sb, ' ');
+	sp->name_col = sb->len - lo;
+	char count[32];
+	snprintf (count, sizeof count, "%zu", sp->count);
+	/* Room for the rule and the count after it. */
+	size_t rest = 4 + 2 + MIN_RULE + strlen (count);
+	size_t nw = add_title (sb, *sp->name != '\0' ? sp->name : NO_SPACE,
+			       MAX (width > rest ? width - rest : 0, (size_t) MIN_TITLE));
+	sp->name_len = sb->len - lo - sp->name_col;
+	sp->rule_col = sb->len - lo;
+	add_rule_count (sb, 4 + nw, width, sp->count);
+	sb_addc (sb, '\n');
+	if (sp->folded)
+		return;
+
+	for (size_t i = 0; i < n; i++) {
+		if (v[i].puck != is_puck || (!is_puck && strcmp (v[i].project, sp->name) != 0))
+			continue;
+		Row *r = &L->rows[L->nrows];
+		r->line = L->nlines;
+		lo = sb->len;
+		L->lines[L->nlines] = (Line) { LINE_THREAD, L->nrows };
+		L->starts[L->nlines] = sb->len;
+		L->nlines++;
+		L->nrows++;
+		Buffer *term = task_terminal (v[i].id);
+		r->id = xstrdup (v[i].id);
+		r->title = xstrdup (v[i].title);
+		r->space = xstrdup (sp->name);
+		r->status = v[i].st;
+		r->puck = v[i].puck;
+		r->open = term != NULL && shell_process_alive (term);
+		r->number = *number < 9 ? ++(*number) : 0;
+		sb_add (sb, r->open ? ">   " : "    ");
+		r->status_col = sb->len - lo;
+		r->status_len = strlen (v[i].status);
+		add_cut (sb, v[i].status, sw, true);
+		sb_add (sb, "  ");
+		r->age_col = sb->len - lo;
+		r->age_len = strlen (ages[i]);
+		add_cut (sb, ages[i], aw, true);
+		sb_add (sb, "  ");
+		r->title_col = sb->len - lo;
+		/* The title is cut so that the number stays in sight. */
+		size_t used = 4 + sw + 2 + aw + 2 + (r->number != 0 ? 3 : 0);
+		size_t room = MAX (width > used ? width - used : 0, (size_t) MIN_TITLE);
+		size_t tw = add_title (sb, v[i].title, room);
+		r->title_len = sb->len - lo - r->title_col;
+		if (r->number != 0) {
+			for (; tw < room; tw++)
+				sb_addc (sb, ' ');
+			sb_add (sb, "  ");
+			r->number_col = sb->len - lo;
+			sb_addc (sb, (char) ('0' + r->number));
+		}
+		sb_addc (sb, '\n');
+	}
+}
+
 /* Lay out what is known of the threads in the listing of `a', in the
    spaces of their projects, `a->width' columns wide. */
 static void
@@ -729,12 +959,14 @@ make_layout (Amp *a, Layout *L)
 	size_t nall, width = a->width;
 	View *all = all_views (a, &nall);
 	View *v = xmalloc ((nall + 1) * sizeof *v);
-	size_t n = 0, working = 0, idle = 0;
+	size_t n = 0, working = 0, idle = 0, archived = 0, puck = 0;
 	for (size_t i = 0; i < nall; i++)
 		if (a->filter == NULL || strcmp (all[i].project, a->filter) == 0) {
 			v[n++] = all[i];
 			working += all[i].st == ST_WORKING;
 			idle += all[i].st == ST_IDLE;
+			archived += all[i].st == ST_ARCHIVED;
+			puck += all[i].puck;
 		}
 
 	StrVec names = { NULL, 0, 0 };
@@ -743,10 +975,12 @@ make_layout (Amp *a, Layout *L)
 	size_t sw = 0, aw = 0;
 	int64_t now = (int64_t) time (NULL);
 	for (size_t i = 0; i < n; i++) {
-		uintptr_t c = (uintptr_t) map_get (counts, v[i].project);
-		if (c == 0)
-			sv_push (&names, v[i].project);
-		map_set (counts, v[i].project, (void *) (c + 1));
+		if (!v[i].puck) {
+			uintptr_t c = (uintptr_t) map_get (counts, v[i].project);
+			if (c == 0)
+				sv_push (&names, v[i].project);
+			map_set (counts, v[i].project, (void *) (c + 1));
+		}
 		if (v[i].timed)
 			format_age (now - v[i].when, ages[i], sizeof ages[i]);
 		else
@@ -758,11 +992,11 @@ make_layout (Amp *a, Layout *L)
 		qsort (names.v, names.n, sizeof *names.v, compare_spaces);
 
 	memset (L, 0, sizeof *L);
-	size_t cap = n + names.n + HEADER_LINES + 3;
+	size_t cap = n + names.n + HEADER_LINES + 5;
 	L->lines = xzalloc (cap * sizeof *L->lines);
 	L->starts = xmalloc ((cap + 1) * sizeof *L->starts);
 	L->rows = xzalloc ((n + 1) * sizeof *L->rows);
-	L->spaces = xzalloc ((names.n + 1) * sizeof *L->spaces);
+	L->spaces = xzalloc ((names.n + 2) * sizeof *L->spaces);
 	StrBuf sb;
 	sb_init (&sb);
 #define NEW_LINE(kind_, index_) \
@@ -776,6 +1010,8 @@ make_layout (Amp *a, Layout *L)
 		sb_add (&sb, "  Amp tasks");
 		if (a->filter != NULL)
 			sb_addf (&sb, " in %s", *a->filter != '\0' ? a->filter : NO_SPACE);
+		if (a->show_archived)
+			sb_add (&sb, " (with archived)");
 		sb_add (&sb, ": ");
 		if (!a->listed_once && a->list_proc != NULL && n == 0)
 			sb_add (&sb, "listing threads...");
@@ -788,6 +1024,10 @@ make_layout (Amp *a, Layout *L)
 				sb_addf (&sb, ", %zu working", working);
 			if (idle > 0)
 				sb_addf (&sb, ", %zu idle", idle);
+			if (puck > 0 && (a->filter == NULL || strcmp (a->filter, PUCK_SPACE) != 0))
+				sb_addf (&sb, ", %zu Puck", puck);
+			if (archived > 0)
+				sb_addf (&sb, ", %zu archived", archived);
 		}
 		sb_addf (&sb, " (%s)", state);
 	}
@@ -799,94 +1039,39 @@ make_layout (Amp *a, Layout *L)
 		sb_addf (&sb, "  Cannot list threads: %s; g tries again", a->list_error);
 	else if (a->listed_once && a->list_proc != NULL)
 		sb_add (&sb, "  Listing threads...");
-	else {
+	else if (a->show_archived) {
+		const char *wide = "  RET opens, TAB folds, 1-9 open, a unarchives, A hides archived, P Puck, / filters, g refreshes, q quits";
+		const char *med = "  RET opens, TAB folds, a unarchives, A hides archived, / filters, q quits";
+		sb_add (&sb, strlen (wide) <= width ? wide : strlen (med) <= width ? med : "  RET opens, TAB folds, q quits");
+	} else {
+		const char *wide = "  RET opens, TAB folds, 1-9 open, a archives, A archived, P Puck, / filters, g refreshes, q quits";
 		const char *hint = "  RET opens, TAB folds, 1-9 open by number, / filters, g refreshes, q quits";
-		sb_add (&sb, strlen (hint) <= width ? hint : "  RET opens, TAB folds, q quits");
+		sb_add (&sb, strlen (wide) <= width ? wide : strlen (hint) <= width ? hint : "  RET opens, TAB folds, q quits");
 	}
 	sb_addc (&sb, '\n');
 	NEW_LINE (LINE_TEXT, 0);
 	sb_addc (&sb, '\n');
 
+	int number = 0;
 	if (n == 0) {
 		NEW_LINE (LINE_TEXT, 0);
 		if (a->filter != NULL)
 			sb_addf (&sb, "  No threads in %s; / shows the others", *a->filter != '\0' ? a->filter : NO_SPACE);
 		else if (a->listed_once)
 			sb_add (&sb, "  No threads");
-	} else {
-		NEW_LINE (LINE_SPACES, 0);
-		sb_add (&sb, "  Spaces");
-		add_rule_count (&sb, 8, width, names.n);
-	}
-	sb_addc (&sb, '\n');
-
-	int number = 0;
-	for (size_t s = 0; s < names.n; s++) {
-		Space *sp = &L->spaces[L->nspaces];
-		sp->name = xstrdup (names.v[s]);
-		sp->count = (uintptr_t) map_get (counts, sp->name);
-		sp->folded = map_get (a->folded, sp->name) != NULL;
-		sp->line = L->nlines;
-		size_t lo = sb.len;
-		NEW_LINE (LINE_SPACE, L->nspaces);
-		L->nspaces++;
-		sb_add (&sb, "  ");
-		sp->mark_col = sb.len - lo;
-		sb_add (&sb, sp->folded ? "▸" : "▾");
-		sp->mark_len = sb.len - lo - sp->mark_col;
-		sb_addc (&sb, ' ');
-		sp->name_col = sb.len - lo;
-		char count[32];
-		snprintf (count, sizeof count, "%zu", sp->count);
-		/* Room for the rule and the count after it. */
-		size_t rest = 4 + 2 + MIN_RULE + strlen (count);
-		size_t nw = add_title (&sb, *sp->name != '\0' ? sp->name : NO_SPACE,
-				       MAX (width > rest ? width - rest : 0, (size_t) MIN_TITLE));
-		sp->name_len = sb.len - lo - sp->name_col;
-		sp->rule_col = sb.len - lo;
-		add_rule_count (&sb, 4 + nw, width, sp->count);
 		sb_addc (&sb, '\n');
-		if (sp->folded)
-			continue;
-
-		for (size_t i = 0; i < n; i++) {
-			if (strcmp (v[i].project, sp->name) != 0)
-				continue;
-			Row *r = &L->rows[L->nrows];
-			r->line = L->nlines;
-			lo = sb.len;
-			NEW_LINE (LINE_THREAD, L->nrows);
-			L->nrows++;
-			Buffer *term = task_terminal (v[i].id);
-			r->id = xstrdup (v[i].id);
-			r->title = xstrdup (v[i].title);
-			r->space = xstrdup (v[i].project);
-			r->status = v[i].st;
-			r->open = term != NULL && shell_process_alive (term);
-			r->number = number < 9 ? ++number : 0;
-			sb_add (&sb, r->open ? ">   " : "    ");
-			r->status_col = sb.len - lo;
-			r->status_len = strlen (v[i].status);
-			add_cut (&sb, v[i].status, sw, true);
-			sb_add (&sb, "  ");
-			r->age_col = sb.len - lo;
-			r->age_len = strlen (ages[i]);
-			add_cut (&sb, ages[i], aw, true);
-			sb_add (&sb, "  ");
-			r->title_col = sb.len - lo;
-			/* The title is cut so that the number stays in sight. */
-			size_t used = 4 + sw + 2 + aw + 2 + (r->number != 0 ? 3 : 0);
-			size_t room = MAX (width > used ? width - used : 0, (size_t) MIN_TITLE);
-			size_t tw = add_title (&sb, v[i].title, room);
-			r->title_len = sb.len - lo - r->title_col;
-			if (r->number != 0) {
-				for (; tw < room; tw++)
-					sb_addc (&sb, ' ');
-				sb_add (&sb, "  ");
-				r->number_col = sb.len - lo;
-				sb_addc (&sb, (char) ('0' + r->number));
-			}
+	} else {
+		if (puck > 0)
+			add_space (a, L, &sb, PUCK_SPACE, true, puck, v, ages, n, sw, aw, &number);
+		if (names.n > 0) {
+			NEW_LINE (LINE_SPACES, 0);
+			sb_add (&sb, "  Spaces");
+			add_rule_count (&sb, 8, width, names.n);
 			sb_addc (&sb, '\n');
+			for (size_t s = 0; s < names.n; s++) {
+				size_t c = (uintptr_t) map_get (counts, names.v[s]);
+				add_space (a, L, &sb, names.v[s], false, c, v, ages, n, sw, aw, &number);
+			}
 		}
 	}
 	if (a->more) {
@@ -1134,7 +1319,7 @@ amp_scan_line (const Mode *mode, Buffer *bp, size_t line_idx, size_t start_o, si
 	} else if (ln->kind == LINE_SPACE) {
 		const Space *sp = &L->spaces[ln->index];
 		PAINT (sp->mark_col, sp->mark_len, FACE_FONT_LOCK_COMMENT);
-		PAINT (sp->name_col, sp->name_len, FACE_FONT_LOCK_CONSTANT);
+		PAINT (sp->name_col, sp->name_len, sp->puck ? FACE_FONT_LOCK_KEYWORD : FACE_FONT_LOCK_CONSTANT);
 		PAINT (sp->rule_col, len, FACE_FONT_LOCK_COMMENT);
 	} else if (ln->kind == LINE_THREAD) {
 		const Row *r = &L->rows[ln->index];
@@ -1143,12 +1328,15 @@ amp_scan_line (const Mode *mode, Buffer *bp, size_t line_idx, size_t start_o, si
 			[ST_WORKING] = FACE_SUCCESS,
 			[ST_IDLE] = FACE_FONT_LOCK_FUNCTION_NAME,
 			[ST_OFFLINE] = FACE_FONT_LOCK_COMMENT,
+			[ST_ARCHIVED] = FACE_WARNING,
 			[ST_OTHER] = FACE_WARNING,
 		};
 		if (r->open)
 			PAINT (0, 1, FACE_FONT_LOCK_KEYWORD);
 		PAINT (r->status_col, r->status_len, status_faces[r->status]);
 		PAINT (r->age_col, r->age_len, FACE_FONT_LOCK_COMMENT);
+		if (r->status == ST_ARCHIVED && r->title_len != 0)
+			PAINT (r->title_col, r->title_len, FACE_FONT_LOCK_COMMENT);
 		if (r->number != 0)
 			PAINT (r->number_col, 1, FACE_FONT_LOCK_COMMENT);
 	} else if (line_idx == HEADER_LINES - 1 || (L->footer_line != 0 && line_idx == L->footer_line))
@@ -1218,11 +1406,24 @@ start_list (Amp *a, size_t offset, size_t limit)
 	char lim[32], off[32];
 	snprintf (lim, sizeof lim, "%zu", limit);
 	snprintf (off, sizeof off, "%zu", offset);
-	const char *argv[] = { amp, "threads", "list", "--json", "--limit", lim, "--offset", off, NULL };
-	if (offset == 0)
-		argv[6] = NULL;
+	const char *argv[10];
+	int k = 0;
+	argv[k++] = amp;
+	argv[k++] = "threads";
+	argv[k++] = "list";
+	argv[k++] = "--json";
+	if (a->show_archived)
+		argv[k++] = "--include-archived";
+	argv[k++] = "--limit";
+	argv[k++] = lim;
+	if (offset != 0) {
+		argv[k++] = "--offset";
+		argv[k++] = off;
+	}
+	argv[k] = NULL;
 	a->list_offset = offset;
 	a->list_limit = limit;
+	a->list_archived = a->show_archived;
 	a->list_proc = process_start (argv, NULL, a->bp->dir, false, 0, 0, NULL, list_output, list_exit, a);
 	if (a->list_proc == NULL)
 		a->list_error = xasprintf ("cannot run %s", amp);
@@ -1351,6 +1552,10 @@ amp_free (Buffer *bp)
 	sb_free (&a->top_line);
 	listed_clear (a->listed, a->nlisted);
 	map_free (a->listed_ids, NULL);
+	map_free (a->unarchived_ids, NULL);
+	map_free (a->archived_ids, NULL);
+	map_free (a->user_archived, NULL);
+	map_free (a->puck_ids, NULL);
 	live_clear (a);
 	map_free (a->live_ids, NULL);
 	map_free (a->projects, free);
@@ -1429,7 +1634,7 @@ task_dir (const char *id)
 	if (path != NULL && file_is_dir (path))
 		return path;
 	free (path);
-	return tasks != NULL ? xstrdup (tasks->bp->dir) : NULL;
+	return tasks != NULL ? xstrdup (tasks->bp->dir) : xstrdup (cur_bp->dir);
 }
 
 /* Show the thread `id' in another window, in the terminal running Amp
@@ -1453,7 +1658,9 @@ open_task (const char *id, const char *title, bool select)
 		char *name = terminal_name (id, title);
 		/* On a pseudo-terminal: on a pipe, Amp would run in execute
 		   mode rather than show its TUI. */
-		const char *argv[] = { amp, "threads", "continue", id, NULL };
+		const char *continue_argv[] = { amp, "threads", "continue", id, NULL };
+		const char *puck_argv[] = { amp, "-m", "puck", NULL };
+		const char **argv = strcmp (id, PUCK_ID) == 0 ? puck_argv : continue_argv;
 		char *dir = task_dir (id);
 		Buffer *bp = terminal_start (term, name, argv, "amp", dir);
 		free (dir);
@@ -1522,12 +1729,15 @@ toggle_at_point (Amp *a)
 	if (ln->kind == LINE_SPACES) {
 		bool fold = false;
 		for (size_t i = 0; i < L->nspaces; i++)
-			fold |= !L->spaces[i].folded;
+			if (!L->spaces[i].puck)
+				fold |= !L->spaces[i].folded;
 		for (size_t i = 0; i < L->nspaces; i++)
-			if (fold)
-				map_set (a->folded, L->spaces[i].name, (void *) 1);
-			else
-				map_remove (a->folded, L->spaces[i].name);
+			if (!L->spaces[i].puck) {
+				if (fold)
+					map_set (a->folded, L->spaces[i].name, (void *) 1);
+				else
+					map_remove (a->folded, L->spaces[i].name);
+			}
 	} else if (ln->kind == LINE_SPACE && L->spaces[ln->index].folded)
 		map_remove (a->folded, L->spaces[ln->index].name);
 	else
@@ -1612,6 +1822,10 @@ init_amp_map (void)
 		{ "\\TAB", "amp-tasks-toggle" },
 		{ "\\SPC", "amp-tasks-toggle" },
 		{ "c", "amp-tasks-toggle" },
+		{ "a", "amp-tasks-archive" },
+		{ "u", "amp-tasks-unarchive" },
+		{ "A", "amp-tasks-archived" },
+		{ "P", "amp-tasks-puck" },
 		{ "g", "amp-tasks-refresh" },
 		{ "+", "amp-tasks-more" },
 		{ "/", "amp-tasks-filter" },
@@ -1652,6 +1866,10 @@ F_amp_tasks (long uniarg, Args *args)
 	sb_init (&a->list_out);
 	sb_init (&a->top_line);
 	a->listed_ids = map_new ();
+	a->unarchived_ids = map_new ();
+	a->archived_ids = map_new ();
+	a->user_archived = map_new ();
+	a->puck_ids = map_new ();
 	a->live_ids = map_new ();
 	a->projects = map_new ();
 	a->tree_projects = map_new ();
@@ -1700,6 +1918,174 @@ F_amp_tasks_toggle (long uniarg, Args *args)
 	(void) args;
 	Amp *a = check_tasks ();
 	return a != NULL && toggle_at_point (a);
+}
+
+/* Archive or unarchive the thread at point in `*Amp Tasks*' or the
+   thread of the current terminal buffer. If `toggle', archive when
+   unarchived and unarchive when archived; otherwise unarchive if
+   `unarchive'. */
+static bool
+archive_current_thread (bool unarchive, bool toggle)
+{
+	Amp *a = cur_bp->amp != NULL ? cur_bp->amp : tasks;
+	char *id = NULL, *title = NULL;
+	bool was_archived = false;
+	if (cur_bp->amp != NULL) {
+		const Row *r = row_at (cur_bp->amp, buffer_pt (cur_bp));
+		if (r == NULL) {
+			minibuf_error ("No thread on this line");
+			return false;
+		}
+		if (strcmp (r->id, PUCK_ID) == 0) {
+			minibuf_error ("Puck has no thread ID to archive");
+			return false;
+		}
+		id = xstrdup (r->id);
+		title = xstrdup (r->title);
+		was_archived = r->status == ST_ARCHIVED;
+	} else if (cur_bp->amp_thread != NULL) {
+		if (strcmp (cur_bp->amp_thread, PUCK_ID) == 0) {
+			minibuf_error ("Puck has no thread ID to archive");
+			return false;
+		}
+		id = xstrdup (cur_bp->amp_thread);
+		const Listed *l = a != NULL ? listed_get (a, id) : NULL;
+		const Live *lv = a != NULL ? live_get (a, id) : NULL;
+		const char *t = lv != NULL && lv->title != NULL && *lv->title != '\0' ? lv->title
+			: l != NULL && l->title != NULL ? l->title : NULL;
+		title = xstrdup_or_null (t);
+		was_archived = thread_is_archived (a, id, l, lv);
+	} else {
+		minibuf_error ("Not in the Amp tasks buffer or an Amp thread");
+		return false;
+	}
+
+	bool do_unarchive = toggle ? was_archived : unarchive;
+	char *amp = find_amp_or_say ();
+	if (amp == NULL) {
+		free (id);
+		free (title);
+		return false;
+	}
+	const char *argv[6];
+	int k = 0;
+	argv[k++] = amp;
+	argv[k++] = "threads";
+	argv[k++] = "archive";
+	if (do_unarchive)
+		argv[k++] = "--unarchive";
+	argv[k++] = id;
+	argv[k] = NULL;
+	StrBuf out, err;
+	sb_init (&out);
+	sb_init (&err);
+	const char *dir = a != NULL ? a->bp->dir : cur_bp->dir;
+	int rc = process_run_in (dir, argv, NULL, NULL, 0, &out, &err);
+	free (amp);
+	if (rc != 0) {
+		const char *msg = err.len > 0 ? err.s : out.len > 0 ? out.s : NULL;
+		size_t mlen = err.len > 0 ? err.len : out.len;
+		char *why = msg != NULL ? first_line (msg, mlen) : NULL;
+		minibuf_error ("Cannot %s %s%s%s", do_unarchive ? "unarchive" : "archive", id,
+			       why != NULL ? ": " : "", why != NULL ? why : "");
+		free (why);
+		sb_free (&out);
+		sb_free (&err);
+		free (id);
+		free (title);
+		return false;
+	}
+	sb_free (&out);
+	sb_free (&err);
+
+	if (thread_archived == NULL)
+		thread_archived = map_new ();
+	map_set (thread_archived, id, (void *) (uintptr_t) (do_unarchive ? 2 : 1));
+	if (a != NULL) {
+		map_set (a->user_archived, id, (void *) (uintptr_t) (do_unarchive ? 2 : 1));
+		if (do_unarchive) {
+			map_remove (a->archived_ids, id);
+			map_set (a->unarchived_ids, id, (void *) 1);
+		} else {
+			map_set (a->archived_ids, id, (void *) 1);
+			map_remove (a->unarchived_ids, id);
+		}
+		Listed *l = listed_get (a, id);
+		if (l != NULL)
+			l->archived = !do_unarchive;
+		render (a);
+	}
+	if (title != NULL && *title != '\0')
+		minibuf_write ("%s %s (%s)", do_unarchive ? "Unarchived" : "Archived", id, title);
+	else
+		minibuf_write ("%s %s", do_unarchive ? "Unarchived" : "Archived", id);
+	free (id);
+	free (title);
+	return true;
+}
+
+static bool
+F_amp_tasks_archive (long uniarg, Args *args)
+{
+	(void) uniarg;
+	(void) args;
+	return archive_current_thread (false, true);
+}
+
+static bool
+F_amp_tasks_unarchive (long uniarg, Args *args)
+{
+	(void) uniarg;
+	(void) args;
+	return archive_current_thread (true, false);
+}
+
+static bool
+F_amp_tasks_archived (long uniarg, Args *args)
+{
+	(void) uniarg;
+	(void) args;
+	Amp *a = check_tasks ();
+	if (a == NULL)
+		return false;
+	a->show_archived = !a->show_archived;
+	relist (a);
+	render (a);
+	minibuf_write (a->show_archived ? "Showing archived threads" : "Hiding archived threads");
+	return true;
+}
+
+static bool
+F_amp_tasks_puck (long uniarg, Args *args)
+{
+	(void) uniarg;
+	(void) args;
+	Amp *a = cur_bp->amp != NULL ? cur_bp->amp : tasks;
+	if (a != NULL) {
+		for (size_t i = 0; i < a->shown.nrows; i++)
+			if (a->shown.rows[i].puck) {
+				const Row *r = &a->shown.rows[i];
+				if (cur_bp == a->bp) {
+					size_t o = a->shown.starts[r->line] + r->title_col;
+					buffer_goto_offset (cur_bp, o);
+					cur_bp->goalc = buffer_calculate_goalc (cur_bp, o);
+				}
+				return open_row (r, true);
+			}
+		size_t n = 0;
+		View *v = all_views (a, &n);
+		for (size_t i = 0; i < n; i++)
+			if (v[i].puck) {
+				char *id = xstrdup (v[i].id), *title = xstrdup (v[i].title);
+				free (v);
+				bool ok = open_task (id, title, true);
+				free (id);
+				free (title);
+				return ok;
+			}
+		free (v);
+	}
+	return open_task (PUCK_ID, PUCK_SPACE, true);
 }
 
 /* Move over `n' threads and spaces, back if `n' is negative, to the
@@ -1818,17 +2204,25 @@ F_amp_tasks_filter (long uniarg, Args *args)
 		Map *counts = map_new ();
 		StrVec names = { NULL, 0, 0 }, notes = { NULL, 0, 0 };
 		for (size_t i = 0; i < n; i++)
-			if (*v[i].project != '\0') {
+			if (*v[i].project != '\0' && !v[i].puck) {
 				uintptr_t c = (uintptr_t) map_get (counts, v[i].project);
 				if (c == 0)
 					sv_push (&names, v[i].project);
 				map_set (counts, v[i].project, (void *) (c + 1));
+			} else if (v[i].puck) {
+				uintptr_t c = (uintptr_t) map_get (counts, PUCK_SPACE);
+				map_set (counts, PUCK_SPACE, (void *) (c + 1));
 			}
 		if (names.n > 1)
 			qsort (names.v, names.n, sizeof *names.v, compare_names);
+		StrVec all_names = { NULL, 0, 0 };
+		if (map_get (counts, PUCK_SPACE) != NULL)
+			sv_push (&all_names, PUCK_SPACE);
+		for (size_t i = 0; i < names.n; i++)
+			sv_push (&all_names, names.v[i]);
 		sv_push (&notes, a->filter != NULL ? "show every thread" : "shown");
-		for (size_t i = 0; i < names.n; i++) {
-			uintptr_t c = (uintptr_t) map_get (counts, names.v[i]);
+		for (size_t i = 0; i < all_names.n; i++) {
+			uintptr_t c = (uintptr_t) map_get (counts, all_names.v[i]);
 			char *note = xasprintf ("%lu thread%s", (unsigned long) c, c == 1 ? "" : "s");
 			sv_push (&notes, note);
 			free (note);
@@ -1839,16 +2233,18 @@ F_amp_tasks_filter (long uniarg, Args *args)
 		const Line *ln = line_at (a, buffer_pt (cur_bp));
 		const char *here = ln == NULL ? NULL : ln->kind == LINE_THREAD ? a->shown.rows[ln->index].space
 			: ln->kind == LINE_SPACE ? a->shown.spaces[ln->index].name : NULL;
-		for (size_t i = 0; a->filter == NULL && here != NULL && i < names.n; i++)
-			if (strcmp (names.v[i], here) == 0)
+		for (size_t i = 0; a->filter == NULL && here != NULL && i < all_names.n; i++)
+			if (strcmp (all_names.v[i], here) == 0)
 				def = (int) i + 1;
 		StrVec items = { NULL, 0, 0 };
 		sv_push (&items, ALL_SPACES);
-		for (size_t i = 0; i < names.n; i++)
-			sv_push (&items, names.v[i]);
+		for (size_t i = 0; i < all_names.n; i++)
+			sv_push (&items, all_names.v[i]);
 		choice = picker_read_name ("Show space: ", &items, &notes, NULL, true, def);
 		sv_clear (&items);
 		free (items.v);
+		sv_clear (&all_names);
+		free (all_names.v);
 		sv_clear (&names);
 		free (names.v);
 		sv_clear (&notes);
@@ -1875,18 +2271,24 @@ F_amp_tasks_copy_id (long uniarg, Args *args)
 {
 	(void) uniarg;
 	(void) args;
-	Amp *a = check_tasks ();
-	if (a == NULL)
-		return false;
-	const Row *r = row_at (a, buffer_pt (cur_bp));
-	if (r == NULL) {
-		minibuf_error ("No thread on this line");
+	const char *id = NULL;
+	if (cur_bp->amp != NULL) {
+		const Row *r = row_at (cur_bp->amp, buffer_pt (cur_bp));
+		if (r == NULL) {
+			minibuf_error ("No thread on this line");
+			return false;
+		}
+		id = r->id;
+	} else if (cur_bp->amp_thread != NULL)
+		id = cur_bp->amp_thread;
+	else {
+		minibuf_error ("Not in the Amp tasks buffer");
 		return false;
 	}
 	estr_free (kill_ring_text);
 	kill_ring_text = NULL;
-	kill_ring_push (ev_cstr (r->id));
-	minibuf_write ("%s", r->id);
+	kill_ring_push (ev_cstr (id));
+	minibuf_write ("%s", id);
 	return true;
 }
 
@@ -1896,22 +2298,25 @@ amp_mode_init (void)
 	lisp_func_new ("amp-tasks", F_amp_tasks, true,
 		       "List your Amp threads in their spaces, with their live status, to open\n"
 		       "each in its Amp TUI.\n"
-		       "A space holds the threads of one project, as `amp top' names it (or\n"
-		       "else the directory the thread was started in), newest first. The\n"
-		       "threads are those `amp threads list' gives; their status (working,\n"
-		       "idle, offline, or unknown if `amp top' does not report the thread)\n"
-		       "comes from one `amp top', kept running while the list is, and the\n"
-		       "list follows it as it changes.\n"
+		       "Puck conversations are shown first under Puck; a space holds the\n"
+		       "threads of one project, as `amp top' names it (or else the directory\n"
+		       "the thread was started in), newest first. The threads are those\n"
+		       "`amp threads list' gives; their status (working, idle, offline,\n"
+		       "archived, or unknown if `amp top' does not report the thread) comes\n"
+		       "from one `amp top', kept running while the list is, and the list\n"
+		       "follows it as it changes.\n"
 		       "\n"
 		       "RET, `o' or a click on a title opens the thread in another window,\n"
 		       "running `amp threads continue' in a terminal, or switches to the one\n"
 		       "already running; `>' marks the threads that have one. C-x o comes\n"
 		       "back. C-o shows the thread without leaving the list. The digits 1\n"
-		       "to 9 open the threads numbered so at the right.\n"
+		       "to 9 open the threads numbered so at the right, and `P' opens Puck.\n"
 		       "TAB, or RET on a space, folds or unfolds the space; on the Spaces\n"
-		       "line, every space. `/' shows the threads of one space, `g' lists\n"
-		       "them again, `+' lists more, `w' copies the thread ID, `n' and `p'\n"
-		       "move between threads and spaces and `q' quits.\n"
+		       "line, every space. `a' archives or unarchives the thread at point (or\n"
+		       "the thread of the current terminal buffer), `u' unarchives it, and `A'\n"
+		       "toggles showing archived threads in the list. `/' shows the threads\n"
+		       "of one space, `g' lists them again, `+' lists more, `w' copies the\n"
+		       "thread ID, `n' and `p' move between threads and spaces and `q' quits.\n"
 		       "The program run is `amp-program'.");
 	lisp_func_new ("amp-tasks-open", F_amp_tasks_open, true,
 		       "Open the Amp thread on this line in its TUI, in another window, and\n"
@@ -1924,6 +2329,17 @@ amp_mode_init (void)
 		       "Fold the space of the thread on this line, or fold or unfold the\n"
 		       "space on it. On the Spaces line, fold every space, or unfold them\n"
 		       "all if they are folded.");
+	lisp_func_new ("amp-tasks-archive", F_amp_tasks_archive, true,
+		       "Archive the Amp thread on this line (or of the current Amp terminal\n"
+		       "buffer), or unarchive it if it is archived.");
+	lisp_func_new ("amp-tasks-unarchive", F_amp_tasks_unarchive, true,
+		       "Unarchive the Amp thread on this line (or of the current Amp terminal\n"
+		       "buffer).");
+	lisp_func_new ("amp-tasks-archived", F_amp_tasks_archived, true,
+		       "Toggle showing archived threads in the Amp tasks list.");
+	lisp_func_new ("amp-tasks-puck", F_amp_tasks_puck, true,
+		       "Open the newest Puck thread in its Amp TUI, or start Puck with\n"
+		       "`amp -m puck' if there is none.");
 	lisp_func_new ("amp-tasks-next", F_amp_tasks_next, true,
 		       "Move to the next thread or space, or the ARGth.");
 	lisp_func_new ("amp-tasks-previous", F_amp_tasks_previous, true,
@@ -1940,5 +2356,6 @@ amp_mode_init (void)
 		       "empty. Interactively, RET picks the space at point, or all of them\n"
 		       "if one is shown already.");
 	lisp_func_new ("amp-tasks-copy-id", F_amp_tasks_copy_id, true,
-		       "Copy the ID of the Amp thread on this line into the kill ring.");
+		       "Copy the ID of the Amp thread on this line (or of the current Amp\n"
+		       "terminal buffer) into the kill ring.");
 }

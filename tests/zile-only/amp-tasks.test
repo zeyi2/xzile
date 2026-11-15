@@ -52,11 +52,12 @@ case "$1 $2" in
 		echo "Error: not logged in" >&2
 		exit 1
 	fi
-	offset=0 limit=100
+	offset=0 limit=100 inc_arch=no
 	while [ $# -gt 0 ]; do
 		case $1 in
 		--offset) offset=$2; shift ;;
 		--limit) limit=$2; shift ;;
+		--include-archived) inc_arch=yes ;;
 		esac
 		shift
 	done
@@ -64,6 +65,10 @@ case "$1 $2" in
 	a=file://$FAKE_AMP_DIR/alpha
 	printf '['
 	i=$offset sep=
+	if [ "$offset" -eq 0 ] && [ -f "$FAKE_AMP_DIR/with-puck" ]; then
+		printf '{"id":"T-puck1","title":"Puck daily briefing","updated":"2026-01-03T12:00:00.000Z","agentMode":"puck","messageCount":4}'
+		sep=,
+	fi
 	while [ "$i" -lt "$total" ] && [ "$i" -lt $((offset + limit)) ]; do
 		case $i in
 		0) t='{"id":"T-aaa1","title":"Fix the parser","updated":"2026-01-01T00:00:00.000Z","tree":"'$a'","messageCount":3}' ;;
@@ -77,24 +82,41 @@ case "$1 $2" in
 		sep=,
 		i=$((i + 1))
 	done
+	if [ "$inc_arch" = yes ]; then
+		printf '%s{"id":"T-arch1","title":"Legacy migration","updated":"2025-09-01T00:00:00.000Z","tree":"%s","archived":true,"messageCount":2}' "$sep" "$a"
+	fi
 	printf ']\n'
 	;;
 "top --stream-jsonl")
 	echo "top" >> "$log"
 	[ -f "$FAKE_AMP_DIR/top-slow" ] && sleep 1
+	puck_json=
+	if [ -f "$FAKE_AMP_DIR/with-puck" ]; then
+		puck_json=',"puck":{"id":"T-puck1","title":"Puck daily briefing","status":"10m","updatedAt":"2026-01-03T12:00:00.000Z","working":false,"executorConnected":true}'
+	fi
 	echo '{"updatedAt":"2026-01-02T00:00:00.000Z","threads":[],"reconnecting":false}'
 	echo 'Warning: not a snapshot'
-	echo '{"updatedAt":"2026-01-02T00:00:00.000Z","threads":[{"id":"T-aaa1","title":"Fix the parser","url":"u","project":"Alpha","status":"working","updatedAt":"2026-01-02T00:00:00.000Z","working":true,"executorConnected":true},{"id":"T-bbb1","title":"Ship it","project":"Beta","status":"12m","working":false,"executorConnected":true},{"id":"T-ccc1","title":"Old thing","project":"Gamma","status":"3d","working":false,"executorConnected":false},{"id":"T-new1","title":"Brand new","project":"Alpha","status":"working","updatedAt":"2026-01-03T00:00:00.000Z","working":true,"executorConnected":true}],"reconnecting":false}'
+	echo '{"updatedAt":"2026-01-02T00:00:00.000Z","threads":[{"id":"T-aaa1","title":"Fix the parser","url":"u","project":"Alpha","status":"working","updatedAt":"2026-01-02T00:00:00.000Z","working":true,"executorConnected":true},{"id":"T-bbb1","title":"Ship it","project":"Beta","status":"12m","working":false,"executorConnected":true},{"id":"T-ccc1","title":"Old thing","project":"Gamma","status":"3d","working":false,"executorConnected":false},{"id":"T-new1","title":"Brand new","project":"Alpha","status":"working","updatedAt":"2026-01-03T00:00:00.000Z","working":true,"executorConnected":true}]'"$puck_json"',"reconnecting":false}'
 	if [ -f "$FAKE_AMP_DIR/top-more" ]; then
 		sleep 3
 		echo '{"updatedAt":"2026-01-02T00:00:00.000Z","threads":[{"id":"T-new2","title":"Newer still","project":"Beta","status":"working","updatedAt":"2026-01-04T00:00:00.000Z","working":true,"executorConnected":true},{"id":"T-aaa1","title":"Fix the parser","project":"Alpha","status":"working","updatedAt":"2026-01-02T00:00:00.000Z","working":true,"executorConnected":true},{"id":"T-bbb1","title":"Ship it","project":"Beta","status":"12m","working":false,"executorConnected":true},{"id":"T-new1","title":"Brand new","project":"Alpha","status":"working","updatedAt":"2026-01-03T00:00:00.000Z","working":true,"executorConnected":true}],"reconnecting":true}'
 	fi
 	exec sleep 600
 	;;
+"threads archive")
+	shift 2
+	echo "archive $*" >> "$log"
+	;;
 "threads continue")
 	if [ -t 0 ] && [ -t 1 ]; then tty=yes; else tty=no; fi
 	echo "continue $3 tty=$tty dir=$(pwd)" >> "$log"
 	printf 'Amp TUI for %s\n' "$3"
+	read -r line
+	;;
+"-m puck")
+	if [ -t 0 ] && [ -t 1 ]; then tty=yes; else tty=no; fi
+	echo "puck tty=$tty dir=$(pwd)" >> "$log"
+	printf 'Amp Puck TUI\n'
 	read -r line
 	;;
 *)
@@ -442,4 +464,71 @@ $(dump)"
 rm -f "$work/list-fails"
 head -n 1 "$work/out" | grep -q '^  Amp tasks: cannot list threads: Error: not logged in$' ||
 	fail "step 11: $(cat "$work/out")"
+
+# 12. a archives the thread at point and hides it; A lists archived
+# threads with --include-archived and marks them archived; a (or u) on
+# an archived thread unarchives it; amp-tasks-archive also works from
+# inside a thread's terminal buffer.
+edit "(amp-tasks)
+(sit-for 1.5)
+(goto-line 7)
+(execute-kbd-macro \"a\")
+$(dump)
+(execute-kbd-macro \"A\")
+(sit-for 1)
+$(dump)
+(goto-line 7)
+(execute-kbd-macro \"a\")
+$(dump)
+(goto-line 8)
+(execute-kbd-macro \"\\r\")
+(sit-for 0.5)
+(amp-tasks-archive)
+(other-window 1)
+$(dump)"
+grep -q '^archive T-aaa1$' "$work/log" || fail "step 12: archive not run: $(cat "$work/log")"
+grep -q '^list threads list --json --include-archived --limit 100$' "$work/log" ||
+	fail "step 12: include-archived not run: $(cat "$work/log")"
+grep -q '^archive --unarchive T-aaa1$' "$work/log" || fail "step 12: unarchive not run: $(cat "$work/log")"
+grep -q '^archive T-aaa2$' "$work/log" || fail "step 12: buffer archive not run: $(cat "$work/log")"
+[ "$(listing 1 | sed -n '2,4p')" = "▾ Alpha 2
+T working Brand new 1
+T unknown Write the docs 2" ] || fail "step 12: hidden after archive: $(cat "$work/out")"
+grep -q '^  Amp tasks (with archived): 7 threads, 1 working, 1 idle, 2 archived (live)$' "$work/out" ||
+	fail "step 12: archived header: $(cat "$work/out")"
+[ "$(listing 2 | sed -n '2,6p')" = "▾ Alpha 4
+T working Brand new 1
+T archived Fix the parser 2
+T unknown Write the docs 3
+T archived Legacy migration 4" ] || fail "step 12: archived list: $(cat "$work/out")"
+[ "$(listing 3 | sed -n '2,6p')" = "▾ Alpha 4
+T working Brand new 1
+T working Fix the parser 2
+T unknown Write the docs 3
+T archived Legacy migration 4" ] || fail "step 12: after unarchive: $(cat "$work/out")"
+[ "$(listing 4 | sed -n '2,6p')" = "▾ Alpha 4
+T working Brand new 1
+T working Fix the parser 2
+>T archived Write the docs 3
+T archived Legacy migration 4" ] || fail "step 12: after buffer archive: $(cat "$work/out")"
+
+# 13. Puck threads are shown in a Puck section above Spaces, counted in
+# the header, and opened with P.
+touch "$work/with-puck"
+edit "(amp-tasks)
+(sit-for 1.5)
+$(dump)
+(execute-kbd-macro \"P\")
+(sit-for 1)
+(other-window 1)
+$(dump)"
+rm -f "$work/with-puck"
+head -n 1 "$work/out" | grep -q '^  Amp tasks: 7 threads, 2 working, 2 idle, 1 Puck (live)$' ||
+	fail "step 13: header: $(cat "$work/out")"
+[ "$(listing 1 | sed -n '1,4p')" = "▾ Puck 1
+T idle Puck daily briefing 1
+Spaces 4
+▾ Alpha 3" ] || fail "step 13: puck section: $(cat "$work/out")"
+grep -q "^continue T-puck1 tty=yes" "$work/log" || fail "step 13: open puck: $(cat "$work/log")"
+row 'Puck daily briefing' | tail -n 1 | grep -q '^>T idle' || fail "step 13: puck marked: $(cat "$work/out")"
 exit 0
