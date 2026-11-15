@@ -895,10 +895,27 @@ usage (void)
 	exit (2);
 }
 
+/* The openssl to run when none is given. macOS's own is LibreSSL, which
+   lacks options s_client is run with, and an app started from Finder
+   has only /usr/bin on its PATH, so look first where Homebrew puts an
+   OpenSSL (openssl@3 is not linked into its bin). */
+static const char *
+default_openssl (void)
+{
+	static const char *const brew[] = {
+		"/opt/homebrew/opt/openssl@3/bin/openssl", "/usr/local/opt/openssl@3/bin/openssl",
+		"/opt/homebrew/bin/openssl", "/usr/local/bin/openssl",
+	};
+	for (size_t k = 0; k < sizeof brew / sizeof *brew; k++)
+		if (access (brew[k], X_OK) == 0)
+			return brew[k];
+	return "openssl";
+}
+
 int
 main (int argc, char **argv)
 {
-	const char *amp = "amp", *openssl = "openssl";
+	const char *amp = "amp", *openssl = default_openssl ();
 	bool host_only = false;
 	long wake_s = WAKE_TIMEOUT;
 	int i = 1;

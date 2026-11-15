@@ -409,7 +409,7 @@ login, as the Amp app's does: ssh runs `xzile-orb-tunnel`
 (`amp-orb-tunnel-program`, built with XZile) as its ProxyCommand, which
 gets a single-use login with `amp portal login-url`, opens a WebSocket
 to the portal of the Orb's port 8081, which the Orb joins to its ssh
-server, and carries ssh over it. It needs `openssl` on PATH. ssh logs in
+server, and carries ssh over it. It needs OpenSSL (not macOS's LibreSSL): Homebrew's `openssl@3` is used if installed, else `openssl` on PATH. ssh logs in
 as `amp-orb-user` (`user`), with no key or password, as the Orb allows;
 the Orb's host key is not checked, since it changes with each Orb and
 the portal's TLS stands for it. If the login fails, the message says
