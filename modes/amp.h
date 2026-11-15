@@ -85,6 +85,29 @@ char *amp_thread_in_output (const char *s, size_t len);
    its URL and exits as the agent starts. */
 void amp_orb_args (StrVec *args, const char *mode, const char *project, int size, const char *message);
 
+/* A visual row of the wrapped message in amp-new-thread. */
+typedef struct {
+	size_t start;		/* First byte of the row. */
+	size_t end;		/* Byte after the last character on the row. */
+	size_t next;		/* First byte of the next row. */
+} AmpMsgLine;
+
+/* Wrap `len' bytes of `s' into rows at most `width' columns wide,
+   breaking at spaces where possible. Returns the number of rows (at
+   least 1) in `*out' (to free), and the row and display column of byte
+   offset `pos' in `*cursor_line' and `*cursor_col'. */
+size_t amp_wrap_message (const char *s, size_t len, size_t pos, int width,
+			 AmpMsgLine **out, size_t *cursor_line, int *cursor_col);
+/* Byte offset in `s' (`len' bytes) at display column `target_col' on
+   row `line' of `lines' (`nlines' rows). */
+size_t amp_line_offset (const char *s, size_t len, const AmpMsgLine *lines, size_t nlines,
+			size_t line, int target_col);
+/* Match `query' against project `text' and `note' (description/path).
+   Sets bits in `*bits' for the characters of `text' matched, and
+   stores a ranking score in `*score'. */
+bool amp_fuzzy_match (const char *text, const char *note, const char *query,
+		      uint64_t *bits, int *score);
+
 /*--------------------------------------------------------------------------
  * amp.c
  *--------------------------------------------------------------------------*/
@@ -109,6 +132,9 @@ bool amp_start_terminal (const char *const *args, const char *name, const char *
 /* A directory here that threads of the project `name' were started
    in, as the listing knows them; or NULL. */
 char *amp_project_dir (const char *name);
+/* When the latest thread of the project `name' was updated, as the
+   listing knows it; or 0. */
+int64_t amp_project_recent (const char *name);
 /* List the threads again, if they are listed, to show a new one. */
 void amp_tasks_relist (void);
 

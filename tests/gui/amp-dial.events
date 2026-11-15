@@ -43,10 +43,10 @@ text amp-new-thread
 down Return
 up Return
 sleep 800
-sample dim 11 77
-click 11 77
+sample dim 4 81
+click 4 81
 sleep 800
-sample lit 11 77
+sample lit 4 81
 differ dim lit
 down Return
 up Return

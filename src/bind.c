@@ -398,6 +398,14 @@ run_command_after_click (const char *name)
 	mouse_command = name;
 }
 
+const char *
+take_mouse_command (void)
+{
+	const char *name = mouse_command;
+	mouse_command = NULL;
+	return name;
+}
+
 void
 get_and_run_command (void)
 {

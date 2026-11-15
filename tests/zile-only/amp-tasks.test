@@ -558,43 +558,41 @@ Spaces 4
 grep -q "^continue T-puck1 tty=yes" "$work/log" || fail "step 13: open puck: $(cat "$work/log")"
 row 'Puck daily briefing' | tail -n 1 | grep -q '^>T idle' || fail "step 13: puck marked: $(cat "$work/out")"
 
-# 12. N opens the mode dial, on its lowest detent. RET waits for Amp to
+# 14. N opens the mode dial, on its lowest detent. RET waits for Amp to
 # say which project the directory is in, then runs Amp's TUI with the
 # mode turned to in a terminal, in that directory. The projects listed
-# are offered at once the next time, with the mode chosen last; a
-# project's directory is one its threads were started in. In an orb, a
-# thread is started on its message, in the size chosen, and opened.
-# C-g runs nothing.
+# are offered at once the next time in the fuzzy project picker, with
+# the mode chosen last; a project's directory is one its threads were
+# started in. In an orb, the multi-line message box takes newlines on
+# RET and starts the thread on C-c C-c, in the size chosen, and opens
+# it. C-g runs nothing.
 edit "(amp-tasks)
 (sit-for 1.5)
 (execute-kbd-macro \"N\\C-g\")
 (execute-kbd-macro \"N\\C-f\\C-f\\r\")
 (sit-for 1)
 (other-window 1)
-(execute-kbd-macro \"N\\C-n\\C-f\\r\")
+(execute-kbd-macro \"N\\C-nalpha\\r\\r\")
 (sit-for 1)
 (other-window 1)
-(execute-kbd-macro \"N\\C-f\\C-n\\C-n\\C-f\\C-n\\C-b\\C-nFix the tests\\r\")
+(execute-kbd-macro \"N\\C-f\\C-n\\C-n\\C-f\\C-n\\C-b\\C-nFix the tests\\rMore details\\C-c\\C-c\")
 (sit-for 1)
 (list-buffers)
 (switch-to-buffer \"*Buffer List*\")
 $(dump)"
-[ "$(grep -E '^(tui|orb|continue)' "$work/log" | sed 's/^\(continue [^ ]* [^ ]*\) .*/\1/')" = "tui --mode anthropic/claude-fable-5-1 tty=yes dir=$work
-tui --mode anthropic/claude-fable-5-1 tty=yes dir=$work/alpha
-orb --execute=Fix the tests --orb-execute --project zeyi2/alpha --orb-size a1.small --mode anthropic/claude-fable-5-2 --no-archive-after-execute dir=$work/alpha
-continue T-orb1 tty=yes" ] || fail "step 12: amp was run as: $(cat "$work/log")"
-[ "$(grep -c '^snapshots zeyi2/alpha$' "$work/log")" -eq 1 ] || fail "step 12: snapshots: $(cat "$work/log")"
-grep -q '\*amp: Fix the tests\*' "$work/out" || fail "step 12: not opened: $(cat "$work/out")"
+[ "$(grep -E '^(tui|orb|More|continue)' "$work/log" | sed 's/^\(continue [^ ]* [^ ]*\) .*/\1/' | tr '\n' '|')" = "tui --mode anthropic/claude-fable-5-1 tty=yes dir=$work|tui --mode anthropic/claude-fable-5-1 tty=yes dir=$work/alpha|orb --execute=Fix the tests|More details --orb-execute --project zeyi2/alpha --orb-size a1.small --mode anthropic/claude-fable-5-2 --no-archive-after-execute dir=$work/alpha|continue T-orb1 tty=yes|" ] || fail "step 14: amp was run as: $(cat "$work/log")"
+[ "$(grep -c '^snapshots zeyi2/alpha$' "$work/log")" -eq 1 ] || fail "step 14: snapshots: $(cat "$work/log")"
+grep -q '\*amp: Fix the tests\*' "$work/out" || fail "step 14: not opened: $(cat "$work/out")"
 
-# 13. The detents are amp-mode-dial's; in a project's directory, the
+# 15. The detents are amp-mode-dial's; in a project's directory, the
 # dial offers that project.
 edit "(setq amp-mode-dial \"Quick=rush; Deep=deep=Think hard\")
 (find-file \"$work/alpha/notes\")
 (execute-kbd-macro \"\\M-xamp-new-thread\\r\\C-f\\r\")
 (sit-for 1)"
 [ "$(grep -E '^(tui|orb)' "$work/log")" = "tui --mode deep tty=yes dir=$work/alpha" ] ||
-	fail "step 13: amp was run as: $(cat "$work/log")"
+	fail "step 15: amp was run as: $(cat "$work/log")"
 edit "(setq amp-mode-dial \"Bad=\")
 (amp-new-thread)"
-[ -z "$(grep -E '^(tui|orb)' "$work/log")" ] || fail "step 13: amp was run with a bad dial: $(cat "$work/log")"
+[ -z "$(grep -E '^(tui|orb)' "$work/log")" ] || fail "step 15: amp was run with a bad dial: $(cat "$work/log")"
 exit 0

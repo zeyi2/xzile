@@ -60,7 +60,12 @@ there; the digits 1 to 9 open the threads numbered so, and P opens Puck.
 a archives or unarchives a thread (in the list or in its terminal
 buffer), u unarchives it, and A toggles showing archived threads.
 TAB, SPC or c folds or unfolds a space, n and p move between threads
-and spaces, C-o shows a thread, / shows one space, g lists them again.
+and spaces, C-o shows a thread, / shows one space, g lists them again,
+m (\fBamp-mode-dial\fR) picks the Amp mode on a rotary dial, and N
+(\fBamp-new-thread\fR) opens the new-thread dialog (with mode dial,
+fuzzy project picker, Local/Orb target, and multi-line message box where
+RET inserts a newline, C-c C-c or M-RET starts the thread, and C-x C-d
+dictates into the message).
 f lists the thread's working directory in Dired and v shows its Git
 status; for a thread in an Orb (an Amp sandbox), the directory is the
 Orb's, reached as the ssh host named by the thread ID through its Amp

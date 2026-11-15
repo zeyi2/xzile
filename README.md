@@ -339,6 +339,8 @@ list to see which are working.
 | `w` | `amp-tasks-copy-id` | copy the thread's ID |
 | `f` | `amp-tasks-find-file` | list the thread's working directory in Dired, in its Orb if it runs in one |
 | `v` | `amp-tasks-magit` | show the Git status of the thread's working directory, in its Orb if it runs in one |
+| `N` | `amp-new-thread` | open the New thread dialog (mode dial, fuzzy project picker, Local/Orb, multi-line message box; `RET` inserts a newline in Message, `C-c C-c` or `M-RET` starts the thread, `C-x C-d` dictates into Message) |
+| `m` | `amp-mode-dial` | choose the default Amp mode on the rotary dial |
 | `q` | `quit-window` | bury the buffer |
 
 The first nine threads shown are numbered at the right edge, and the

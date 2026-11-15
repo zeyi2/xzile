@@ -1192,6 +1192,7 @@ LispFunc *get_function_by_keys (const KeyVec *keys);
 bool command_running (void);
 /* Run command `name' when the mouse event being handled is done with. */
 void run_command_after_click (const char *name);
+const char *take_mouse_command (void);
 Keystroke binding_completion (const char *a);
 bool call_command (LispFunc *f, long uniarg, Args *args);
 void get_and_run_command (void);
@@ -1502,12 +1503,18 @@ void amp_mode_init (void);
  * Speech input (speech.c).
  *--------------------------------------------------------------------------*/
 
+typedef void (*SpeechTargetFn) (const char *text, void *data);
+
 void speech_init (void);
 /* Cancel speech input, or dismiss its error; returns false if there
    was none. */
 bool speech_cancel (void);
 /* Called when a command, and any it ran, is done. */
 void speech_after_command (void);
+/* Send speech input started while `fn' is set to it instead of the
+   current buffer. */
+void speech_set_target (SpeechTargetFn fn, void *data);
+bool speech_active (void);
 
 /* The waveform the speech panel drew in the last redisplay, for
    xzile-gui to paint in pixels over the blank cells it left there:

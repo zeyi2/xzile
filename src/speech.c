@@ -91,7 +91,10 @@ static struct {
 	char *pending;		/* Text to insert once no command runs. */
 	Marker *anchor;		/* Where it goes, */
 	Buffer *term;		/* or the terminal it goes to, */
-	unsigned long session;	/* if this program still runs there. */
+	unsigned long session;	/* if this program still runs there, */
+	SpeechTargetFn target_fn;	/* or a dialog's text field. */
+	void *target_data;
+	bool use_target;
 	char *stop_key;
 	unsigned commands;	/* Commands done. */
 	unsigned error_after;	/* The error goes once more are done. */
@@ -117,10 +120,10 @@ model_path (void)
 static void
 show (void)
 {
-	if (!sp.shown) {
-		tui_overlay_push (draw, NULL);
-		sp.shown = true;
-	}
+	if (sp.shown)
+		tui_overlay_pop (draw, NULL);
+	tui_overlay_push (draw, NULL);
+	sp.shown = true;
 }
 
 static void
@@ -140,6 +143,7 @@ forget_target (void)
 	sp.anchor = NULL;
 	sp.term = NULL;
 	sp.session = 0;
+	sp.use_target = false;
 }
 
 /* End the session: the helper, if it runs, is stopped, and nothing is
@@ -169,11 +173,12 @@ static void
 fail (const char *msg)
 {
 	char *m = xstrdup (msg);
+	bool in_target = sp.use_target;
 	end_session ();
 	sp.error = m;
 	sp.state = FAILED;
 	/* A command that runs as it fails is not taken to have seen it. */
-	sp.error_after = sp.commands + (command_running () ? 1 : 0);
+	sp.error_after = sp.commands + (command_running () && !in_target ? 1 : 0);
 	show ();
 	ding ();
 }
@@ -241,6 +246,13 @@ send_text (const char *text)
 static void
 insert_text (const char *text)
 {
+	if (sp.use_target) {
+		if (sp.target_fn != NULL)
+			sp.target_fn (text, sp.target_data);
+		else
+			keep_text (text, "The dialog for speech input is gone");
+		return;
+	}
 	if (sp.term != NULL) {
 		send_text (text);
 		return;
@@ -272,7 +284,7 @@ insert_text (const char *text)
 static void
 deliver (const char *text)
 {
-	if (command_running ()) {
+	if (command_running () && !sp.use_target) {
 		free (sp.pending);
 		sp.pending = xstrdup (text);
 		return;
@@ -472,7 +484,9 @@ start_helper (const char *helper, const char *what, const char *model)
 		sp.state = DOWNLOADING;
 	else {
 		sp.state = RECORDING;
-		if (shell_char_mode (cur_bp)) {
+		if (sp.target_fn != NULL)
+			sp.use_target = true;
+		else if (shell_char_mode (cur_bp)) {
 			sp.term = cur_bp;
 			sp.session = shell_session (cur_bp);
 		} else
@@ -837,6 +851,19 @@ speech_cancel (void)
 }
 
 void
+speech_set_target (SpeechTargetFn fn, void *data)
+{
+	sp.target_fn = fn;
+	sp.target_data = data;
+}
+
+bool
+speech_active (void)
+{
+	return sp.state != IDLE;
+}
+
+void
 speech_after_command (void)
 {
 	sp.commands++;
@@ -879,7 +906,9 @@ F_speech_input (long uniarg, Args *args)
 		break;
 	}
 
-	if (cur_bp->shell != NULL) {
+	if (sp.target_fn != NULL)
+		;
+	else if (cur_bp->shell != NULL) {
 		if (!shell_char_mode (cur_bp)) {
 			minibuf_error ("Speech input cannot go into the scrollback; C-x C-k returns to the terminal");
 			return false;

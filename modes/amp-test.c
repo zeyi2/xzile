@@ -203,6 +203,58 @@ test_thread_id (void)
 	free (id);
 }
 
+static void
+test_wrap_message (void)
+{
+	AmpMsgLine *lines = NULL;
+	size_t cline = 99;
+	int ccol = 99;
+
+	/* Empty message: one empty line, cursor at (0, 0). */
+	size_t n = amp_wrap_message ("", 0, 0, 20, &lines, &cline, &ccol);
+	CHECK (n == 1 && cline == 0 && ccol == 0 && lines[0].start == 0 && lines[0].end == 0);
+	free (lines);
+
+	/* Soft word wrap at spaces, plus hard newlines and trailing newline. */
+	const char *msg = "hello world again\nsecond line\n";
+	size_t len = strlen (msg);
+	n = amp_wrap_message (msg, len, 6, 11, &lines, &cline, &ccol);
+	CHECK (n == 4);
+	/* Line 0: "hello " (0..6), Line 1: "world again" (6..17), Line 2: "second line" (18..29), Line 3: "" (30..30). */
+	CHECK (lines[0].start == 0 && lines[0].end == 6 && lines[0].next == 6);
+	CHECK (lines[1].start == 6 && lines[1].end == 17 && lines[1].next == 18);
+	CHECK (lines[2].start == 18 && lines[2].end == 29 && lines[2].next == 30);
+	CHECK (lines[3].start == 30 && lines[3].end == 30 && lines[3].next == 30);
+	/* Offset 6 ('w' of "world") is at the start of soft-wrapped line 1. */
+	CHECK (cline == 1 && ccol == 0);
+	/* Clicking/moving to line 0 col 10 clamps before the soft-wrap boundary. */
+	CHECK (amp_line_offset (msg, len, lines, n, 0, 10) == 5);
+	CHECK (amp_line_offset (msg, len, lines, n, 1, 5) == 11);
+	CHECK (amp_line_offset (msg, len, lines, n, 2, 100) == 29);
+	free (lines);
+
+	/* Cursor at trailing newline sits on the final empty row. */
+	n = amp_wrap_message (msg, len, len, 11, &lines, &cline, &ccol);
+	CHECK (cline == 3 && ccol == 0);
+	free (lines);
+}
+
+static void
+test_fuzzy_match (void)
+{
+	uint64_t bits = 0;
+	int score1 = 0, score2 = 0;
+	CHECK (amp_fuzzy_match ("zeyi2/alpha", "The alpha project", "", &bits, &score1) && bits == 0);
+	CHECK (amp_fuzzy_match ("zeyi2/alpha", "The alpha project", "alp", &bits, &score1));
+	/* Matches 'a','l','p' right after "zeyi2/" (indices 6, 7, 8). */
+	CHECK (bits == (((uint64_t) 1 << 6) | ((uint64_t) 1 << 7) | ((uint64_t) 1 << 8)));
+	CHECK (amp_fuzzy_match ("zeyi2/a_long_proj", NULL, "alp", NULL, &score2));
+	CHECK (score1 > score2);
+	/* Matches description when name does not match. */
+	CHECK (amp_fuzzy_match ("zeyi2/alpha", "compiler backend", "backend", &bits, &score1) && bits == 0 && score1 > 0);
+	CHECK (!amp_fuzzy_match ("zeyi2/alpha", "The alpha project", "xyz", &bits, &score1));
+}
+
 int
 main (void)
 {
@@ -211,6 +263,8 @@ main (void)
 	test_ease ();
 	test_orb ();
 	test_thread_id ();
+	test_wrap_message ();
+	test_fuzzy_match ();
 	printf ("amp tests passed\n");
 	return EXIT_SUCCESS;
 }

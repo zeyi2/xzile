@@ -712,6 +712,19 @@ if fx:
     ed.check(min(panel_rows(ed), default=0) > 12, 'the next session is not at the bottom: rows %r' % panel_rows(ed))
     ed.keys('\x07', 0.4)
 ed.quit()
+
+# In amp-new-thread, C-x C-d switches to the Orb Message box and
+# inserts what was said at the cursor.
+reset()
+ed = Editor('amp-new-thread speech', env={'FAKE_TEXT': 'Dictated into Amp'})
+ed.keys('\x1bxamp-new-thread\r', 0.4)
+ed.expect('New Amp thread')
+ed.keys('\x18\x04', 0.8)
+ed.expect('Listening')
+ed.keys('\x18\x04', 0.8)
+ed.expect('Dictated into Amp')
+ed.keys('\x07', 0.3)
+ed.quit()
 # Without the model, it asks first; downloading goes on while editing,
 # shows how far it got, and can be cancelled.
 have_model(False)

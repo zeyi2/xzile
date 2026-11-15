@@ -226,3 +226,215 @@ amp_orb_args (StrVec *args, const char *mode, const char *project, int size, con
 	sv_push (args, mode);
 	sv_push (args, "--no-archive-after-execute");
 }
+
+static int
+char_cols (uint32_t cp)
+{
+	if (cp == '\t')
+		return 4;
+	int cw = utf8_char_display_width (cp);
+	return cw > 0 ? cw : 0;
+}
+
+static int
+span_cols (const char *s, size_t len, size_t from, size_t to)
+{
+	int col = 0;
+	for (size_t i = from; i < to && i < len;) {
+		size_t cl;
+		uint32_t cp = utf8_decode (s, len, i, &cl);
+		col += char_cols (cp);
+		i += cl > 0 ? cl : 1;
+	}
+	return col;
+}
+
+static void
+push_msg_line (AmpMsgLine **lines, size_t *n, size_t *cap, size_t start, size_t end, size_t next)
+{
+	if (*n == *cap) {
+		*cap = *cap ? *cap * 2 : 8;
+		*lines = xrealloc (*lines, *cap * sizeof **lines);
+	}
+	(*lines)[(*n)++] = (AmpMsgLine) { start, end, next };
+}
+
+size_t
+amp_wrap_message (const char *s, size_t len, size_t pos, int width,
+		  AmpMsgLine **out, size_t *cursor_line, int *cursor_col)
+{
+	if (s == NULL) {
+		s = "";
+		len = 0;
+	}
+	pos = MIN (pos, len);
+	width = MAX (width, 1);
+
+	AmpMsgLine *lines = NULL;
+	size_t n = 0, cap = 0;
+
+	if (len == 0)
+		push_msg_line (&lines, &n, &cap, 0, 0, 0);
+	else {
+		size_t i = 0;
+		while (i < len) {
+			size_t nl = i;
+			while (nl < len && s[nl] != '\n')
+				nl++;
+			if (i == nl) {
+				push_msg_line (&lines, &n, &cap, i, i, nl < len ? nl + 1 : nl);
+				i = nl + 1;
+				continue;
+			}
+			while (i < nl) {
+				size_t p = i, brk = 0;
+				int col = 0;
+				while (p < nl) {
+					size_t cl;
+					uint32_t cp = utf8_decode (s, nl, p, &cl);
+					cl = cl > 0 ? cl : 1;
+					int cw = char_cols (cp);
+					if (col + cw > width && p > i)
+						break;
+					col += cw;
+					p += cl;
+					if ((cp == ' ' || cp == '\t') && p < nl)
+						brk = p;
+				}
+				if (p == nl) {
+					push_msg_line (&lines, &n, &cap, i, nl, nl < len ? nl + 1 : nl);
+					i = nl < len ? nl + 1 : nl;
+					break;
+				}
+				size_t end = brk > i ? brk : p;
+				push_msg_line (&lines, &n, &cap, i, end, end);
+				i = end;
+			}
+		}
+		if (s[len - 1] == '\n')
+			push_msg_line (&lines, &n, &cap, len, len, len);
+	}
+
+	size_t cline = n - 1;
+	int ccol = 0;
+	for (size_t k = 0; k < n; k++) {
+		bool soft_wrap = k + 1 < n && lines[k].end == lines[k + 1].start;
+		if (pos >= lines[k].start && (soft_wrap ? pos < lines[k].end : pos <= lines[k].end)) {
+			cline = k;
+			ccol = span_cols (s, len, lines[k].start, pos);
+			break;
+		}
+	}
+	if (out != NULL)
+		*out = lines;
+	else
+		free (lines);
+	if (cursor_line != NULL)
+		*cursor_line = cline;
+	if (cursor_col != NULL)
+		*cursor_col = ccol;
+	return n;
+}
+
+size_t
+amp_line_offset (const char *s, size_t len, const AmpMsgLine *lines, size_t nlines,
+		 size_t line, int target_col)
+{
+	if (nlines == 0)
+		return 0;
+	line = MIN (line, nlines - 1);
+	size_t start = lines[line].start, end = lines[line].end;
+	bool soft_wrap = line + 1 < nlines && end == lines[line + 1].start;
+	size_t limit = soft_wrap && end > start ? utf8_prev_char (s, len, end) : end;
+	int col = 0;
+	size_t i = start;
+	while (i < limit) {
+		size_t cl;
+		uint32_t cp = utf8_decode (s, len, i, &cl);
+		cl = cl > 0 ? cl : 1;
+		int cw = char_cols (cp);
+		if (col + cw > target_col)
+			break;
+		col += cw;
+		i += cl;
+	}
+	return i;
+}
+
+static bool
+subseq_match (const char *text, const char *query, uint64_t *bits, int *score)
+{
+	uint64_t mask = 0;
+	int sc = 100;
+	size_t ti = 0, prev_ti = (size_t) -2;
+	const char *tp = text;
+	for (const char *qp = query; *qp != '\0'; qp++) {
+		unsigned char qc = (unsigned char) tolower ((unsigned char) *qp);
+		if (qc == ' ')
+			continue;
+		bool found = false;
+		while (*tp != '\0') {
+			unsigned char tc = (unsigned char) tolower ((unsigned char) *tp);
+			bool boundary = tp == text || tp[-1] == '/' || tp[-1] == '-' || tp[-1] == '_' || tp[-1] == '.';
+			tp++;
+			size_t cur_ti = ti++;
+			if (tc == qc) {
+				if (cur_ti < 64)
+					mask |= (uint64_t) 1 << cur_ti;
+				if (cur_ti == 0)
+					sc += 40;
+				else if (boundary)
+					sc += 20;
+				if (cur_ti == prev_ti + 1)
+					sc += 30;
+				prev_ti = cur_ti;
+				found = true;
+				break;
+			}
+			sc -= prev_ti != (size_t) -2 ? 3 : 1;
+		}
+		if (!found)
+			return false;
+	}
+	if (bits != NULL)
+		*bits = mask;
+	if (score != NULL)
+		*score = sc;
+	return true;
+}
+
+bool
+amp_fuzzy_match (const char *text, const char *note, const char *query,
+		 uint64_t *bits, int *score)
+{
+	if (bits != NULL)
+		*bits = 0;
+	if (score != NULL)
+		*score = 0;
+	if (query == NULL || *query == '\0')
+		return true;
+	if (text != NULL && subseq_match (text, query, bits, score)) {
+		/* Prefer matches starting right after the namespace slash. */
+		const char *slash = strchr (text, '/');
+		if (slash != NULL) {
+			uint64_t sub_bits = 0;
+			int sub_score = 0;
+			if (subseq_match (slash + 1, query, &sub_bits, &sub_score)) {
+				size_t prefix = (size_t) (slash + 1 - text);
+				if (sub_score + 15 >= (score != NULL ? *score : 0)) {
+					if (bits != NULL)
+						*bits = prefix < 64 ? (sub_bits << prefix) : 0;
+					if (score != NULL)
+						*score = sub_score + 15;
+				}
+			}
+		}
+		return true;
+	}
+	if (note != NULL && subseq_match (note, query, NULL, NULL)) {
+		if (score != NULL)
+			*score = 20;
+		return true;
+	}
+	return false;
+}

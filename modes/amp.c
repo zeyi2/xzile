@@ -1771,6 +1771,26 @@ amp_project_dir (const char *name)
 	return NULL;
 }
 
+int64_t
+amp_project_recent (const char *name)
+{
+	if (tasks == NULL || name == NULL || *name == '\0')
+		return 0;
+	learn_tree_projects (tasks);
+	const char *slash = strrchr (name, '/');
+	const char *short_name = slash != NULL ? slash + 1 : name;
+	size_t n;
+	View *v = all_views (tasks, &n);
+	int64_t best = 0;
+	for (size_t i = 0; i < n; i++)
+		if (strcasecmp (v[i].project, name) == 0 || strcasecmp (v[i].project, short_name) == 0) {
+			best = v[i].timed && v[i].when > 0 ? v[i].when : (int64_t) (n - i);
+			break;
+		}
+	free (v);
+	return best;
+}
+
 void
 amp_tasks_relist (void)
 {
