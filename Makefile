@@ -290,9 +290,10 @@ check-speech: speech
 check-gui: src/xzile-gui
 	CC="$(CC)" PKG_CONFIG="$(PKG_CONFIG)" XZILE_GUI=src/xzile-gui sh tests/gui/run-tests.sh
 
-install: all
+install: all speech
 	$(INSTALL) -d $(DESTDIR)$(bindir) $(DESTDIR)$(docdir) $(DESTDIR)$(man1dir)
 	$(INSTALL) -m 755 src/xzile $(DESTDIR)$(bindir)/$(PACKAGE)
+	$(INSTALL) -m 755 src/xzile-speech $(DESTDIR)$(bindir)/$(PACKAGE)-speech
 	$(INSTALL) -m 644 $(DOCS) $(DESTDIR)$(docdir)
 	$(INSTALL) -m 644 doc/xzile.1 $(DESTDIR)$(man1dir)/$(PACKAGE).1
 
