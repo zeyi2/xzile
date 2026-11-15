@@ -322,13 +322,14 @@ install-speech: speech
 
 # A macOS application bundle for xzile-gui, using the SDL2 libraries
 # it was built against. The HTML preview helper goes beside it, where
-# html-preview looks first; so does the speech helper, if `make speech'
-# has built it (`make speech app').
-app: gui
+# html-preview looks first; so do the Orb tunnel helper and the speech
+# helper, if `make speech' has built it (`make speech app').
+app: gui src/xzile-orb-tunnel
 	rm -rf XZile.app
 	mkdir -p XZile.app/Contents/MacOS XZile.app/Contents/Resources
 	cp src/xzile-gui XZile.app/Contents/MacOS/$(PACKAGE)-gui
 	cp src/xzile-html-preview XZile.app/Contents/MacOS/$(PACKAGE)-html-preview
+	cp src/xzile-orb-tunnel XZile.app/Contents/MacOS/$(PACKAGE)-orb-tunnel
 	if [ -f src/xzile-speech ]; then cp src/xzile-speech XZile.app/Contents/MacOS/$(PACKAGE)-speech; fi
 	cp pic/XZile.icns XZile.app/Contents/Resources/XZile.icns
 	sed 's/@VERSION@/$(VERSION)/g' Info.plist.in > XZile.app/Contents/Info.plist
