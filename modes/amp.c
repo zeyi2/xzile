@@ -57,6 +57,9 @@
 #define MIN_TITLE 8		/* Columns kept for a title in a narrow window. */
 #define MIN_RULE 3		/* Columns of the rule after a space's name. */
 #define NAME_WIDTH 40		/* Of a title in a terminal's buffer name. */
+/* Of amp's thread details at once: each is one short-lived CLI process,
+   mostly waiting on the network. */
+#define METADATA_JOBS 12
 /* A sole window at least this wide is split side by side for a thread,
    so that both halves are wide enough for a TUI or the list. */
 #define SPLIT_WIDTH 140
@@ -124,6 +127,19 @@ typedef struct {
 	size_t new_col, new_len;	/* What says N starts a thread, on line 1. */
 } Layout;
 
+/* One read-only CLI request for thread details. The CLI gives no list
+   with projects or parents, so each thread takes an export and a
+   `parent:' search; they run METADATA_JOBS at a time. */
+enum MetaKind { META_PROJECTS, META_EXPORT, META_CHILDREN };
+
+typedef struct {
+	Amp *a;
+	Process *proc;		/* NULL when the slot is free. */
+	StrBuf out;
+	enum MetaKind kind;
+	char *id;		/* The thread exported or searched; or NULL. */
+} MetaJob;
+
 struct Amp {
 	Buffer *bp;
 
@@ -152,12 +168,10 @@ struct Amp {
 	Map *live_ids;		/* Index + 1 in `live', by ID. */
 	Map *projects;		/* Names snapshots gave, by thread ID. */
 	Map *project_names, *project_ids, *parents;
-	Map *metadata_done, *folded_threads;
-	Process *metadata_proc;
-	StrBuf metadata_out;
-	char *metadata_id;
-	int metadata_stage;      /* 0: projects, 1: export, 2: children. */
-	bool projects_loaded, metadata_failed;
+	Map *folded_threads;
+	MetaJob jobs[METADATA_JOBS];
+	Map *exports_started, *children_started;	/* By thread ID. */
+	bool projects_started, projects_loaded, metadata_failed;
 
 	bool show_archived;	/* Archived threads are shown. */
 	bool unarchived_known;	/* A list without --include-archived has come. */
@@ -708,7 +722,8 @@ project_of (const Amp *a, const char *id, const Listed *l, const Live *lv)
 {
 	if (thread_is_puck (a, id, l, lv))
 		return PUCK_SPACE;
-	const char *pid = map_get (a->project_ids, id);
+	/* Until the names come, a project ID would show as a space's name. */
+	const char *pid = a->projects_loaded ? map_get (a->project_ids, id) : NULL;
 	if (pid != NULL) {
 		const char *name = map_get (a->project_names, pid);
 		return name != NULL ? name : *pid != '\0' ? pid : "";
@@ -899,6 +914,15 @@ all_views (const Amp *a, size_t *n)
 
 /* The listing. */
 
+static bool
+metadata_running (const Amp *a)
+{
+	for (size_t i = 0; i < METADATA_JOBS; i++)
+		if (a->jobs[i].proc != NULL)
+			return true;
+	return false;
+}
+
 /* What the header says of `amp top'. */
 static char *
 live_state (const Amp *a)
@@ -909,7 +933,7 @@ live_state (const Amp *a)
 	if (!a->top_seen)
 		return xstrdup ("connecting...");
 	return xasprintf ("%s%s", a->reconnecting ? "reconnecting..." : "live",
-			  a->metadata_proc != NULL ? "; loading thread details..." :
+			  metadata_running (a) ? "; loading thread details..." :
 			  a->metadata_failed ? "; thread details unavailable (g retries)" : "");
 }
 
@@ -1449,24 +1473,34 @@ static void start_metadata (Amp *a);
 static void
 metadata_output (Process *p, const char *data, size_t len, void *owner)
 {
-	Amp *a = owner;
-	if (a->metadata_out.len + len <= MAX_OUTPUT)
-		sb_addn (&a->metadata_out, data, len);
+	MetaJob *job = owner;
+	if (job->out.len + len <= MAX_OUTPUT)
+		sb_addn (&job->out, data, len);
+}
+
+static void
+job_clear (MetaJob *job)
+{
+	process_free (job->proc);
+	job->proc = NULL;
+	sb_free (&job->out);
+	sb_init (&job->out);
+	free (job->id);
+	job->id = NULL;
 }
 
 static void
 metadata_exit (Process *p, int status, void *owner)
 {
-	Amp *a = owner;
-	a->metadata_proc = NULL;
-	process_free (p);
-	bool object = a->metadata_stage == 1;
+	MetaJob *job = owner;
+	Amp *a = job->a;
+	bool object = job->kind == META_EXPORT;
 	Json *j = WIFEXITED (status) && WEXITSTATUS (status) == 0
-		? amp_parse_output (a->metadata_out.s != NULL ? a->metadata_out.s : "",
-				    a->metadata_out.len, object ? '{' : '[', object ? '}' : ']') : NULL;
+		? amp_parse_output (job->out.s != NULL ? job->out.s : "",
+				    job->out.len, object ? '{' : '[', object ? '}' : ']') : NULL;
 	if (j == NULL || j->type != (object ? JSON_OBJECT : JSON_ARRAY))
 		a->metadata_failed = true;
-	if (a->metadata_stage == 0) {
+	if (job->kind == META_PROJECTS) {
 		a->projects_loaded = true;
 		if (j != NULL && j->type == JSON_ARRAY)
 			for (size_t i = 0; i < j->n; i++) {
@@ -1483,20 +1517,19 @@ metadata_exit (Process *p, int status, void *owner)
 				}
 				free (name);
 			}
-	} else if (a->metadata_stage == 1) {
+	} else if (job->kind == META_EXPORT) {
 		const Json *meta = json_get (j, "meta");
 		const char *type = json_field (meta, "executorType");
 		if (type != NULL) {
 			if (executors == NULL)
 				executors = map_new ();
-			remember (executors, a->metadata_id, type);
+			remember (executors, job->id, type);
 		}
 		const Json *pid = json_get (meta, "projectID");
 		if (pid != NULL) {
 			const char *id = json_string (pid);
-			remember (a->project_ids, a->metadata_id, id != NULL ? id : "");
+			remember (a->project_ids, job->id, id != NULL ? id : "");
 		}
-		a->metadata_stage = 2;
 	} else {
 		if (j != NULL && j->type == JSON_ARRAY) {
 			/* Replace this parent's edges, including children removed since g. */
@@ -1506,7 +1539,7 @@ metadata_exit (Process *p, int status, void *owner)
 			StrVec old = { NULL, 0, 0 };
 			map_iter_init (&it);
 			while (map_iter_next (a->parents, &it, &child, &parent))
-				if (strcmp (parent, a->metadata_id) == 0)
+				if (strcmp (parent, job->id) == 0)
 					sv_push (&old, child);
 			for (size_t i = 0; i < old.n; i++) {
 				free (map_get (a->parents, old.v[i]));
@@ -1515,53 +1548,86 @@ metadata_exit (Process *p, int status, void *owner)
 			sv_clear (&old);
 			for (size_t i = 0; i < j->n; i++) {
 				const char *id = json_field (j->items[i], "id");
-				if (valid_id (id) && strcmp (id, a->metadata_id) != 0)
-					remember (a->parents, id, a->metadata_id);
+				if (valid_id (id) && strcmp (id, job->id) != 0)
+					remember (a->parents, id, job->id);
 			}
 		}
-		map_set (a->metadata_done, a->metadata_id, (void *) 1);
-		free (a->metadata_id);
-		a->metadata_id = NULL;
 	}
 	json_free (j);
-	sb_free (&a->metadata_out);
+	job_clear (job);
 	start_metadata (a);
+	if (!metadata_running (a) && a->listed_once)
+		debug_log ("amp", "thread details done: %zu listed, %zu live", a->nlisted, a->nlive);
 	render (a);
 }
 
-/* One read-only CLI request at a time; never block editor input. */
+/* The next request for thread details: the project names, then for
+   each thread, newest first, its export and then its children. The
+   thread's ID is put in `*id'; false if nothing is left to ask. */
+static bool
+next_metadata (Amp *a, enum MetaKind *kind, const char **id)
+{
+	if (!a->projects_started) {
+		*kind = META_PROJECTS;
+		*id = NULL;
+		return true;
+	}
+	for (size_t pass = 0; pass < 2; pass++)
+		for (size_t i = 0; i < (pass == 0 ? a->nlisted : a->nlive); i++) {
+			const char *t = pass == 0 ? a->listed[i].id : a->live[i].id;
+			if (map_get (a->exports_started, t) == NULL) {
+				*kind = META_EXPORT;
+				*id = t;
+				return true;
+			}
+			if (map_get (a->children_started, t) == NULL) {
+				*kind = META_CHILDREN;
+				*id = t;
+				return true;
+			}
+		}
+	return false;
+}
+
+/* Fill the free job slots with read-only CLI requests; never block
+   editor input. */
 static void
 start_metadata (Amp *a)
 {
-	if (a->metadata_proc != NULL)
-		return;
-	if (!a->projects_loaded)
-		a->metadata_stage = 0;
-	else if (a->metadata_id == NULL) {
-		for (size_t i = 0; i < a->nlisted; i++)
-			if (map_get (a->metadata_done, a->listed[i].id) == NULL) {
-				a->metadata_id = xstrdup (a->listed[i].id);
-				break;
-			}
-		for (size_t i = 0; a->metadata_id == NULL && i < a->nlive; i++)
-			if (map_get (a->metadata_done, a->live[i].id) == NULL)
-				a->metadata_id = xstrdup (a->live[i].id);
-		if (a->metadata_id == NULL)
+	char *amp = NULL;
+	for (size_t s = 0; s < METADATA_JOBS; s++) {
+		MetaJob *job = &a->jobs[s];
+		if (job->proc != NULL)
+			continue;
+		enum MetaKind kind;
+		const char *id;
+		if (!next_metadata (a, &kind, &id))
+			break;
+		if (amp == NULL && (amp = find_amp ()) == NULL)
 			return;
-		a->metadata_stage = 1;
+		if (kind == META_PROJECTS)
+			a->projects_started = true;
+		else
+			map_set (kind == META_EXPORT ? a->exports_started : a->children_started, id, (void *) 1);
+		char *query = kind == META_CHILDREN ? xasprintf ("parent:%s", id) : NULL;
+		const char *projects[] = { amp, "projects", "list", "--json", NULL };
+		const char *export[] = { amp, "threads", "export", id, NULL };
+		const char *children[] = { amp, "threads", "search", query, "--json", "--limit", "500", NULL };
+		job->a = a;
+		job->kind = kind;
+		job->id = id != NULL ? xstrdup (id) : NULL;
+		job->proc = process_start (kind == META_PROJECTS ? projects : kind == META_EXPORT ? export : children,
+			NULL, a->bp->dir, false, 0, 0, NULL, metadata_output, metadata_exit, job);
+		free (query);
+		if (job->proc == NULL) {
+			/* Marked started all the same, lest it be tried forever. */
+			if (kind == META_PROJECTS)
+				a->projects_loaded = true;
+			a->metadata_failed = true;
+			job_clear (job);
+		} else
+			process_set_background (job->proc);
 	}
-	char *amp = find_amp ();
-	if (amp == NULL)
-		return;
-	char *query = a->metadata_id != NULL ? xasprintf ("parent:%s", a->metadata_id) : NULL;
-	const char *projects[] = { amp, "projects", "list", "--json", NULL };
-	const char *export[] = { amp, "threads", "export", a->metadata_id, NULL };
-	const char *children[] = { amp, "threads", "search", query, "--json", "--limit", "500", NULL };
-	a->metadata_proc = process_start (a->metadata_stage == 0 ? projects : a->metadata_stage == 1 ? export : children,
-		NULL, a->bp->dir, false, 0, 0, NULL, metadata_output, metadata_exit, a);
-	if (a->metadata_proc != NULL)
-		process_set_background (a->metadata_proc);
-	free (query);
 	free (amp);
 }
 
@@ -1588,6 +1654,7 @@ list_exit (Process *p, int status, void *owner)
 	    read_list (a, out, a->list_out.len, a->list_offset == 0, &count)) {
 		a->listed_once = true;
 		a->more = count >= a->list_limit;
+		debug_log ("amp", "list read: %zu threads", count);
 	} else {
 		char *why = amp_first_line (out, a->list_out.len);
 		char *how = amp_describe_exit (status);
@@ -1653,15 +1720,14 @@ start_list (Amp *a, size_t offset, size_t limit)
 static void
 relist (Amp *a)
 {
-	process_free (a->metadata_proc);
-	a->metadata_proc = NULL;
-	sb_free (&a->metadata_out);
-	free (a->metadata_id);
-	a->metadata_id = NULL;
-	a->projects_loaded = false;
+	for (size_t i = 0; i < METADATA_JOBS; i++)
+		job_clear (&a->jobs[i]);
+	a->projects_started = false;
 	a->metadata_failed = false;
-	map_free (a->metadata_done, NULL);
-	a->metadata_done = map_new ();
+	map_free (a->exports_started, NULL);
+	a->exports_started = map_new ();
+	map_free (a->children_started, NULL);
+	a->children_started = map_new ();
 	size_t pages = MAX ((a->nlisted + PAGE - 1) / PAGE, (size_t) 1);
 	start_list (a, 0, pages * PAGE);
 }
@@ -1777,9 +1843,8 @@ amp_free (Buffer *bp)
 		return;
 	process_free (a->list_proc);
 	process_free (a->top_proc);
-	process_free (a->metadata_proc);
-	sb_free (&a->metadata_out);
-	free (a->metadata_id);
+	for (size_t i = 0; i < METADATA_JOBS; i++)
+		job_clear (&a->jobs[i]);
 	sb_free (&a->list_out);
 	sb_free (&a->top_line);
 	listed_clear (a->listed, a->nlisted);
@@ -1794,7 +1859,8 @@ amp_free (Buffer *bp)
 	map_free (a->project_names, free);
 	map_free (a->project_ids, free);
 	map_free (a->parents, free);
-	map_free (a->metadata_done, NULL);
+	map_free (a->exports_started, NULL);
+	map_free (a->children_started, NULL);
 	map_free (a->folded_threads, NULL);
 	layout_free (&a->shown);
 	free (a->list_error);
@@ -2236,7 +2302,10 @@ F_amp_tasks (long uniarg, Args *args)
 	a->project_names = map_new ();
 	a->project_ids = map_new ();
 	a->parents = map_new ();
-	a->metadata_done = map_new ();
+	a->exports_started = map_new ();
+	a->children_started = map_new ();
+	for (size_t i = 0; i < METADATA_JOBS; i++)
+		sb_init (&a->jobs[i].out);
 	a->folded_threads = map_new ();
 	a->folded = map_new ();
 	Buffer *bp = buffer_new (NULL);
@@ -2255,6 +2324,7 @@ F_amp_tasks (long uniarg, Args *args)
 	tasks = a;
 	start_list (a, 0, PAGE);
 	start_top (a);
+	start_metadata (a);
 	render (a);
 	buffer_switch_to (bp, true);
 	return true;
