@@ -308,6 +308,68 @@ test_kitty_no_move (void)
 	vterm_free (t);
 }
 
+/* Amp uploads virtual placements before drawing its text-based image
+   grid. Uploading at the bottom must neither paint nor scroll the TUI. */
+static void
+test_kitty_placeholders (void)
+{
+	VTerm *t = new_term (6, 12);
+	char *data = png_b64 ();
+	put (t, "HEADER\033[6;10H");
+	kitty (t, "a=T,U=1,f=100,i=33554474,c=3,r=2,q=2", data);
+	check_cursor (t, 5, 9, "after virtual upload");
+	CHECK (image_cells (t) == 0 && vterm_scrollback_len (t) == 0, "virtual upload painted or scrolled");
+	CHECK (vterm_cell (t, 0, 0)->cp == 'H', "upload moved the header");
+	/* Explicit row/column/high byte, then omitted coordinates. Feed one
+	   byte at a time, including the four-byte placeholder character. */
+	const char *grid = "\033[2;3H\033[38;5;42m"
+		"\U0010eeee\u0305\u0305\u030e\U0010eeee\u0305\U0010eeee"
+		"\033[3;3H\U0010eeee\u030d\u0305\u030e"
+		"\U0010eeee\u030d\u030d\U0010eeee\033[0m!";
+	for (const char *p = grid; *p; p++)
+		vterm_write (t, p, 1);
+	VImageCell ic;
+	for (int y = 0; y < 2; y++)
+		for (int x = 0; x < 3; x++)
+			CHECK (image_at (t, y + 1, x + 2, &ic) && ic.row == y && ic.col == x &&
+			       ic.rows == 2 && ic.cols == 3, "placeholder %d,%d", y, x);
+	check_cursor (t, 2, 6, "after placeholder grid and text");
+	CHECK (vterm_cell (t, 2, 5)->cp == '!', "text after the image shifted");
+	kitty (t, "a=d,d=A", NULL);
+	CHECK (image_at (t, 1, 2, &ic), "delete visible placements removed a virtual image");
+	put (t, "\033[2;4HX");
+	CHECK (!image_at (t, 1, 3, &ic) && image_at (t, 1, 4, &ic), "text overwrite damaged adjacent image cells");
+	put (t, "\033[6;1H\n");
+	CHECK (image_at (t, 0, 2, &ic) && ic.row == 0, "placeholder did not scroll with text");
+	kitty (t, "a=d,d=I,i=33554474", NULL);
+	CHECK (!image_at (t, 0, 2, &ic), "deleted virtual image still visible");
+	CHECK (vterm_cell_char (t, vterm_cell (t, 0, 2)) == ' ', "missing image is not blank");
+
+	/* Truecolor IDs and underline-colour placement selection. */
+	kitty (t, "a=T,U=1,f=100,i=66051,p=7,c=2,r=1,q=2", data);
+	kitty (t, "a=p,U=1,i=66051,p=8,c=4,r=2,q=2", NULL);
+	put (t, "\033[5;11H\033[38;2;1;2;3;58;5;8m"
+	     "\U0010eeee\u030d\u030e\U0010eeee\u030d\u0310");
+	CHECK (image_at (t, 4, 11, &ic) && ic.row == 1 && ic.col == 3 && ic.cols == 4,
+	       "right-margin diacritics or placement selection failed");
+	put (t, "\033[4;1H\033[58;5;7m\U0010eeee\u0305\u0305");
+	CHECK (image_at (t, 3, 0, &ic) && ic.cols == 2, "second virtual placement lost");
+	kitty (t, "a=p,U=1,i=66051,p=7,c=3,r=1,q=2", NULL);
+	CHECK (image_at (t, 3, 0, &ic) && ic.cols == 3, "replacement placement did not resize");
+	/* Refreshing another image must not exhaust the placement slots and
+	   evict the older image that is still on screen. */
+	for (int i = 0; i < 300; i++)
+		kitty (t, "a=T,U=1,f=100,i=43,c=1,r=1,q=2", data);
+	CHECK (image_at (t, 3, 0, &ic), "repeated uploads evicted an unrelated image");
+	put (t, "\033[4;2H\033[38;5;43;59m\U0010eeee");
+	CHECK (image_at (t, 3, 1, &ic) && ic.row == 0 && ic.col == 0,
+	       "different image inherited its neighbour's coordinates");
+	put (t, "\033[4;3H\033[39m\U0010eeee");
+	CHECK (!image_at (t, 3, 2, &ic), "default foreground selected an image");
+	free (data);
+	vterm_free (t);
+}
+
 /* Transmitted images are placed by id, and deleted by id. */
 static void
 test_kitty_place_delete (void)
@@ -548,6 +610,7 @@ main (void)
 	test_kitty_query ();
 	test_kitty_pixels ();
 	test_kitty_no_move ();
+	test_kitty_placeholders ();
 	test_kitty_place_delete ();
 	test_iterm ();
 	test_erase_scroll ();

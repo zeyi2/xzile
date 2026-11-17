@@ -94,12 +94,14 @@ typedef struct VImage {
 typedef struct {
 	VImage *img;
 	int rows, cols;
+	bool virtual;
+	uint32_t id;
 } VSlot;
 
 /* A Kitty graphics command: its keys, 0 if not given. */
 typedef struct {
 	char a, t, d, o;
-	unsigned long q, f, s, v, c, r, i, I, m, C, S, O;
+	unsigned long q, f, s, v, c, r, i, I, m, C, S, O, U, p;
 } KittyCmd;
 struct VTerm {
 	int rows, cols;
@@ -156,7 +158,7 @@ struct VTerm {
 	VTermGraphicsFn graphics_fn;
 	void *data;
 };
-static const VAttr default_attr = { VCOLOR_DEFAULT, VCOLOR_DEFAULT, 0 };
+static const VAttr default_attr = { VCOLOR_DEFAULT, VCOLOR_DEFAULT, 0, VCOLOR_DEFAULT };
 
 
 /* Cells and lines. */
@@ -483,14 +485,35 @@ vterm_set_cell_size (VTerm *t, int w, int h)
 	return true;
 }
 
+static const VSlot *
+cell_slot (const VTerm *t, const VCell *c)
+{
+	if (!(c->attr.flags & VATTR_PLACEHOLDER))
+		return &t->slots[SLOT (c->cp)];
+	if (c->attr.fg == VCOLOR_DEFAULT)
+		return NULL;
+	uint32_t id = ((uint32_t) c->attr.fg & 0xffffff) | (uint32_t) c->image_high << 24;
+	uint32_t placement = c->attr.underline == VCOLOR_DEFAULT ? 0 : (uint32_t) c->attr.underline & 0xffffff;
+	for (int s = 0; s < NSLOTS; s++) {
+		const VSlot *slot = &t->slots[s];
+		if (slot->img != NULL && slot->virtual && slot->img->id == id &&
+		    (placement == 0 || slot->id == placement) &&
+		    c->image_row < slot->rows && c->image_col < slot->cols)
+			return slot;
+	}
+	return NULL;
+}
+
 uint32_t
 vterm_cell_char (const VTerm *t, const VCell *c)
 {
 	if (!(c->attr.flags & VATTR_IMAGE))
 		return c->cp == 0 ? ' ' : c->cp;
-	const VImage *img = t->slots[SLOT (c->cp)].img;
-	size_t col = (size_t) COL (c->cp);
-	return img != NULL && ROW (c->cp) == 0 && col < strlen (img->label) ? (unsigned char) img->label[col] : ' ';
+	const VSlot *s = cell_slot (t, c);
+	const VImage *img = s != NULL ? s->img : NULL;
+	size_t col = c->attr.flags & VATTR_PLACEHOLDER ? c->image_col : (size_t) COL (c->cp);
+	int row = c->attr.flags & VATTR_PLACEHOLDER ? c->image_row : ROW (c->cp);
+	return img != NULL && row == 0 && col < strlen (img->label) ? (unsigned char) img->label[col] : ' ';
 }
 
 bool
@@ -498,8 +521,8 @@ vterm_image_cell (const VTerm *t, const VCell *c, VImageCell *ic)
 {
 	if (!(c->attr.flags & VATTR_IMAGE))
 		return false;
-	const VSlot *s = &t->slots[SLOT (c->cp)];
-	if (s->img == NULL)
+	const VSlot *s = cell_slot (t, c);
+	if (s == NULL || s->img == NULL)
 		return false;
 	ic->serial = s->img->serial;
 	ic->format = (int) s->img->format;
@@ -509,8 +532,8 @@ vterm_image_cell (const VTerm *t, const VCell *c, VImageCell *ic)
 	ic->height = s->img->h;
 	ic->rows = s->rows;
 	ic->cols = s->cols;
-	ic->row = ROW (c->cp);
-	ic->col = COL (c->cp);
+	ic->row = c->attr.flags & VATTR_PLACEHOLDER ? c->image_row : ROW (c->cp);
+	ic->col = c->attr.flags & VATTR_PLACEHOLDER ? c->image_col : COL (c->cp);
 	return true;
 }
 
@@ -598,12 +621,93 @@ dec_graphics (uint32_t c)
 	return c;
 }
 
+/* Indices in Kitty's rowcolumn-diacritics.txt, in protocol order:
+   https://sw.kovidgoyal.net/kitty/graphics-protocol/#unicode-placeholders */
+static int
+image_diacritic (uint32_t c)
+{
+	static const uint32_t marks[] = {
+		0x0305, 0x030D, 0x030E, 0x0310, 0x0312, 0x033D, 0x033E, 0x033F, 0x0346, 0x034A,
+		0x034B, 0x034C, 0x0350, 0x0351, 0x0352, 0x0357, 0x035B, 0x0363, 0x0364, 0x0365,
+		0x0366, 0x0367, 0x0368, 0x0369, 0x036A, 0x036B, 0x036C, 0x036D, 0x036E, 0x036F,
+		0x0483, 0x0484, 0x0485, 0x0486, 0x0487, 0x0592, 0x0593, 0x0594, 0x0595, 0x0597,
+		0x0598, 0x0599, 0x059C, 0x059D, 0x059E, 0x059F, 0x05A0, 0x05A1, 0x05A8, 0x05A9,
+		0x05AB, 0x05AC, 0x05AF, 0x05C4, 0x0610, 0x0611, 0x0612, 0x0613, 0x0614, 0x0615,
+		0x0616, 0x0617, 0x0657, 0x0658, 0x0659, 0x065A, 0x065B, 0x065D, 0x065E, 0x06D6,
+		0x06D7, 0x06D8, 0x06D9, 0x06DA, 0x06DB, 0x06DC, 0x06DF, 0x06E0, 0x06E1, 0x06E2,
+		0x06E4, 0x06E7, 0x06E8, 0x06EB, 0x06EC, 0x0730, 0x0732, 0x0733, 0x0735, 0x0736,
+		0x073A, 0x073D, 0x073F, 0x0740, 0x0741, 0x0743, 0x0745, 0x0747, 0x0749, 0x074A,
+		0x07EB, 0x07EC, 0x07ED, 0x07EE, 0x07EF, 0x07F0, 0x07F1, 0x07F3, 0x0816, 0x0817,
+		0x0818, 0x0819, 0x081B, 0x081C, 0x081D, 0x081E, 0x081F, 0x0820, 0x0821, 0x0822,
+		0x0823, 0x0825, 0x0826, 0x0827, 0x0829, 0x082A, 0x082B, 0x082C, 0x082D, 0x0951,
+		0x0953, 0x0954, 0x0F82, 0x0F83, 0x0F86, 0x0F87, 0x135D, 0x135E, 0x135F, 0x17DD,
+		0x193A, 0x1A17, 0x1A75, 0x1A76, 0x1A77, 0x1A78, 0x1A79, 0x1A7A, 0x1A7B, 0x1A7C,
+		0x1B6B, 0x1B6D, 0x1B6E, 0x1B6F, 0x1B70, 0x1B71, 0x1B72, 0x1B73, 0x1CD0, 0x1CD1,
+		0x1CD2, 0x1CDA, 0x1CDB, 0x1CE0, 0x1DC0, 0x1DC1, 0x1DC3, 0x1DC4, 0x1DC5, 0x1DC6,
+		0x1DC7, 0x1DC8, 0x1DC9, 0x1DCB, 0x1DCC, 0x1DD1, 0x1DD2, 0x1DD3, 0x1DD4, 0x1DD5,
+		0x1DD6, 0x1DD7, 0x1DD8, 0x1DD9, 0x1DDA, 0x1DDB, 0x1DDC, 0x1DDD, 0x1DDE, 0x1DDF,
+		0x1DE0, 0x1DE1, 0x1DE2, 0x1DE3, 0x1DE4, 0x1DE5, 0x1DE6, 0x1DFE, 0x20D0, 0x20D1,
+		0x20D4, 0x20D5, 0x20D6, 0x20D7, 0x20DB, 0x20DC, 0x20E1, 0x20E7, 0x20E9, 0x20F0,
+		0x2CEF, 0x2CF0, 0x2CF1, 0x2DE0, 0x2DE1, 0x2DE2, 0x2DE3, 0x2DE4, 0x2DE5, 0x2DE6,
+		0x2DE7, 0x2DE8, 0x2DE9, 0x2DEA, 0x2DEB, 0x2DEC, 0x2DED, 0x2DEE, 0x2DEF, 0x2DF0,
+		0x2DF1, 0x2DF2, 0x2DF3, 0x2DF4, 0x2DF5, 0x2DF6, 0x2DF7, 0x2DF8, 0x2DF9, 0x2DFA,
+		0x2DFB, 0x2DFC, 0x2DFD, 0x2DFE, 0x2DFF, 0xA66F, 0xA67C, 0xA67D, 0xA6F0, 0xA6F1,
+		0xA8E0, 0xA8E1, 0xA8E2, 0xA8E3, 0xA8E4, 0xA8E5, 0xA8E6, 0xA8E7, 0xA8E8, 0xA8E9,
+		0xA8EA, 0xA8EB, 0xA8EC, 0xA8ED, 0xA8EE, 0xA8EF, 0xA8F0, 0xA8F1, 0xAAB0, 0xAAB2,
+		0xAAB3, 0xAAB7, 0xAAB8, 0xAABE, 0xAABF, 0xAAC1, 0xFE20, 0xFE21, 0xFE22, 0xFE23,
+		0xFE24, 0xFE25, 0xFE26, 0x10A0F, 0x10A38, 0x1D185, 0x1D186, 0x1D187, 0x1D188, 0x1D189,
+		0x1D1AA, 0x1D1AB, 0x1D1AC, 0x1D1AD, 0x1D242, 0x1D243, 0x1D244,
+	};
+	for (size_t i = 0; i < sizeof marks / sizeof *marks; i++)
+		if (marks[i] == c)
+			return (int) i;
+	return -1;
+}
+
+/* Fill omitted coordinates from the cell to the left, not from the
+   previous output character: TUIs redraw arbitrary pieces of a row. */
+static void
+inherit_placeholder (VTerm *t, int x)
+{
+	VCell *c = cell (t, t->cy, x);
+	if (c->image_marks < 1) c->image_row = 0;
+	if (c->image_marks < 2) c->image_col = 0;
+	if (c->image_marks < 3) c->image_high = 0;
+	if (x == 0)
+		return;
+	const VCell *left = c - 1;
+	if (!(left->attr.flags & VATTR_PLACEHOLDER) || left->attr.fg != c->attr.fg ||
+	    left->attr.underline != c->attr.underline)
+		return;
+	if (c->image_marks == 0)
+		c->image_row = left->image_row;
+	if (c->image_row != left->image_row)
+		return;
+	if (c->image_marks < 2)
+		c->image_col = MIN (left->image_col + 1, MAX_CELLS);
+	if (c->image_marks < 3 && c->image_col == left->image_col + 1)
+		c->image_high = left->image_high;
+}
+
 static void
 put_char (VTerm *t, uint32_t c)
 {
 	if ((t->shift_out ? t->g1_graphics : t->g0_graphics) && c < 0x80)
 		c = dec_graphics (c);
 
+	int previous = t->wrap_pending ? t->cx : t->cx - 1;
+	if (previous >= 0 && (cell (t, t->cy, previous)->attr.flags & VATTR_PLACEHOLDER)) {
+		int mark = image_diacritic (c);
+		if (mark >= 0) {
+			VCell *p = cell (t, t->cy, previous);
+			if (p->image_marks == 0) p->image_row = (uint16_t) mark;
+			else if (p->image_marks == 1) p->image_col = (uint16_t) mark;
+			else if (p->image_marks == 2) p->image_high = (uint8_t) mark;
+			if (p->image_marks < 3) p->image_marks++;
+			inherit_placeholder (t, previous);
+			return;
+		}
+	}
 	int w = wcwidth ((wchar_t) c);
 	if (w < 0)
 		w = 1;
@@ -647,6 +751,11 @@ put_char (VTerm *t, uint32_t c)
 	c0->cp = c;
 	c0->width = (uint8_t) w;
 	c0->attr = t->attr;
+	if (c == 0x10eeee) {
+		c0->attr.flags |= VATTR_IMAGE | VATTR_PLACEHOLDER;
+		c0->image_marks = 0;
+		inherit_placeholder (t, t->cx);
+	}
 	if (w == 2) {
 		c0[1].cp = 0;
 		c0[1].width = 0;
@@ -846,6 +955,11 @@ sgr (VTerm *t)
 				t->attr.bg = c;
 			break;
 		case 49: t->attr.bg = VCOLOR_DEFAULT; break;
+		case 58:
+			if ((c = extended_color (t, &i)) >= VCOLOR_DEFAULT)
+				t->attr.underline = c;
+			break;
+		case 59: t->attr.underline = VCOLOR_DEFAULT; break;
 		default:
 			if (p >= 30 && p <= 37)
 				t->attr.fg = p - 30;
@@ -1126,7 +1240,13 @@ esc_dispatch (VTerm *t, char f)
    that no cell shows any more are freed when more are needed (see
    collect), but for images with a Kitty id, which can be placed again
    until they are deleted. When there are too many, the oldest images
-   are taken off the screen and out of the scrollback. */
+   are taken off the screen and out of the scrollback.
+
+   Kitty U=1 slots are virtual: uploading them does not touch the screen
+   or cursor. Unicode placeholders resolve these slots by image and
+   placement id, with coordinates from their diacritics. They remain
+   ordinary text for scrolling and erasure; graphics deletion does not
+   erase the placeholder characters. */
 
 static uint32_t last_serial;
 
@@ -1158,7 +1278,7 @@ static void
 mark_slots (const VCell *c, size_t n, bool *used)
 {
 	for (size_t i = 0; i < n; i++)
-		if (c[i].attr.flags & VATTR_IMAGE)
+		if ((c[i].attr.flags & VATTR_IMAGE) && !(c[i].attr.flags & VATTR_PLACEHOLDER))
 			used[SLOT (c[i].cp)] = true;
 }
 
@@ -1185,7 +1305,7 @@ collect (VTerm *t, const VImage *keep)
 		mark_slots (sl->cells, sl->len, used);
 	}
 	for (int s = 0; s < NSLOTS; s++)
-		if (!used[s])
+		if (!used[s] && !t->slots[s].virtual)
 			t->slots[s].img = NULL;
 	VImage *next;
 	for (VImage *img = all_images; img != NULL; img = next) {
@@ -1200,7 +1320,8 @@ static void
 unshow (const VTerm *t, VCell *c, size_t n, const VImage *img)
 {
 	for (size_t i = 0; i < n; i++)
-		if ((c[i].attr.flags & VATTR_IMAGE) && (img == NULL || t->slots[SLOT (c[i].cp)].img == img)) {
+		if ((c[i].attr.flags & VATTR_IMAGE) && !(c[i].attr.flags & VATTR_PLACEHOLDER) &&
+		    (img == NULL || t->slots[SLOT (c[i].cp)].img == img)) {
 			c[i].cp = ' ';
 			c[i].width = 1;
 			c[i].attr = default_attr;
@@ -1269,7 +1390,7 @@ new_slot (VTerm *t, VImage *img, int rows, int cols)
 	for (int pass = 0;; pass++) {
 		for (int s = 0; s < NSLOTS; s++)
 			if (t->slots[s].img == NULL) {
-				t->slots[s] = (VSlot) { img, rows, cols };
+				t->slots[s] = (VSlot) { img, rows, cols, false, 0 };
 				return s;
 			}
 		VImage *old;
@@ -1419,6 +1540,8 @@ kitty_parse (const char *s, const char *end, KittyCmd *k)
 			case 'C': k->C = n; break;
 			case 'S': k->S = n; break;
 			case 'O': k->O = n; break;
+			case 'U': k->U = n; break;
+			case 'p': k->p = n; break;
 			default: break;
 			}
 		}
@@ -1560,10 +1683,20 @@ kitty_place (VTerm *t, const KittyCmd *k, VImage *img)
 {
 	int cols = (int) MIN (k->c, MAX_CELLS), rows = (int) MIN (k->r, MAX_CELLS);
 	fit_cells (t, img->w, img->h, &cols, &rows);
+	if (k->U == 1)
+		for (int s = 0; s < NSLOTS; s++)
+			if (t->slots[s].img == img && t->slots[s].virtual && t->slots[s].id == k->p) {
+				t->slots[s].rows = rows;
+				t->slots[s].cols = cols;
+				return NULL;
+			}
 	int slot = new_slot (t, img, rows, cols);
 	if (slot < 0)
 		return "ENOSPC:too many pictures";
-	place_cells (t, slot, k->C != 1);
+	t->slots[slot].virtual = k->U == 1;
+	t->slots[slot].id = (uint32_t) k->p;
+	if (!t->slots[slot].virtual)
+		place_cells (t, slot, k->C != 1);
 	return NULL;
 }
 
@@ -1585,7 +1718,7 @@ kitty_delete (VTerm *t, const KittyCmd *k)
 		img = kitty_find (t, 0, k->I);
 		break;
 	case 'c':
-		if (c->attr.flags & VATTR_IMAGE)
+		if ((c->attr.flags & VATTR_IMAGE) && !(c->attr.flags & VATTR_PLACEHOLDER))
 			img = t->slots[SLOT (c->cp)].img;
 		break;
 	default:
@@ -1594,10 +1727,20 @@ kitty_delete (VTerm *t, const KittyCmd *k)
 	if (img == NULL && tolower ((unsigned char) d) != 'a')
 		return;
 	unshow (t, t->screen, (size_t) t->rows * (size_t) t->cols, img);
+	if (img != NULL && (tolower ((unsigned char) d) == 'i' || tolower ((unsigned char) d) == 'n'))
+		for (int s = 0; s < NSLOTS; s++)
+			if (t->slots[s].img == img && t->slots[s].virtual && (k->p == 0 || t->slots[s].id == k->p))
+				t->slots[s].img = NULL;
 	if (isupper ((unsigned char) d))
 		for (VImage *i = all_images; i != NULL; i = i->next)
-			if (i->owner == t && (img == NULL || i == img))
-				i->id = i->number = 0;
+			if (i->owner == t && (img == NULL || i == img)) {
+				bool virtual = false;
+				for (int s = 0; s < NSLOTS; s++)
+					if (t->slots[s].img == i && t->slots[s].virtual)
+						virtual = true;
+				if (!virtual)
+					i->id = i->number = 0;
+			}
 	collect (t, NULL);
 }
 
@@ -1630,8 +1773,13 @@ kitty_run (VTerm *t, const KittyCmd *k, const char *b64, size_t n, bool overflow
 			id = ++t->auto_id | 0x80000000u;
 		if (id != 0) {
 			VImage *old = kitty_find (t, id, 0);
-			if (old != NULL && old != img)
+			if (old != NULL && old != img) {
 				old->id = 0;
+				for (int s = 0; s < NSLOTS; s++)
+					if (t->slots[s].img == old && t->slots[s].virtual)
+						t->slots[s].img = NULL;
+				collect (t, img);
+			}
 			img->id = id;
 			img->number = (uint32_t) k->I;
 		}

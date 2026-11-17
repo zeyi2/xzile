@@ -406,17 +406,21 @@ enum {
 	VATTR_INVISIBLE = 32,
 	VATTR_STRIKE = 64,
 	VATTR_IMAGE = 128,	/* Part of a picture: see vterm_image_cell. */
+	VATTR_PLACEHOLDER = 256, /* Kitty Unicode placeholder, also VATTR_IMAGE. */
 };
 
 typedef struct {
 	int32_t fg, bg;		/* Palette index, VCOLOR_RGB value, or VCOLOR_DEFAULT. */
 	uint16_t flags;
+	int32_t underline;	/* Kitty virtual placement id, encoded as a colour. */
 } VAttr;
 
 typedef struct {
 	uint32_t cp;		/* Code point; 0 for the right half of a wide char. */
 	uint8_t width;		/* 1, 2 for a wide char, 0 for its right half. */
 	VAttr attr;
+	uint16_t image_row, image_col;
+	uint8_t image_high, image_marks; /* Placeholder's ID high byte and diacritic count. */
 } VCell;
 
 /* Called to send replies (e.g. cursor position reports) to the program. */
