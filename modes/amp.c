@@ -24,9 +24,10 @@
    knows whenever they change; snapshots and the list are merged by
    thread ID. The snapshot's schema is experimental: a line that is not
    one is ignored, and a thread missing from the last one is shown as
-   unknown. The list has no project, only the tree a thread was started
-   in, so the project names snapshots give are remembered, for the
-   thread and for the other threads of its tree.
+   unknown. Background exports supply project IDs, resolved through
+   `amp projects list --json'; `amp threads search parent:ID --json'
+   supplies children. A working directory is never a project identity:
+   unrelated orbs commonly have exactly the same directory.
 
    Conversations with Puck, Amp's cross-project assistant, are shown in
    a Puck section above Spaces; the other threads are shown in a space
@@ -87,8 +88,10 @@ typedef struct {
 	char *space;		/* The name of its space. */
 	enum Status status;
 	bool open, puck;	/* It has a terminal running Amp; it is Puck. */
+	bool children;
 	int number;		/* The digit that opens it, 1 to 9; or 0. */
 	size_t line;
+	size_t fold_col;
 	size_t status_col, status_len, age_col, age_len, title_col, title_len, number_col;
 } Row;
 
@@ -147,8 +150,14 @@ struct Amp {
 	Live *live;
 	size_t nlive;
 	Map *live_ids;		/* Index + 1 in `live', by ID. */
-	Map *projects;		/* Names snapshots gave, by thread ID, */
-	Map *tree_projects;	/* and by tree; owned. */
+	Map *projects;		/* Names snapshots gave, by thread ID. */
+	Map *project_names, *project_ids, *parents;
+	Map *metadata_done, *folded_threads;
+	Process *metadata_proc;
+	StrBuf metadata_out;
+	char *metadata_id;
+	int metadata_stage;      /* 0: projects, 1: export, 2: children. */
+	bool projects_loaded, metadata_failed;
 
 	bool show_archived;	/* Archived threads are shown. */
 	bool unarchived_known;	/* A list without --include-archived has come. */
@@ -168,6 +177,8 @@ struct Amp {
 static Amp *tasks;
 static Binding *amp_map;
 static Map *thread_archived;	/* 1 if archived, 2 if unarchived, by ID. */
+/* Where each thread runs, as exports say; shared with f and v. */
+static Map *executors;
 
 /* truncate-lines, set in the buffer alone: set_variable would set it
    in every buffer. */
@@ -670,18 +681,6 @@ read_snapshot (Amp *a, const char *s, size_t len)
 	return true;
 }
 
-/* Remember the project of each tree a snapshot named a project for. */
-static void
-learn_tree_projects (Amp *a)
-{
-	for (size_t i = 0; i < a->nlisted; i++) {
-		const Listed *l = &a->listed[i];
-		const char *project = map_get (a->projects, l->id);
-		if (l->tree != NULL && project != NULL && !l->puck)
-			remember (a->tree_projects, l->tree, project);
-	}
-}
-
 static bool
 thread_is_puck (const Amp *a, const char *id, const Listed *l, const Live *lv)
 {
@@ -703,21 +702,20 @@ thread_is_archived (const Amp *a, const char *id, const Listed *l, const Live *l
 		(a != NULL && map_get (a->archived_ids, id) != NULL);
 }
 
-/* The project of a thread: Puck for Puck threads, else as `amp top'
-   names it, for the thread or others of its tree, or else the last part
-   of its tree. */
+/* Resolve only this thread's identity, never another thread's path. */
 static const char *
 project_of (const Amp *a, const char *id, const Listed *l, const Live *lv)
 {
 	if (thread_is_puck (a, id, l, lv))
 		return PUCK_SPACE;
+	const char *pid = map_get (a->project_ids, id);
+	if (pid != NULL) {
+		const char *name = map_get (a->project_names, pid);
+		return name != NULL ? name : *pid != '\0' ? pid : "";
+	}
 	if (lv != NULL && lv->project != NULL && *lv->project != '\0')
 		return lv->project;
 	const char *p = map_get (a->projects, id);
-	if (p == NULL && l != NULL && l->tree != NULL)
-		p = map_get (a->tree_projects, l->tree);
-	if (p == NULL && l != NULL)
-		p = l->tree_name;
 	return p != NULL ? p : "";
 }
 
@@ -757,6 +755,8 @@ typedef struct {
 	bool timed, archived, puck;
 	int64_t when;
 	size_t order;
+	size_t parent, depth;
+	bool children, hidden, last_child;
 } View;
 
 static void
@@ -829,8 +829,71 @@ all_views (const Amp *a, size_t *n)
 	for (size_t i = 0; i < k; i++)
 		v[i].order = i;
 	qsort (v, k, sizeof *v, view_newer);
+	/* Parents absent from this page (or hidden by archive filtering) leave
+	   their children visible as roots. Never nest across projects. */
+	for (size_t i = 0; i < k; i++) {
+		v[i].parent = k;
+		v[i].depth = 0;
+		v[i].children = v[i].hidden = false;
+		const char *parent = map_get (a->parents, v[i].id);
+		for (size_t j = 0; parent != NULL && j < k; j++)
+			if (i != j && strcmp (parent, v[j].id) == 0 &&
+			    strcmp (v[i].project, v[j].project) == 0)
+				v[i].parent = j;
+	}
+	/* Break malformed cycles before walking the forest. */
+	for (size_t i = 0; i < k; i++) {
+		size_t p = i, steps = 0;
+		while (p < k && steps++ < k)
+			p = v[p].parent;
+		if (p < k)
+			v[i].parent = k;
+	}
+	for (size_t i = 0; i < k; i++) {
+		v[i].last_child = true;
+		for (size_t j = i + 1; j < k; j++)
+			if (v[j].parent == v[i].parent)
+				v[i].last_child = false;
+		if (v[i].parent < k)
+			v[v[i].parent].children = true;
+		for (size_t p = v[i].parent; p < k; p = v[p].parent) {
+			v[i].depth++;
+			v[i].hidden |= map_get (a->folded_threads, v[p].id) != NULL;
+		}
+	}
+	/* Preorder, retaining the newest-first order among siblings. */
+	View *ordered = xmalloc ((k + 1) * sizeof *ordered);
+	size_t out = 0, current = k;
+	for (size_t root = 0; root < k; root++) {
+		if (v[root].parent != k)
+			continue;
+		current = root;
+		while (current < k) {
+			ordered[out++] = v[current];
+			size_t child = 0;
+			while (child < k && v[child].parent != current)
+				child++;
+			if (child < k) {
+				current = child;
+				continue;
+			}
+			while (current != root) {
+				size_t next = current + 1;
+				while (next < k && v[next].parent != v[current].parent)
+					next++;
+				if (next < k) {
+					current = next;
+					break;
+				}
+				current = v[current].parent;
+			}
+			if (current == root)
+				break;
+		}
+	}
+	free (v);
 	*n = k;
-	return v;
+	return ordered;
 }
 
 
@@ -845,7 +908,9 @@ live_state (const Amp *a)
 				  a->top_error != NULL ? a->top_error : "amp top is not running");
 	if (!a->top_seen)
 		return xstrdup ("connecting...");
-	return xstrdup (a->reconnecting ? "reconnecting..." : "live");
+	return xasprintf ("%s%s", a->reconnecting ? "reconnecting..." : "live",
+			  a->metadata_proc != NULL ? "; loading thread details..." :
+			  a->metadata_failed ? "; thread details unavailable (g retries)" : "");
 }
 
 /* Spaces by name, the threads of no project last. */
@@ -909,7 +974,7 @@ add_space (Amp *a, Layout *L, StrBuf *sb, const char *name, bool is_puck, size_t
 		return;
 
 	for (size_t i = 0; i < n; i++) {
-		if (v[i].puck != is_puck || (!is_puck && strcmp (v[i].project, sp->name) != 0))
+		if (v[i].hidden || v[i].puck != is_puck || (!is_puck && strcmp (v[i].project, sp->name) != 0))
 			continue;
 		Row *r = &L->rows[L->nrows];
 		r->line = L->nlines;
@@ -924,6 +989,7 @@ add_space (Amp *a, Layout *L, StrBuf *sb, const char *name, bool is_puck, size_t
 		r->space = xstrdup (sp->name);
 		r->status = v[i].st;
 		r->puck = v[i].puck;
+		r->children = v[i].children;
 		r->open = term != NULL && shell_process_alive (term);
 		r->number = *number < 9 ? ++(*number) : 0;
 		sb_add (sb, r->open ? ">   " : "    ");
@@ -935,9 +1001,18 @@ add_space (Amp *a, Layout *L, StrBuf *sb, const char *name, bool is_puck, size_t
 		r->age_len = strlen (ages[i]);
 		add_cut (sb, ages[i], aw, true);
 		sb_add (sb, "  ");
+		size_t indent = MIN (v[i].depth * 2, width / 4);
+		for (size_t d = 0; d < indent; d++)
+			sb_addc (sb, ' ');
+		r->fold_col = sb->len - lo;
+		if (v[i].children)
+			sb_add (sb, map_get (a->folded_threads, v[i].id) != NULL ? "▸ " : "▾ ");
+		else if (v[i].depth != 0)
+			sb_add (sb, v[i].last_child ? "└─ " : "├─ ");
+		size_t prefix = indent + (v[i].children ? 2 : v[i].depth != 0 ? 3 : 0);
 		r->title_col = sb->len - lo;
 		/* The title is cut so that the number stays in sight. */
-		size_t used = 4 + sw + 2 + aw + 2 + (r->number != 0 ? 3 : 0);
+		size_t used = 4 + sw + 2 + aw + 2 + prefix + (r->number != 0 ? 3 : 0);
 		size_t room = MAX (width > used ? width - used : 0, (size_t) MIN_TITLE);
 		size_t tw = add_title (sb, v[i].title, room);
 		r->title_len = sb->len - lo - r->title_col;
@@ -957,7 +1032,6 @@ add_space (Amp *a, Layout *L, StrBuf *sb, const char *name, bool is_puck, size_t
 static void
 make_layout (Amp *a, Layout *L)
 {
-	learn_tree_projects (a);
 	size_t nall, width = a->width;
 	View *all = all_views (a, &nall);
 	View *v = xmalloc ((nall + 1) * sizeof *v);
@@ -1370,6 +1444,127 @@ static const Mode amp_mode = { "Amp", amp_scan_line, NULL, NULL, 0 };
 
 /* Running amp. */
 
+static void start_metadata (Amp *a);
+
+static void
+metadata_output (Process *p, const char *data, size_t len, void *owner)
+{
+	Amp *a = owner;
+	if (a->metadata_out.len + len <= MAX_OUTPUT)
+		sb_addn (&a->metadata_out, data, len);
+}
+
+static void
+metadata_exit (Process *p, int status, void *owner)
+{
+	Amp *a = owner;
+	a->metadata_proc = NULL;
+	process_free (p);
+	bool object = a->metadata_stage == 1;
+	Json *j = WIFEXITED (status) && WEXITSTATUS (status) == 0
+		? amp_parse_output (a->metadata_out.s != NULL ? a->metadata_out.s : "",
+				    a->metadata_out.len, object ? '{' : '[', object ? '}' : ']') : NULL;
+	if (j == NULL || j->type != (object ? JSON_OBJECT : JSON_ARRAY))
+		a->metadata_failed = true;
+	if (a->metadata_stage == 0) {
+		a->projects_loaded = true;
+		if (j != NULL && j->type == JSON_ARRAY)
+			for (size_t i = 0; i < j->n; i++) {
+				const char *id = json_field (j->items[i], "id");
+				char *name = clean_dup (json_field (j->items[i], "name"));
+				if (id != NULL && name != NULL) {
+					bool duplicate = false;
+					for (size_t k = 0; k < j->n; k++)
+						duplicate |= k != i && str_eq (json_field (j->items[k], "name"), name);
+					const char *ns = json_field (j->items[i], "namespace");
+					char *label = duplicate && ns != NULL ? xasprintf ("%s/%s", ns, name) : xstrdup (name);
+					remember (a->project_names, id, label);
+					free (label);
+				}
+				free (name);
+			}
+	} else if (a->metadata_stage == 1) {
+		const Json *meta = json_get (j, "meta");
+		const char *type = json_field (meta, "executorType");
+		if (type != NULL) {
+			if (executors == NULL)
+				executors = map_new ();
+			remember (executors, a->metadata_id, type);
+		}
+		const Json *pid = json_get (meta, "projectID");
+		if (pid != NULL) {
+			const char *id = json_string (pid);
+			remember (a->project_ids, a->metadata_id, id != NULL ? id : "");
+		}
+		a->metadata_stage = 2;
+	} else {
+		if (j != NULL && j->type == JSON_ARRAY) {
+			/* Replace this parent's edges, including children removed since g. */
+			MapIter it;
+			const char *child;
+			void *parent;
+			StrVec old = { NULL, 0, 0 };
+			map_iter_init (&it);
+			while (map_iter_next (a->parents, &it, &child, &parent))
+				if (strcmp (parent, a->metadata_id) == 0)
+					sv_push (&old, child);
+			for (size_t i = 0; i < old.n; i++) {
+				free (map_get (a->parents, old.v[i]));
+				map_remove (a->parents, old.v[i]);
+			}
+			sv_clear (&old);
+			for (size_t i = 0; i < j->n; i++) {
+				const char *id = json_field (j->items[i], "id");
+				if (valid_id (id) && strcmp (id, a->metadata_id) != 0)
+					remember (a->parents, id, a->metadata_id);
+			}
+		}
+		map_set (a->metadata_done, a->metadata_id, (void *) 1);
+		free (a->metadata_id);
+		a->metadata_id = NULL;
+	}
+	json_free (j);
+	sb_free (&a->metadata_out);
+	start_metadata (a);
+	render (a);
+}
+
+/* One read-only CLI request at a time; never block editor input. */
+static void
+start_metadata (Amp *a)
+{
+	if (a->metadata_proc != NULL)
+		return;
+	if (!a->projects_loaded)
+		a->metadata_stage = 0;
+	else if (a->metadata_id == NULL) {
+		for (size_t i = 0; i < a->nlisted; i++)
+			if (map_get (a->metadata_done, a->listed[i].id) == NULL) {
+				a->metadata_id = xstrdup (a->listed[i].id);
+				break;
+			}
+		for (size_t i = 0; a->metadata_id == NULL && i < a->nlive; i++)
+			if (map_get (a->metadata_done, a->live[i].id) == NULL)
+				a->metadata_id = xstrdup (a->live[i].id);
+		if (a->metadata_id == NULL)
+			return;
+		a->metadata_stage = 1;
+	}
+	char *amp = find_amp ();
+	if (amp == NULL)
+		return;
+	char *query = a->metadata_id != NULL ? xasprintf ("parent:%s", a->metadata_id) : NULL;
+	const char *projects[] = { amp, "projects", "list", "--json", NULL };
+	const char *export[] = { amp, "threads", "export", a->metadata_id, NULL };
+	const char *children[] = { amp, "threads", "search", query, "--json", "--limit", "500", NULL };
+	a->metadata_proc = process_start (a->metadata_stage == 0 ? projects : a->metadata_stage == 1 ? export : children,
+		NULL, a->bp->dir, false, 0, 0, NULL, metadata_output, metadata_exit, a);
+	if (a->metadata_proc != NULL)
+		process_set_background (a->metadata_proc);
+	free (query);
+	free (amp);
+}
+
 static void
 list_output (Process *p, const char *data, size_t len, void *owner)
 {
@@ -1405,6 +1600,7 @@ list_exit (Process *p, int status, void *owner)
 	}
 	sb_free (&a->list_out);
 	sb_init (&a->list_out);
+	start_metadata (a);
 	render (a);
 }
 
@@ -1457,6 +1653,15 @@ start_list (Amp *a, size_t offset, size_t limit)
 static void
 relist (Amp *a)
 {
+	process_free (a->metadata_proc);
+	a->metadata_proc = NULL;
+	sb_free (&a->metadata_out);
+	free (a->metadata_id);
+	a->metadata_id = NULL;
+	a->projects_loaded = false;
+	a->metadata_failed = false;
+	map_free (a->metadata_done, NULL);
+	a->metadata_done = map_new ();
 	size_t pages = MAX ((a->nlisted + PAGE - 1) / PAGE, (size_t) 1);
 	start_list (a, 0, pages * PAGE);
 }
@@ -1503,8 +1708,11 @@ top_output (Process *p, const char *data, size_t len, void *owner)
 		sb_init (&a->top_line);
 		i += n + 1;
 	}
-	if (any)
+	if (any) {
+		if (a->listed_once)
+			start_metadata (a);
 		render (a);
+	}
 }
 
 static void
@@ -1569,6 +1777,9 @@ amp_free (Buffer *bp)
 		return;
 	process_free (a->list_proc);
 	process_free (a->top_proc);
+	process_free (a->metadata_proc);
+	sb_free (&a->metadata_out);
+	free (a->metadata_id);
 	sb_free (&a->list_out);
 	sb_free (&a->top_line);
 	listed_clear (a->listed, a->nlisted);
@@ -1580,7 +1791,11 @@ amp_free (Buffer *bp)
 	live_clear (a);
 	map_free (a->live_ids, NULL);
 	map_free (a->projects, free);
-	map_free (a->tree_projects, free);
+	map_free (a->project_names, free);
+	map_free (a->project_ids, free);
+	map_free (a->parents, free);
+	map_free (a->metadata_done, NULL);
+	map_free (a->folded_threads, NULL);
 	layout_free (&a->shown);
 	free (a->list_error);
 	free (a->top_noise);
@@ -1749,21 +1964,9 @@ amp_project_dir (const char *name)
 {
 	if (tasks == NULL || name == NULL || *name == '\0')
 		return NULL;
-	learn_tree_projects (tasks);
-	MapIter it;
-	const char *tree;
-	void *project;
-	map_iter_init (&it);
-	while (map_iter_next (tasks->tree_projects, &it, &tree, &project))
-		if (strcasecmp (project, name) == 0) {
-			char *dir = tree_dir (tree);
-			if (dir != NULL)
-				return dir;
-		}
-	/* Threads that amp top has not named a project for, in a tree of
-	   the project's name. */
 	for (size_t i = 0; i < tasks->nlisted; i++)
-		if (strcasecmp (tasks->listed[i].tree_name, name) == 0) {
+		if (strcasecmp (project_of (tasks, tasks->listed[i].id, &tasks->listed[i],
+					   live_get (tasks, tasks->listed[i].id)), name) == 0) {
 			char *dir = tree_dir (tasks->listed[i].tree);
 			if (dir != NULL)
 				return dir;
@@ -1776,7 +1979,6 @@ amp_project_recent (const char *name)
 {
 	if (tasks == NULL || name == NULL || *name == '\0')
 		return 0;
-	learn_tree_projects (tasks);
 	const char *slash = strrchr (name, '/');
 	const char *short_name = slash != NULL ? slash + 1 : name;
 	size_t n;
@@ -1784,8 +1986,8 @@ amp_project_recent (const char *name)
 	int64_t best = 0;
 	for (size_t i = 0; i < n; i++)
 		if (strcasecmp (v[i].project, name) == 0 || strcasecmp (v[i].project, short_name) == 0) {
-			best = v[i].timed && v[i].when > 0 ? v[i].when : (int64_t) (n - i);
-			break;
+			int64_t when = v[i].timed && v[i].when > 0 ? v[i].when : (int64_t) (n - i);
+			best = MAX (best, when);
 		}
 	free (v);
 	return best;
@@ -1859,6 +2061,12 @@ toggle_at_point (Amp *a)
 				else
 					map_remove (a->folded, L->spaces[i].name);
 			}
+	} else if (ln->kind == LINE_THREAD && L->rows[ln->index].children) {
+		const char *id = L->rows[ln->index].id;
+		if (map_get (a->folded_threads, id) != NULL)
+			map_remove (a->folded_threads, id);
+		else
+			map_set (a->folded_threads, id, (void *) 1);
 	} else if (ln->kind == LINE_SPACE && L->spaces[ln->index].folded)
 		map_remove (a->folded, L->spaces[ln->index].name);
 	else
@@ -1918,6 +2126,12 @@ amp_link_at (Buffer *bp, size_t lo, size_t i, LinkSpan *span, char **target, enu
 		return true;
 	}
 	const Row *r = ln != NULL && ln->kind == LINE_THREAD ? &L->rows[ln->index] : NULL;
+	if (r != NULL && r->children && i >= r->fold_col && i < r->title_col) {
+		*span = (LinkSpan) { r->fold_col, r->title_col - 1 };
+		*target = xstrdup ("Fold or unfold child threads");
+		*kind = LINK_FOLD;
+		return true;
+	}
 	if (r == NULL || r->title_len == 0 || i < r->title_col || i >= r->title_col + r->title_len)
 		return false;
 	*span = (LinkSpan) { r->title_col, r->title_col + r->title_len };
@@ -1941,6 +2155,8 @@ amp_follow_link (size_t o)
 		/* The dial reads the keyboard and mouse itself, once the click
 		   is done with. */
 		run_command_after_click ("amp-new-thread");
+	else if (kind == LINK_FOLD)
+		toggle_at_point (bp->amp);
 	else
 		open_at_point (true);
 	return true;
@@ -2017,7 +2233,11 @@ F_amp_tasks (long uniarg, Args *args)
 	a->puck_ids = map_new ();
 	a->live_ids = map_new ();
 	a->projects = map_new ();
-	a->tree_projects = map_new ();
+	a->project_names = map_new ();
+	a->project_ids = map_new ();
+	a->parents = map_new ();
+	a->metadata_done = map_new ();
+	a->folded_threads = map_new ();
 	a->folded = map_new ();
 	Buffer *bp = buffer_new (NULL);
 	bp->name = buffer_unique_name ("*Amp Tasks*");
@@ -2437,11 +2657,6 @@ F_amp_tasks_copy_id (long uniarg, Args *args)
 	return true;
 }
 
-/* Where the threads run, by ID: "sandbox" for an Orb, as `amp threads
-   export' says. The list does not say, and a thread stays where it was
-   started. */
-static Map *executors;
-
 /* Whether the thread `id' runs in an Orb, in `*orb'; false, having said
    why, if Amp cannot tell. */
 static bool
@@ -2562,8 +2777,8 @@ amp_mode_init (void)
 		       "List your Amp threads in their spaces, with their live status, to open\n"
 		       "each in its Amp TUI.\n"
 		       "Puck conversations are shown first under Puck; a space holds the\n"
-		       "threads of one project, as `amp top' names it (or else the directory\n"
-		       "the thread was started in), newest first. The threads are those\n"
+		       "threads of one project, resolved by project ID, newest first with\n"
+		       "children nested under their parent. The threads are those\n"
 		       "`amp threads list' gives; their status (working, idle, offline,\n"
 		       "archived, or unknown if `amp top' does not report the thread) comes\n"
 		       "from one `amp top', kept running while the list is, and the list\n"
@@ -2575,7 +2790,8 @@ amp_mode_init (void)
 		       "back. C-o shows the thread without leaving the list. The digits 1\n"
 		       "to 9 open the threads numbered so at the right, `P' opens Puck, and\n"
 		       "`N' starts a new thread, with amp-new-thread.\n"
-		       "TAB, or RET on a space, folds or unfolds the space; on the Spaces\n"
+		       "TAB folds a parent's children, or a leaf's space. RET on a space\n"
+		       "folds or unfolds it; TAB on the Spaces\n"
 		       "line, every space. `a' archives or unarchives the thread at point (or\n"
 		       "the thread of the current terminal buffer), `u' unarchives it, and `A'\n"
 		       "toggles showing archived threads in the list. `/' shows the threads\n"
@@ -2593,7 +2809,7 @@ amp_mode_init (void)
 		       "Show the Amp thread on this line in its TUI, in another window,\n"
 		       "staying in the list.");
 	lisp_func_new ("amp-tasks-toggle", F_amp_tasks_toggle, true,
-		       "Fold the space of the thread on this line, or fold or unfold the\n"
+		       "Fold or unfold a parent's children, fold a leaf's space, or toggle the\n"
 		       "space on it. On the Spaces line, fold every space, or unfold them\n"
 		       "all if they are folded.");
 	lisp_func_new ("amp-tasks-archive", F_amp_tasks_archive, true,

@@ -328,7 +328,7 @@ list to see which are working.
 | `C-o` | `amp-tasks-display` | open the thread, staying in the list |
 | `1` ... `9` | `amp-tasks-open-number` | open the thread numbered so at the right |
 | `P` | `amp-tasks-puck` | open the newest Puck thread in its TUI, or start Puck with `amp -m puck` |
-| `TAB` `SPC` `c` | `amp-tasks-toggle` | fold or unfold the space (on a thread, fold its space; on the Spaces line, fold every space, or unfold them all) |
+| `TAB` `SPC` `c` | `amp-tasks-toggle` | fold or unfold a parent thread's children; on a leaf, fold its space; on a space, toggle it; on the Spaces line, toggle all spaces |
 | `a` | `amp-tasks-archive` | archive the thread at point (or of the current Amp terminal buffer), or unarchive it if archived |
 | `u` | `amp-tasks-unarchive` | unarchive the thread at point (or of the current Amp terminal buffer) |
 | `A` | `amp-tasks-archived` | toggle showing archived threads in the list |
@@ -349,8 +349,12 @@ numbers follow what is shown as spaces are folded. A folded space
 changes and when it is listed again. In a window too narrow for a
 title, the title is cut short with `…` so that the number stays in
 sight; the list is laid out again as its window's width changes. The
-threads of no project, as `amp top` and the list say, are under
-`No project`, last.
+threads with no known project are under `No project`, last. Children
+are indented beneath their parent, with siblings newest first. `TAB`
+on a parent (or clicking its arrow) folds its descendants without
+folding the project; this state survives refreshes. A child whose
+parent is not loaded, or is hidden by the archive filter, stays visible
+at the top level.
 
 A click on a title opens the thread too. The thread opens in a terminal
 buffer, `*amp: TITLE*`, running `amp threads continue ID` on a
@@ -380,18 +384,17 @@ time, and their status and project names from one `amp top
 lives, whose snapshots are merged into it by thread ID as they come.
 Point stays on its thread as the list changes, or goes to its space if
 the space is folded. A thread `amp top` does not report is shown as
-`unknown`. The list has no project, only the directory a thread was
-started in, so a thread `amp top` does not report takes the project it
-gave for another thread started in the same directory, or else the
-directory's name. If `amp top` stops, the header says why, and `g`
+`unknown`. Project IDs from `amp threads export ID` are resolved with
+`amp projects list --json`; direct children come from `amp threads
+search parent:ID --json`. These read-only requests run sequentially
+in the background, so the initial list fills in progressively. They
+are cached while the buffer lives; `g` fetches them again. The header
+shows when details are loading or a request failed. A shared working
+directory never implies a shared project (orbs commonly use the same
+path). If `amp top` stops, the header says why, and `g`
 starts it again.
 
-The Amp app shows more than these commands give: under each title, a
-line of what the thread did last, and the threads a thread handed off
-to, nested under it. Neither `amp threads list --json` nor `amp top
---stream-jsonl` gives these; only `amp threads export`, a thread at a
-time, has the last message, and no field the CLI prints links a thread
-to the one it came from, so the list shows neither.
+The list does not yet show the Amp app's per-thread summary line.
 
 `amp top --stream-jsonl` is experimental: a line that is not a
 snapshot is ignored.

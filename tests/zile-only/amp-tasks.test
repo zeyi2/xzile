@@ -74,11 +74,15 @@ case "$1 $2" in
 		case $i in
 		0) t='{"id":"T-aaa1","title":"Fix the parser","updated":"2026-01-01T00:00:00.000Z","tree":"'$a'","messageCount":3}' ;;
 		1) t='{"id":"T-aaa2","title":"Write the docs","updated":"2026-01-01T00:00:00.000Z","tree":"'$a'","messageCount":3}' ;;
-		2) t='{"id":"T-bbb1","title":"Ship it","updated":"2025-12-01T00:00:00.000Z","tree":"file:///nowhere/beta","messageCount":3}' ;;
+		2) t='{"id":"T-bbb1","title":"Ship it","updated":"2025-12-01T00:00:00.000Z","tree":"'$a'","messageCount":3}' ;;
 		3) t='{"id":"T-ccc1","title":"Old thing","updated":"2025-11-01T00:00:00.000Z","tree":"file:///nowhere/gamma","messageCount":3}' ;;
 		4) t='{"id":"T-ddd1","title":"No tree, and a title too long for a narrow window","updated":"2025-10-01T00:00:00.000Z","messageCount":1}' ;;
 		*) t='{"id":"T-p'$i'","title":"Page thread '$i'","updated":"2025-01-01T00:00:00.000Z","tree":"file:///nowhere/old","messageCount":1}' ;;
 		esac
+		if [ "$i" -eq 1 ] && [ -f "$FAKE_AMP_DIR/hierarchy" ]; then
+			# A child newer than all roots must still appear below its parent.
+			t=$(printf '%s' "$t" | sed 's/2026-01-01/2026-02-01/')
+		fi
 		printf '%s%s' "$sep" "$t"
 		sep=,
 		i=$((i + 1))
@@ -122,7 +126,27 @@ case "$1 $2" in
 	;;
 "projects list")
 	echo "projects list $3" >> "$log"
-	echo '[{"id":"p1","name":"alpha","namespace":"zeyi2","description":"The alpha project","archived":false},{"id":"p2","name":"beta","namespace":"zeyi2","archived":true}]'
+	echo '[{"id":"p1","name":"Alpha","namespace":"zeyi2","description":"The alpha project","archived":false},{"id":"p2","name":"beta","namespace":"zeyi2","archived":true},{"id":"p3","name":"old","namespace":"zeyi2","archived":true}]'
+	;;
+"threads export")
+	case $3 in
+	T-aaa*|T-arch1) echo '{"meta":{"projectID":"p1"}}' ;;
+	T-p[0-9]*) echo '{"meta":{"projectID":"p3"}}' ;;
+	*) echo '{"meta":{}}' ;;
+	esac
+	;;
+"threads search")
+	# The real CLI rejects a search limit greater than 500.
+	[ "$5" = --limit ] && [ "$6" -le 500 ] || exit 2
+	if [ -f "$FAKE_AMP_DIR/hierarchy" ]; then
+		case $3 in
+		parent:T-aaa1) echo '[{"id":"T-aaa2"}]' ;;
+		parent:T-aaa2) echo '[{"id":"T-arch1"}]' ;;
+		*) echo '[]' ;;
+		esac
+	else
+		echo '[]'
+	fi
 	;;
 "projects status")
 	if [ "$(pwd)" = "$FAKE_AMP_DIR/alpha" ]; then
@@ -234,8 +258,8 @@ T unknown No tree, and a title too long for a narrow window 6"
 # the threads of no project last, each with its count; the threads of
 # a space are newest first, and the first nine are numbered. Each has
 # its live status and project from amp top, merged by ID: unknown for
-# those top does not report, the project of a listed thread top does
-# not report learned from others of its tree.
+# those top does not report. Project IDs come from thread exports,
+# not from other threads sharing their working directory.
 edit "(amp-tasks)
 (sit-for 1.5)
 $(dump)"
@@ -245,6 +269,7 @@ sed -n 2p "$work/out" | grep -q '^  RET opens, N new thread, TAB folds, / filter
 	fail "step 1: hint: $(cat "$work/out")"
 [ "$(listing 1)" = "$all" ] || fail "step 1: $(cat "$work/out")"
 [ "$(LC_ALL=C sort "$work/log")" = "list threads list --json --limit 100
+projects list --json
 top" ] || fail "step 1: amp was run as: $(cat "$work/log")"
 
 # 2. RET opens a thread's Amp on a pseudo-terminal, in the directory it
@@ -580,8 +605,8 @@ edit "(amp-tasks)
 (list-buffers)
 (switch-to-buffer \"*Buffer List*\")
 $(dump)"
-[ "$(grep -E '^(tui|orb|More|continue)' "$work/log" | sed 's/^\(continue [^ ]* [^ ]*\) .*/\1/' | tr '\n' '|')" = "tui --mode anthropic/claude-fable-5-1 tty=yes dir=$work|tui --mode anthropic/claude-fable-5-1 tty=yes dir=$work/alpha|orb --execute=Fix the tests|More details --orb-execute --project zeyi2/alpha --orb-size a1.small --mode anthropic/claude-fable-5-2 --no-archive-after-execute dir=$work/alpha|continue T-orb1 tty=yes|" ] || fail "step 14: amp was run as: $(cat "$work/log")"
-[ "$(grep -c '^snapshots zeyi2/alpha$' "$work/log")" -eq 1 ] || fail "step 14: snapshots: $(cat "$work/log")"
+[ "$(grep -E '^(tui|orb|More|continue)' "$work/log" | sed 's/^\(continue [^ ]* [^ ]*\) .*/\1/' | tr '\n' '|')" = "tui --mode anthropic/claude-fable-5-1 tty=yes dir=$work|tui --mode anthropic/claude-fable-5-1 tty=yes dir=$work/alpha|orb --execute=Fix the tests|More details --orb-execute --project zeyi2/Alpha --orb-size a1.small --mode anthropic/claude-fable-5-2 --no-archive-after-execute dir=$work/alpha|continue T-orb1 tty=yes|" ] || fail "step 14: amp was run as: $(cat "$work/log")"
+[ "$(grep -c '^snapshots zeyi2/Alpha$' "$work/log")" -eq 1 ] || fail "step 14: snapshots: $(cat "$work/log")"
 grep -q '\*amp: Fix the tests\*' "$work/out" || fail "step 14: not opened: $(cat "$work/out")"
 
 # 15. The detents are amp-mode-dial's; in a project's directory, the
@@ -595,4 +620,37 @@ edit "(setq amp-mode-dial \"Quick=rush; Deep=deep=Think hard\")
 edit "(setq amp-mode-dial \"Bad=\")
 (amp-new-thread)"
 [ -z "$(grep -E '^(tui|orb)' "$work/log")" ] || fail "step 15: amp was run with a bad dial: $(cat "$work/log")"
+
+# 16. Children stay with their parent, can be folded independently,
+# and remain folded after refreshing. Nested archived children are
+# visible only with A. Opening a child still uses its own ID.
+touch "$work/hierarchy"
+edit "(amp-tasks)
+(sit-for 2)
+$(dump)
+(goto-line 7)
+(amp-tasks-toggle)
+$(dump)
+(execute-kbd-macro \"g\")
+(sit-for 2)
+$(dump)
+(goto-line 7)
+(amp-tasks-toggle)
+(execute-kbd-macro \"A\")
+(sit-for 2)
+$(dump)
+(goto-line 8)
+(amp-tasks-open)
+(sit-for 0.5)
+(other-window 1)"
+rm "$work/hierarchy"
+listing 1 | grep -q '^T working ▾ Fix the parser 2$' || fail "step 16: parent: $(cat "$work/out")"
+listing 1 | grep -q '^T unknown └─ Write the docs 3$' || fail "step 16: child: $(cat "$work/out")"
+for n in 2 3; do
+	listing "$n" | grep -q '^T working ▸ Fix the parser 2$' || fail "step 16: folded parent"
+	listing "$n" | grep -q 'Write the docs' && fail "step 16: folded child visible"
+done
+listing 4 | grep -q '^T unknown ▾ Write the docs 3$' || fail "step 16: nested parent"
+listing 4 | grep -q '^T archived └─ Legacy migration 4$' || fail "step 16: nested child"
+grep -q '^continue T-aaa2 tty=yes' "$work/log" || fail "step 16: wrong child opened"
 exit 0

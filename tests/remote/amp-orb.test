@@ -80,6 +80,9 @@ case "\$1 \$2" in
 	echo '{"updatedAt":"2026-01-02T00:00:00.000Z","threads":[],"reconnecting":false}'
 	exec sleep 600
 	;;
+"projects list"|"threads search")
+	echo '[]'
+	;;
 "threads export")
 	echo "export \$3" >> "\$log"
 	case \$3 in
