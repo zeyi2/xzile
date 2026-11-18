@@ -214,8 +214,10 @@ amp_orb_args (StrVec *args, const char *mode, const char *project, int size, con
 	sv_push (args, execute);
 	free (execute);
 	sv_push (args, "--orb-execute");
-	sv_push (args, "--project");
-	sv_push (args, project);
+	if (project != NULL && *project != '\0') {
+		sv_push (args, "--project");
+		sv_push (args, project);
+	}
 	if (size >= 0 && size < AMP_ORB_SIZES) {
 		char *s = xasprintf ("a1.%s", amp_orb_sizes[size]);
 		sv_push (args, "--orb-size");

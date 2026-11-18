@@ -82,11 +82,11 @@ enum Focus { F_DIAL, F_PROJECT, F_WHERE, F_SIZE, F_MESSAGE, F_COUNT };
 enum Result { R_CANCEL, R_LOCAL, R_OPEN, R_DETACHED };
 
 typedef struct {
-	char *path;		/* namespace/name, for --project; NULL for the
-				   directory the dial was opened in alone. */
+	char *path;		/* namespace/name, for --project; NULL for
+				   no project. */
 	char *about;		/* Its description, or NULL. */
 	char *dir;		/* Where Amp runs for it here, or NULL. */
-	int rank;		/* Priority tier: matched, recent, tasks, other. */
+	int rank;		/* Priority tier: none, matched, recent, tasks, other. */
 	int64_t recent;		/* Recency within its tier. */
 } Project;
 
@@ -340,9 +340,13 @@ launch_exit (Process *p, int status, void *owner)
 		return;
 	/* No dial waits for it: a thread is not opened from here, between
 	   two keys of whatever is being typed. */
-	if (l->ok)
-		minibuf_write ("The thread %s has started in an orb for %s; amp-tasks lists it", l->id, l->project);
-	else
+	if (l->ok) {
+		if (l->project != NULL)
+			minibuf_write ("The thread %s has started in an orb for %s; amp-tasks lists it",
+				       l->id, l->project);
+		else
+			minibuf_write ("The thread %s has started in an orb (no project); amp-tasks lists it", l->id);
+	} else
 		minibuf_error ("Cannot start the thread in an orb: %s", l->error);
 	launch_free (l);
 }
@@ -374,7 +378,7 @@ current (NewThread *nt)
 static char *
 project_name (const Project *p)
 {
-	return p->path != NULL ? xstrdup (p->path) : compact_path (p->dir);
+	return p->path != NULL ? xstrdup (p->path) : xstrdup ("No Project");
 }
 
 /* What is shown beside a project in the dropdown list. */
@@ -382,7 +386,7 @@ static char *
 project_dropdown_note (const Project *p)
 {
 	if (p->path == NULL)
-		return xstrdup ("this directory (local only)");
+		return xstrdup ("without an Amp project");
 	char *dir = p->dir != NULL ? compact_path (p->dir) : NULL;
 	char *note = p->about != NULL && *p->about != '\0' && dir != NULL
 		? xasprintf ("%s  ·  %s", p->about, dir)
@@ -511,14 +515,14 @@ build_projects (NewThread *nt)
 			score_project (nt, p);
 		}
 	}
+	/* Running without an Amp project is always a choice. */
+	Project *np = &nt->projects[nt->nprojects++];
+	np->path = NULL;
+	np->about = NULL;
+	np->dir = xstrdup (nt->dir);
+	score_project (nt, np);
 	if (nt->nprojects > 1)
 		qsort (nt->projects, nt->nprojects, sizeof *nt->projects, compare_projects);
-	if (nt->matched == NULL) {
-		/* The directory alone, for a thread here in no project. */
-		memmove (nt->projects + 1, nt->projects, nt->nprojects * sizeof *nt->projects);
-		nt->projects[0] = (Project) { NULL, NULL, xstrdup (nt->dir), 4, 0 };
-		nt->nprojects++;
-	}
 
 	const char *want = nt->touched ? keep : nt->matched != NULL ? nt->matched : last_project;
 	nt->project = 0;
@@ -1478,14 +1482,18 @@ paint_project (NewThread *nt, TuiRect r, int y)
 	/* What it means here, or in an orb. */
 	char *note = NULL;
 	const char *face = FACE_TUI_MUTED;
-	if (nt->orb && p->path == NULL) {
-		note = xstrdup ("not an Amp project: click or press SPC to choose one");
-		face = FACE_WARNING;
-	} else if (nt->orb && p->about != NULL && *p->about != '\0')
+	if (nt->orb && p->path == NULL)
+		note = xstrdup ("orb without an Amp project");
+	else if (nt->orb && p->about != NULL && *p->about != '\0')
 		note = xstrdup (p->about);
-	else if (p->path == NULL)
-		note = xstrdup ("this directory (in no Amp project)");
-	else if (p->about != NULL && *p->about != '\0' && p->dir != NULL) {
+	else if (p->path == NULL) {
+		if (p->dir != NULL) {
+			char *cdir = compact_path (p->dir);
+			note = xasprintf ("this directory  ·  %s", cdir);
+			free (cdir);
+		} else
+			note = xstrdup ("without an Amp project");
+	} else if (p->about != NULL && *p->about != '\0' && p->dir != NULL) {
 		char *cdir = compact_path (p->dir);
 		note = xasprintf ("%s  ·  %s", p->about, cdir);
 		free (cdir);
@@ -1763,8 +1771,11 @@ command_line (NewThread *nt)
 		free (dir);
 		return s;
 	}
-	return xasprintf ("amp -x %s -ox --project %s --orb-size a1.%s --mode %s", has_message (nt) ? "'…'" : "MESSAGE",
-			  p != NULL && p->path != NULL ? p->path : "PROJECT", amp_orb_sizes[nt->size], d->mode);
+	const char *msg = has_message (nt) ? "'…'" : "MESSAGE";
+	if (p != NULL && p->path != NULL)
+		return xasprintf ("amp -x %s -ox --project %s --orb-size a1.%s --mode %s", msg, p->path,
+				  amp_orb_sizes[nt->size], d->mode);
+	return xasprintf ("amp -x %s -ox --orb-size a1.%s --mode %s", msg, amp_orb_sizes[nt->size], d->mode);
 }
 
 static void
@@ -1777,7 +1788,9 @@ paint_status (NewThread *nt, TuiRect r, int y)
 		int64_t t = monotonic_ms () / 80;
 		if (nt->launch != NULL) {
 			x += tui_put (y, x, end - x, tui_unicode () ? frames[t % 10] : ascii[t % 4], FACE_AMP_DIAL, 0) + 1;
-			char *s = xasprintf ("Starting it in an orb for %s; C-g lets it go on alone", nt->launch->project);
+			char *s = nt->launch->project != NULL
+				? xasprintf ("Starting it in an orb for %s; C-g lets it go on alone", nt->launch->project)
+				: xstrdup ("Starting it in an orb (no project); C-g lets it go on alone");
 			tui_put (y, x, end - x, s, FACE_TUI_MUTED, 0);
 			free (s);
 		} else if (nt->want_start) {
@@ -1786,7 +1799,7 @@ paint_status (NewThread *nt, TuiRect r, int y)
 		} else if (nt->orb && nt->warm != 0) {
 			x += tui_put (y, x, end - x, glyph ("•", "*"), FACE_SUCCESS, 0) + 1;
 			tui_put (y, x, end - x, "a warm snapshot: an orb of this size starts sooner", FACE_TUI_MUTED, 0);
-		} else if (nt->list_error != NULL && nt->nprojects <= 1) {
+		} else if (nt->list_error != NULL && nt->nprojects <= (size_t) (1 + (nt->matched != NULL))) {
 			char *s = xasprintf ("Cannot list Amp's projects: %s", nt->list_error);
 			tui_put (y, x, end - x, s, FACE_WARNING, 0);
 			free (s);
@@ -2006,7 +2019,7 @@ start (NewThread *nt, enum Result *result)
 		char *dir = p->dir != NULL ? xstrdup (p->dir) : ask_dir (nt, p);
 		if (dir == NULL)
 			return false;
-		if (p->dir == NULL) {
+		if (p->dir == NULL && p->path != NULL) {
 			if (chosen_dirs == NULL)
 				chosen_dirs = map_new ();
 			free (map_get (chosen_dirs, p->path));
@@ -2015,12 +2028,6 @@ start (NewThread *nt, enum Result *result)
 		nt->run_dir = dir;
 		*result = R_LOCAL;
 		return true;
-	}
-	if (p->path == NULL) {
-		nt->focus = F_PROJECT;
-		open_project_dropdown (nt, NULL);
-		set_notice (nt, true, "An orb runs an Amp project: choose one from the list");
-		return false;
 	}
 	if (!has_message (nt)) {
 		nt->focus = F_MESSAGE;
@@ -2039,8 +2046,11 @@ start (NewThread *nt, enum Result *result)
 	argv[args.n] = NULL;
 	Launch *l = xzalloc (sizeof *l);
 	sb_init (&l->out);
-	l->proc = process_start (argv, NULL, p->dir != NULL ? p->dir : nt->dir, false, 0, 0, NULL, launch_output,
-				 launch_exit, l);
+	/* Without --project, the Amp CLI checks Git remotes in its working
+	   directory; hide Git when No Project is chosen. */
+	const char *no_git_env[] = { "GIT_DIR=/dev/null", NULL };
+	l->proc = process_start (argv, NULL, p->dir != NULL ? p->dir : nt->dir, false, 0, 0,
+				 p->path == NULL ? no_git_env : NULL, launch_output, launch_exit, l);
 	free (argv);
 	sv_clear (&args);
 	free (args.v);
@@ -2052,7 +2062,7 @@ start (NewThread *nt, enum Result *result)
 	}
 	process_set_background (l->proc);
 	l->nt = nt;
-	l->project = xstrdup (p->path);
+	l->project = xstrdup_or_null (p->path);
 	StrBuf title;
 	sb_init (&title);
 	for (const char *s = msg_text (nt); *s != '\0' && *s != '\n'; s++)
@@ -2429,8 +2439,13 @@ F_amp_new_thread (long uniarg, Args *args)
 	} else if (result == R_OPEN) {
 		amp_tasks_relist ();
 		ok = amp_open_thread (nt->open_id, nt->notice != NULL ? nt->notice : "", true);
-		if (ok)
-			minibuf_write ("Started %s in an orb for %s", nt->open_id, current (nt)->path);
+		if (ok) {
+			const Project *p = current (nt);
+			if (p != NULL && p->path != NULL)
+				minibuf_write ("Started %s in an orb for %s", nt->open_id, p->path);
+			else
+				minibuf_write ("Started %s in an orb (no project)", nt->open_id);
+		}
 	} else if (result == R_DETACHED)
 		minibuf_write ("The thread is starting in an orb; you will be told when it has started");
 	else
@@ -2458,8 +2473,8 @@ amp_new_init (void)
 		       "directory of the project: the one this command is run in if `amp\n"
 		       "projects status' matches it, else one its threads were started in,\n"
 		       "else one asked for. A thread in an orb needs its first message: it is\n"
-		       "started with amp -x MESSAGE -ox --project --orb-size --mode, and then\n"
-		       "opened as `amp-tasks' opens threads. The orb's size is `amp-orb-size'\n"
-		       "at first, and `•' marks the sizes the project has warm snapshots of.\n"
-		       "The program run is `amp-program'.");
+		       "started with amp -x MESSAGE -ox [--project PROJECT] --orb-size --mode,\n"
+		       "and then opened as `amp-tasks' opens threads. The orb's size is\n"
+		       "`amp-orb-size' at first, and `•' marks the sizes the project has warm\n"
+		       "snapshots of. The program run is `amp-program'.");
 }

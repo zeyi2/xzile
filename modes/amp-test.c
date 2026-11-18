@@ -178,6 +178,15 @@ test_orb (void)
 	for (size_t i = 0; i < args.n; i++)
 		CHECK (strcmp (args.v[i], want[i]) == 0);
 	sv_clear (&args);
+
+	amp_orb_args (&args, "agy", NULL, 2, "hello");
+	static const char *const want_none[] = { "--execute=hello", "--orb-execute",
+						 "--orb-size", "a1.medium", "--mode", "agy",
+						 "--no-archive-after-execute" };
+	CHECK (args.n == sizeof want_none / sizeof want_none[0]);
+	for (size_t i = 0; i < args.n; i++)
+		CHECK (strcmp (args.v[i], want_none[i]) == 0);
+	sv_clear (&args);
 	free (args.v);
 }
 

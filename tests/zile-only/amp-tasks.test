@@ -161,6 +161,7 @@ case "$1 $2" in
 	;;
 --execute=*)
 	echo "orb $* dir=$(pwd)" >> "$log"
+	[ -n "${GIT_DIR:-}" ] && echo "env-git-dir $GIT_DIR" >> "$log"
 	echo "Thread: https://ampcode.com/threads/T-orb1"
 	;;
 "--mode "*)
@@ -653,4 +654,19 @@ done
 listing 4 | grep -q '^T unknown ▾ Write the docs 3$' || fail "step 16: nested parent"
 listing 4 | grep -q '^T archived └─ Legacy migration 4$' || fail "step 16: nested child"
 grep -q '^continue T-aaa2 tty=yes' "$work/log" || fail "step 16: wrong child opened"
+
+# 17. No Project is offered in the Project picker even in a project's
+# directory, and starts an orb thread without --project (and with Git
+# hidden so amp does not infer the directory's project), as well as in
+# an unmatched directory where No Project is selected by default.
+edit "(find-file \"$work/alpha/notes\")
+(execute-kbd-macro \"\\M-xamp-new-thread\\r\\C-nno\\r\\C-n\\C-f\\C-n\\C-nScratch orb\\C-c\\C-c\")
+(sit-for 1)"
+[ "$(grep -E '^(orb|env-git-dir|continue)' "$work/log" | sed 's/^\(continue [^ ]* [^ ]*\) .*/\1/' | tr '\n' '|')" = "orb --execute=Scratch orb --orb-execute --orb-size a1.medium --mode agy --no-archive-after-execute dir=$work/alpha|env-git-dir /dev/null|continue T-orb1 tty=yes|" ] ||
+	fail "step 17a: amp was run as: $(cat "$work/log")"
+
+edit "(execute-kbd-macro \"\\M-xamp-new-thread\\r\\C-n\\C-n\\C-f\\C-n\\C-nDefault no project\\C-c\\C-c\")
+(sit-for 1)"
+[ "$(grep -E '^(orb|env-git-dir|continue)' "$work/log" | sed 's/^\(continue [^ ]* [^ ]*\) .*/\1/' | tr '\n' '|')" = "orb --execute=Default no project --orb-execute --orb-size a1.medium --mode agy --no-archive-after-execute dir=$work|env-git-dir /dev/null|continue T-orb1 tty=yes|" ] ||
+	fail "step 17b: amp was run as: $(cat "$work/log")"
 exit 0

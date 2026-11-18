@@ -81,8 +81,8 @@ char *amp_thread_in_output (const char *s, size_t len);
 
 /* The arguments after the program of the command starting a thread
    on `message' in an orb of size `size' for `project'
-   (namespace/name), in `mode', and leaving it unarchived; Amp prints
-   its URL and exits as the agent starts. */
+   (namespace/name, or NULL for no project), in `mode', and leaving it
+   unarchived; Amp prints its URL and exits as the agent starts. */
 void amp_orb_args (StrVec *args, const char *mode, const char *project, int size, const char *message);
 
 /* A visual row of the wrapped message in amp-new-thread. */
