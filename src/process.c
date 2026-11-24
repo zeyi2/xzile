@@ -549,10 +549,23 @@ spawn_in (pid_t *pid, const char *dir, const char *const *argv, char **envp, int
 		for (size_t i = 0; i < sizeof run_default_sigs / sizeof run_default_sigs[0]; i++)
 			signal (run_default_sigs[i], SIG_DFL);
 		sigprocmask (SIG_SETMASK, &none, NULL);
+		int null_in = -1, null_out = -1;
 		if (in < 0)
-			in = open ("/dev/null", O_RDONLY);
-		if (in < 0 || dup2 (in, 0) < 0 || dup2 (out, 1) < 0 || dup2 (err, 2) < 0 || chdir (dir) != 0)
+			in = null_in = open ("/dev/null", O_RDONLY);
+		if (out < 0 || err < 0) {
+			null_out = open ("/dev/null", O_WRONLY);
+			if (out < 0)
+				out = null_out;
+			if (err < 0)
+				err = null_out;
+		}
+		if (in < 0 || out < 0 || err < 0 ||
+		    dup2 (in, 0) < 0 || dup2 (out, 1) < 0 || dup2 (err, 2) < 0 || chdir (dir) != 0)
 			_exit (127);
+		if (null_in > 2)
+			close (null_in);
+		if (null_out > 2)
+			close (null_out);
 		execve (path, (char *const *) argv, envp);
 		_exit (127);
 	}
@@ -577,7 +590,8 @@ process_run_in (const char *dir, const char *const *argv, const char *const *env
 		const char *input, size_t input_len, StrBuf *out, StrBuf *err)
 {
 	int in_pipe[2] = { -1, -1 }, out_pipe[2] = { -1, -1 }, err_pipe[2] = { -1, -1 };
-	if (!cloexec_pipe (out_pipe) || !cloexec_pipe (err_pipe) ||
+	if ((out != NULL && !cloexec_pipe (out_pipe)) ||
+	    (err != NULL && !cloexec_pipe (err_pipe)) ||
 	    (input != NULL && !cloexec_pipe (in_pipe))) {
 		close_pair (out_pipe);
 		close_pair (err_pipe);
@@ -585,14 +599,24 @@ process_run_in (const char *dir, const char *const *argv, const char *const *env
 		return -1;
 	}
 
+	/* Redirect uncollected streams to /dev/null rather than a pipe: a
+	   program that forks a daemon (such as wl-copy or xclip) may keep
+	   stdout or stderr open in the grandchild, which would otherwise
+	   hold the pipe open and hang poll(). */
 	posix_spawn_file_actions_t fa;
 	posix_spawn_file_actions_init (&fa);
 	if (input != NULL)
 		posix_spawn_file_actions_adddup2 (&fa, in_pipe[0], 0);
 	else
 		posix_spawn_file_actions_addopen (&fa, 0, "/dev/null", O_RDONLY, 0);
-	posix_spawn_file_actions_adddup2 (&fa, out_pipe[1], 1);
-	posix_spawn_file_actions_adddup2 (&fa, err_pipe[1], 2);
+	if (out != NULL)
+		posix_spawn_file_actions_adddup2 (&fa, out_pipe[1], 1);
+	else
+		posix_spawn_file_actions_addopen (&fa, 1, "/dev/null", O_WRONLY, 0);
+	if (err != NULL)
+		posix_spawn_file_actions_adddup2 (&fa, err_pipe[1], 2);
+	else
+		posix_spawn_file_actions_addopen (&fa, 2, "/dev/null", O_WRONLY, 0);
 
 	posix_spawnattr_t attr;
 	posix_spawnattr_init (&attr);
@@ -613,20 +637,24 @@ process_run_in (const char *dir, const char *const *argv, const char *const *env
 	char **envp = make_environment (env);
 	pid_t pid;
 	int rc = dir != NULL
-		? spawn_in (&pid, dir, argv, envp, input != NULL ? in_pipe[0] : -1, out_pipe[1], err_pipe[1])
+		? spawn_in (&pid, dir, argv, envp, in_pipe[0], out_pipe[1], err_pipe[1])
 		: posix_spawnp (&pid, argv[0], &fa, &attr, (char *const *) argv, envp);
 	free (envp);
 	posix_spawn_file_actions_destroy (&fa);
 	posix_spawnattr_destroy (&attr);
 
-	close (out_pipe[1]);
-	close (err_pipe[1]);
-	if (input != NULL)
+	if (out_pipe[1] >= 0)
+		close (out_pipe[1]);
+	if (err_pipe[1] >= 0)
+		close (err_pipe[1]);
+	if (in_pipe[0] >= 0)
 		close (in_pipe[0]);
 	if (rc != 0) {
-		close (out_pipe[0]);
-		close (err_pipe[0]);
-		if (input != NULL)
+		if (out_pipe[0] >= 0)
+			close (out_pipe[0]);
+		if (err_pipe[0] >= 0)
+			close (err_pipe[0]);
+		if (in_pipe[1] >= 0)
 			close (in_pipe[1]);
 		return -1;
 	}
@@ -645,7 +673,7 @@ process_run_in (const char *dir, const char *const *argv, const char *const *env
 	StrBuf *bufs[2] = { out, err };
 	size_t written = 0;
 	char buf[65536];
-	while (fds[0] >= 0 || fds[1] >= 0) {
+	while (fds[0] >= 0 || fds[1] >= 0 || in_fd >= 0) {
 		struct pollfd pfd[3];
 		nfds_t n = 0;
 		int which[3];
@@ -691,6 +719,10 @@ process_run_in (const char *dir, const char *const *argv, const char *const *env
 	}
 	if (in_fd >= 0)
 		close (in_fd);
+	if (fds[0] >= 0)
+		close (fds[0]);
+	if (fds[1] >= 0)
+		close (fds[1]);
 
 	int status;
 	while (waitpid (pid, &status, 0) < 0)
