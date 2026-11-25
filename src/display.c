@@ -400,11 +400,17 @@ window_top_visible (Window *wp)
 void
 window_scroll (Window *wp, long n)
 {
+	if (shell_char_mode (wp->bp)) {
+		if (n != 0)
+			shell_scroll (wp, n);
+		return;
+	}
+
 	Window *old = cur_wp;
 	if (wp != cur_wp)
 		window_set_current (wp);
 
-	if (!shell_char_mode (cur_bp) && n != 0) {
+	if (n != 0) {
 		size_t o = buffer_pt (cur_bp), lo = buffer_start_of_line (cur_bp, o);
 		size_t nrows, k = window_point_row (wp, &nrows);
 		if (n > 0) {
@@ -493,6 +499,10 @@ row_count (Window *wp, size_t nlines)
 bool
 window_scroll_position (Window *wp, double *total, double *top)
 {
+	if (shell_char_mode (wp->bp)) {
+		shell_scroll_position (wp, total, top);
+		return true;
+	}
 	Buffer *bp = wp->bp;
 	size_t o = window_o (wp), line = buffer_offset_to_line (bp, o);
 	size_t nlines = buffer_offset_to_line (bp, buffer_length (bp)) + 1;

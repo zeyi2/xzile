@@ -272,6 +272,20 @@ do_search (bool forward, bool regexp, const char *pattern_in)
 	return ok;
 }
 
+/* Append `s[0..len)' to `sb', converting CR and CRLF to LF. */
+static void
+append_normalized_lf (StrBuf *sb, const char *s, size_t len)
+{
+	for (size_t i = 0; i < len; i++) {
+		if (s[i] == '\r') {
+			sb_addc (sb, '\n');
+			if (i + 1 < len && s[i + 1] == '\n')
+				i++;
+		} else if (s[i] != '\0')
+			sb_addc (sb, s[i]);
+	}
+}
+
 /*
  * Incremental search engine.
  */
@@ -348,6 +362,22 @@ isearch (bool forward, bool regexp)
 				set_last_search (pattern.s);
 			} else if (last_search != NULL)
 				sb_add (&pattern, last_search);
+		} else if (c == KBD_BRACKETED_PASTE) {
+			char *text = term_take_pending_paste ();
+			if (text != NULL)
+				append_normalized_lf (&pattern, text, strlen (text));
+			free (text);
+		} else if (c == (KBD_CTRL | 'y')) {
+			kill_ring_take_clipboard ();
+			if (kill_ring_text != NULL && kill_ring_text->len > 0)
+				append_normalized_lf (&pattern, kill_ring_text->text, kill_ring_text->len);
+			else
+				ding ();
+		} else if (c == (KBD_META | 'w')) {
+			if (pattern.len > 0)
+				kill_ring_set (pattern.s, pattern.len);
+			else
+				ding ();
 		} else if ((c & KBD_META) || (c & KBD_CTRL) || c > KBD_TAB) {
 			if (c == KBD_RET && pattern.len == 0)
 				do_search (forward, regexp, NULL);

@@ -39,6 +39,17 @@ kill_ring_push (EstrView es)
 	clipboard_changed ();
 }
 
+/* Replace the kill ring with `text[0..len)' and push it to the system
+   clipboard right away (for modal prompts outside the main command loop). */
+void
+kill_ring_set (const char *text, size_t len)
+{
+	estr_free (kill_ring_text);
+	kill_ring_text = NULL;
+	kill_ring_push (ev_of (text, len, eol_lf));
+	clipboard_flush ();
+}
+
 /* Make text another program copied to the clipboard the text to yank. */
 void
 kill_ring_take_clipboard (void)

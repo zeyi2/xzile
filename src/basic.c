@@ -32,6 +32,16 @@ move_line (long n)
 static bool
 scroll_down (void)
 {
+	if (shell_char_mode (cur_bp)) {
+		double total, top;
+		shell_scroll_position (cur_wp, &total, &top);
+		if (top <= 0) {
+			minibuf_error ("Beginning of buffer");
+			return false;
+		}
+		shell_scroll (cur_wp, -(long) MAX (cur_wp->eheight, 1));
+		return true;
+	}
 	if (!window_top_visible (cur_wp))
 		return move_line (-(long) cur_wp->eheight);
 
@@ -42,6 +52,16 @@ scroll_down (void)
 static bool
 scroll_up (void)
 {
+	if (shell_char_mode (cur_bp)) {
+		double total, top;
+		shell_scroll_position (cur_wp, &total, &top);
+		if (top >= total - (double) cur_wp->eheight) {
+			minibuf_error ("End of buffer");
+			return false;
+		}
+		shell_scroll (cur_wp, (long) MAX (cur_wp->eheight, 1));
+		return true;
+	}
 	if (!window_bottom_visible (cur_wp))
 		return move_line ((long) cur_wp->eheight);
 

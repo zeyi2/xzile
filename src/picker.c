@@ -62,6 +62,8 @@ struct Picker {
 	/* The input. */
 	StrBuf input;
 	size_t pos;		/* Byte offset of the cursor. */
+	bool mark_active;
+	size_t mark;		/* Byte offset of the mark. */
 
 	/* Matches, in display order. */
 	size_t *matches;
@@ -681,7 +683,28 @@ paint_input (TuiRect r, void *data)
 	size_t cursor_w = display_width (p->input.s, p->pos), start = 0;
 	while (cursor_w - display_width (p->input.s, start) >= (size_t) avail && start < p->pos)
 		start = utf8_next_char (p->input.s, p->input.len, start);
-	tui_put (r.y, x, avail, p->input.s + start, NULL, 0);
+	if (p->mark_active && p->mark != p->pos) {
+		size_t r0 = MIN (p->mark, p->pos), r1 = MAX (p->mark, p->pos);
+		size_t s0 = MAX (start, r0), s1 = MAX (start, r1);
+		int px = x, rem = avail;
+		if (s0 > start && rem > 0) {
+			char *pre = xstrndup (p->input.s + start, s0 - start);
+			int used = tui_put (r.y, px, rem, pre, NULL, 0);
+			free (pre);
+			px += used;
+			rem -= used;
+		}
+		if (s1 > s0 && rem > 0) {
+			char *mid = xstrndup (p->input.s + s0, s1 - s0);
+			int used = tui_put (r.y, px, rem, mid, FACE_REGION, 0);
+			free (mid);
+			px += used;
+			rem -= used;
+		}
+		if (s1 < p->input.len && rem > 0)
+			tui_put (r.y, px, rem, p->input.s + s1, NULL, 0);
+	} else
+		tui_put (r.y, x, avail, p->input.s + start, NULL, 0);
 	p->cursor_y = r.y;
 	p->cursor_x = x + (int) display_width (p->input.s + start, p->pos - start);
 }
@@ -888,6 +911,7 @@ set_input (Picker *p, const char *s)
 	sb_init (&p->input);
 	sb_add (&p->input, s);
 	p->pos = p->input.len;
+	p->mark_active = false;
 }
 
 static void
@@ -901,6 +925,7 @@ splice_input (Picker *p, size_t from, size_t to, const char *s, size_t n)
 	sb_free (&p->input);
 	p->input = sb;
 	p->pos = from + n;
+	p->mark_active = false;
 }
 
 static void
@@ -1080,6 +1105,10 @@ picker_run (Picker *p, PickerChoice *choice)
 		case KBD_META | '>':
 			move_selection (p, (long) p->nmatches);
 			break;
+		case KBD_CTRL | '@':
+			p->mark = p->pos;
+			p->mark_active = true;
+			break;
 		case KBD_CTRL | 'a':
 		case KBD_HOME:
 			p->pos = 0;
@@ -1120,6 +1149,30 @@ picker_run (Picker *p, PickerChoice *choice)
 			} else
 				ding ();
 			break;
+		case KBD_META | 'w': {
+			size_t from = p->mark_active ? MIN (p->pos, p->mark) : 0;
+			size_t to = p->mark_active ? MAX (p->pos, p->mark) : p->input.len;
+			if (to > from)
+				kill_ring_set (p->input.s + from, to - from);
+			else
+				ding ();
+			p->mark_active = false;
+			break;
+		}
+		case KBD_CTRL | 'w':
+			if (p->mark_active) {
+				size_t from = MIN (p->pos, p->mark);
+				size_t to = MAX (p->pos, p->mark);
+				if (to > from) {
+					kill_ring_set (p->input.s + from, to - from);
+					splice_input (p, from, to, "", 0);
+					dirty = true;
+				} else
+					ding ();
+				p->mark_active = false;
+			} else
+				ding ();
+			break;
 		case KBD_CTRL | 'k':
 			if (p->spec.kill != NULL) {
 				if (sel != NULL) {
@@ -1138,16 +1191,40 @@ picker_run (Picker *p, PickerChoice *choice)
 			} else {
 				p->input.len = p->pos;
 				p->input.s[p->pos] = '\0';
+				p->mark_active = false;
 				dirty = true;
 			}
 			break;
 		case KBD_CTRL | 'y':
-			if (kill_ring_text != NULL) {
-				splice_input (p, p->pos, p->pos, kill_ring_text->text, strlen (kill_ring_text->text));
-				dirty = true;
+			utf8.n = 0;
+			kill_ring_take_clipboard ();
+			if (kill_ring_text != NULL && kill_ring_text->len > 0) {
+				size_t ins_len;
+				char *ins = minibuf_sanitize_paste (kill_ring_text->text, kill_ring_text->len, &ins_len);
+				if (ins_len > 0) {
+					splice_input (p, p->pos, p->pos, ins, ins_len);
+					dirty = true;
+				} else
+					ding ();
+				free (ins);
 			} else
 				ding ();
 			break;
+		case KBD_BRACKETED_PASTE: {
+			utf8.n = 0;
+			char *text = term_take_pending_paste ();
+			if (text != NULL && text[0] != '\0') {
+				size_t ins_len;
+				char *ins = minibuf_sanitize_paste (text, strlen (text), &ins_len);
+				if (ins_len > 0) {
+					splice_input (p, p->pos, p->pos, ins, ins_len);
+					dirty = true;
+				}
+				free (ins);
+			}
+			free (text);
+			break;
+		}
 		case KBD_META | 'p':
 		case KBD_META | 'n':
 			if (p->spec.history != NULL) {

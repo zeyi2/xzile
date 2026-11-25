@@ -1478,7 +1478,7 @@ command_key (SDL_Keycode sym, bool shift)
 	case SDLK_z: push_keys (shift ? "\\C-x\\C-_" : "\\C-_"); break;
 	case SDLK_s: push_keys ("\\C-x\\C-s"); break;
 	case SDLK_o: push_keys ("\\C-x\\C-f"); break;
-	case SDLK_a: push_keys ("\\C-xh"); break;
+	case SDLK_a: push_keys (term_minibuf_active () ? "\\C-a\\C-@\\C-e" : "\\C-xh"); break;
 	case SDLK_f: push_keys ("\\C-s"); break;
 	case SDLK_w: push_keys ("\\C-x0"); break;
 	case SDLK_q: push_keys ("\\C-x\\C-c"); break;

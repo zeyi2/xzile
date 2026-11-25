@@ -140,7 +140,7 @@ whole (const VTerm *vt, const Group *g)
 	for (int y = g->r0; y <= g->r1; y++)
 		for (int x = g->c0; x <= g->c1; x++) {
 			VImageCell ic;
-			if (!vterm_image_cell (vt, vterm_cell (vt, g->oy + y, g->ox + x), &ic) ||
+			if (!vterm_image_cell (vt, vterm_view_cell (vt, g->oy + y, g->ox + x), &ic) ||
 			    ic.serial != g->ic.serial || ic.row != y || ic.col != x)
 				return false;
 		}
@@ -153,7 +153,7 @@ static bool
 own_cell (const VTerm *vt, const Group *g, int y, int x)
 {
 	VImageCell ic;
-	return vterm_image_cell (vt, vterm_cell (vt, y, x), &ic) && ic.serial == g->ic.serial &&
+	return vterm_image_cell (vt, vterm_view_cell (vt, y, x), &ic) && ic.serial == g->ic.serial &&
 		ic.rows == g->ic.rows && ic.cols == g->ic.cols && ic.row == y - g->oy && ic.col == x - g->ox;
 }
 
@@ -191,7 +191,7 @@ termimg_scan (const VTerm *vt, size_t top, size_t left, int rows, int cols)
 	for (int y = 0; y < rows; y++)
 		for (int x = 0; x < cols; x++) {
 			VImageCell ic;
-			if (!vterm_image_cell (vt, vterm_cell (vt, y, x), &ic))
+			if (!vterm_image_cell (vt, vterm_view_cell (vt, y, x), &ic))
 				continue;
 			Group *g = find_group (&ic, y, x);
 			if (g == NULL) {
@@ -233,7 +233,7 @@ bool
 termimg_shown (const VTerm *vt, int y, int x)
 {
 	VImageCell ic;
-	if (vt != groups_vt || !vterm_image_cell (vt, vterm_cell (vt, y, x), &ic))
+	if (vt != groups_vt || !vterm_image_cell (vt, vterm_view_cell (vt, y, x), &ic))
 		return false;
 	const Group *g = find_group (&ic, y, x);
 	return g != NULL && g->shown;

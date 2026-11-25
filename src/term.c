@@ -69,6 +69,7 @@ enum {
 	CODE_F11,
 	CODE_F12,
 	CODE_PASTE,		/* Start of a bracketed paste. */
+	CODE_PENDING_PASTE,	/* A bracketed paste pushed back with term_ungetkey. */
 	CODE_IGNORE,		/* An unrecognised escape sequence. */
 	CODE_RESIZE,		/* The terminal was resized. */
 	CODE_MOUSE,		/* Mouse keystrokes from KBD_MOUSE_1 on. */
@@ -1119,6 +1120,10 @@ keytocodes (Keystroke key, unsigned codes[2])
 
 	if (key == KBD_NOKEY)
 		return 0;
+	if (key == KBD_BRACKETED_PASTE) {
+		codes[n++] = CODE_PENDING_PASTE;
+		return n;
+	}
 	if (KBD_IS_MOUSE (key)) {
 		codes[n++] = CODE_MOUSE + (key - KBD_MOUSE_1);
 		return n;
@@ -1215,6 +1220,8 @@ term_getkey (int delay)
 		pending_paste_text = read_bracketed_paste_payload ();
 		return KBD_BRACKETED_PASTE;
 	}
+	if (c == CODE_PENDING_PASTE)
+		return KBD_BRACKETED_PASTE;
 
 	if (c == 033) {
 		/* In a terminal, ESC typed on its own (nothing followed it

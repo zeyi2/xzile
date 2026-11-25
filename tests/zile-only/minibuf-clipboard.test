@@ -1,0 +1,257 @@
+#!/bin/sh
+# Copy and paste (bracketed paste, C-y from system clipboard, and M-w/C-w/C-k
+# flushing to the system clipboard) in the minibuffer, picker, and isearch.
+#
+# Copyright (c) 2026 Zeyi2 <zeyi2@nekoarch.cc>
+#
+# This file is part of XZile.
+#
+# XZile is free software; you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 3, or (at your option)
+# any later version.
+#
+# XZile is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, see <https://www.gnu.org/licenses/>.
+
+set -u
+
+command -v python3 >/dev/null 2>&1 || exit 0
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/xzile-mbclip.XXXXXX") || exit 1
+trap 'rm -rf "$work"' EXIT
+
+H=$work/home
+BIN=$work/bin
+mkdir "$H" "$BIN"
+printf '(setq select-enable-clipboard t)\n' > "$H/.xzile"
+
+printf 'OPENED-BY-PASTE\n' > "$work/pasted-file.txt"
+printf 'first line\nfind me\nsecond line\nmulti\ntarget\n' > "$work/search.txt"
+: > "$work/clip.txt"
+
+# Fake wl-copy/wl-paste (Linux) and pbcopy/pbpaste (macOS) backed by $work/clip.txt.
+for prog in wl-copy pbcopy; do
+	cat > "$BIN/$prog" <<EOF
+#!/bin/sh
+cat > "$work/clip.tmp" && mv "$work/clip.tmp" "$work/clip.txt"
+EOF
+	chmod +x "$BIN/$prog"
+done
+
+for prog in wl-paste pbpaste; do
+	cat > "$BIN/$prog" <<EOF
+#!/bin/sh
+cat "$work/clip.txt" 2>/dev/null || true
+EOF
+	chmod +x "$BIN/$prog"
+done
+
+cat > "$work/drive.py" <<'PY'
+import fcntl, os, pty, select, signal, struct, sys, termios, time
+
+editor, work = sys.argv[1:3]
+clip_path = os.path.join(work, 'clip.txt')
+search_path = os.path.join(work, 'search.txt')
+pasted_path = os.path.join(work, 'pasted-file.txt')
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(editor, [editor, search_path])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
+
+def pump(secs):
+    end = time.time() + secs
+    while True:
+        left = end - time.time()
+        if left <= 0:
+            return True
+        if select.select([fd], [], [], left)[0]:
+            try:
+                if not os.read(fd, 65536):
+                    return False
+            except OSError:
+                return False
+
+def keys(s, secs=0.15):
+    os.write(fd, s)
+    pump(secs)
+
+def bpaste(s, secs=0.15):
+    keys(b'\x1b[200~' + s + b'\x1b[201~', secs)
+
+def set_clip(s):
+    tmp = clip_path + '.ext'
+    with open(tmp, 'wb') as f:
+        f.write(s)
+    os.replace(tmp, clip_path)
+
+def get_clip():
+    with open(clip_path, 'rb') as f:
+        return f.read()
+
+def wait_clip(expected, label, timeout=2.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        got = get_clip()
+        if got == expected:
+            return
+        pump(0.05)
+    raise AssertionError('%s: expected clipboard %r, got %r' % (label, expected, get_clip()))
+
+def read_file(path):
+    with open(path, 'rb') as f:
+        return f.read()
+
+def wait_file(path, expected, label, timeout=3.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if os.path.exists(path):
+            got = read_file(path)
+            if got == expected:
+                return
+        pump(0.05)
+    got = read_file(path) if os.path.exists(path) else None
+    raise AssertionError('%s: expected %s=%r, got %r' % (label, path, expected, got))
+
+try:
+    pump(0.4)
+
+    # 1. Plain minibuffer (M-!): bracketed paste with UTF-8, CRLF, trailing newline.
+    out1 = os.path.join(work, 'out1.txt')
+    keys(b'\x1b!')
+    keys(b"printf '%s' '")
+    bpaste('hello 世界\r\nline2\r\n'.encode('utf-8'))
+    keys(("' > %s\r" % out1).encode('utf-8'), 0.3)
+    wait_file(out1, 'hello 世界 line2'.encode('utf-8'), 'minibuffer bracketed paste')
+
+    # 2. Plain minibuffer (M-!): C-y pulls fresh text from system clipboard.
+    out2 = os.path.join(work, 'out2.txt')
+    set_clip(b'from-ext-clip\r\n')
+    keys(b'\x1b!')
+    keys(b"printf '%s' '")
+    keys(b'\x19')  # C-y
+    keys(("' > %s\r" % out2).encode('utf-8'), 0.3)
+    wait_file(out2, b'from-ext-clip', 'minibuffer C-y from clipboard')
+
+    # 3. Plain minibuffer: M-w (with/without mark), C-w, C-k flush clipboard immediately.
+    keys(b'\x1b!')
+    keys(b'abc DEF ghi')
+    # Select "DEF" (pos 4..7) and copy with M-w.
+    keys(b'\x01' + b'\x06' * 4 + b'\x00' + b'\x06' * 3 + b'\x1bw')
+    wait_clip(b'DEF', 'minibuffer M-w region')
+    # Select "DEF " (pos 4..8) and cut with C-w.
+    keys(b'\x01' + b'\x06' * 4 + b'\x00' + b'\x06' * 4 + b'\x17')
+    wait_clip(b'DEF ', 'minibuffer C-w region')
+    # Without mark, M-w copies remaining whole minibuffer ("abc ghi").
+    keys(b'\x1bw')
+    wait_clip(b'abc ghi', 'minibuffer M-w whole line')
+    # C-k kills "ghi" and flushes; second C-k at EOL must keep "ghi".
+    keys(b'\x01' + b'\x06' * 4 + b'\x0b')
+    wait_clip(b'ghi', 'minibuffer C-k')
+    keys(b'\x0b')
+    wait_clip(b'ghi', 'minibuffer C-k at EOL preserves clipboard')
+    keys(b'\x07')  # C-g
+
+    # 4. Picker (C-x C-f): bracketed paste opens pasted path (stripping trailing CRLF).
+    keys(b'\x18\x06')        # C-x C-f
+    keys(b'\x01\x0b')        # C-a C-k (clear initial directory)
+    bpaste(pasted_path.encode('utf-8') + b'\r\n')
+    keys(b'\r', 0.25)
+    keys(b'EDITED ')
+    keys(b'\x18\x13', 0.2)   # C-x C-s
+    wait_file(pasted_path, b'EDITED OPENED-BY-PASTE\n', 'picker find-file bracketed paste')
+
+    # 5. Picker (C-x b): C-y from external clipboard switches buffer.
+    set_clip(b'search.txt\n')
+    keys(b'\x18b')           # C-x b
+    keys(b'\x19')            # C-y
+    keys(b'\r', 0.2)
+
+    # 6. Picker (C-x b): M-w and C-w flush clipboard immediately while picker is open.
+    keys(b'\x18b')
+    keys(b'one two three')
+    keys(b'\x1bw')           # M-w without mark
+    wait_clip(b'one two three', 'picker M-w whole line')
+    keys(b'\x01' + b'\x06' * 4 + b'\x00' + b'\x06' * 3 + b'\x17')  # C-w "two"
+    wait_clip(b'two', 'picker C-w region')
+    keys(b'\x07')            # C-g
+
+    # 7. Picker (C-x C-f): C-k clearing directory does NOT clobber kill ring / clipboard.
+    keys(b'\x18\x06\x01\x0b\x07')
+    wait_clip(b'two', 'picker C-k preserves clipboard')
+
+    # 8. Isearch (C-s): bracketed paste (single-line and multi-line CRLF), C-y, and M-w.
+    # Single-line bracketed paste searches without exiting or inserting at bob.
+    keys(b'\x1b<')           # M-<
+    keys(b'\x13')            # C-s
+    bpaste(b'find me')
+    keys(b'\r!')
+
+    # Multi-line CRLF bracketed paste normalizes to LF and matches across lines.
+    keys(b'\x1b<')
+    keys(b'\x13')
+    bpaste(b'multi\r\ntarget')
+    keys(b'\r!')
+
+    # C-y in isearch fetches from external system clipboard.
+    set_clip(b'second line')
+    keys(b'\x1b<')
+    keys(b'\x13')
+    keys(b'\x19')
+    keys(b'\r!')
+
+    # M-w in isearch copies pattern immediately and stays in isearch.
+    keys(b'\x1b<')
+    keys(b'\x13first')
+    keys(b'\x1bw')
+    wait_clip(b'first', 'isearch M-w')
+    keys(b' line\r!')
+
+    # Save search.txt and quit.
+    keys(b'\x18\x13', 0.2)
+    keys(b'\x18\x03', 0.3)
+
+    deadline = time.time() + 5
+    while pump(0.2) and time.time() < deadline:
+        pass
+    wpid, status = os.waitpid(pid, os.WNOHANG)
+    if wpid == 0:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+        raise AssertionError('editor did not exit cleanly')
+    if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
+        raise AssertionError('editor exited with status %r' % (status,))
+
+    expected_search = b'first line!\nfind me!\nsecond line!\nmulti\ntarget!\n'
+    got_search = read_file(search_path)
+    if got_search != expected_search:
+        raise AssertionError('search.txt mismatch:\nexpected: %r\ngot:      %r' % (expected_search, got_search))
+except Exception as e:
+    try:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+    except OSError:
+        pass
+    sys.stderr.write('%s\n' % e)
+    sys.exit(1)
+PY
+
+case $XZILE in
+	/*) editor=$XZILE ;;
+	*) editor=$(pwd)/$XZILE ;;
+esac
+
+errors=$(cd "$work" && env -u SSH_CONNECTION -u SSH_TTY \
+	HOME="$H" TERM=xterm WAYLAND_DISPLAY=wayland-test PATH="$BIN:$PATH" \
+	python3 "$work/drive.py" "$editor" "$work" 2>&1)
+if [ $? -ne 0 ]; then
+	printf '%s\n' "$errors"
+	exit 1
+fi
+exit 0

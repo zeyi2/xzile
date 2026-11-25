@@ -601,6 +601,79 @@ test_other (void)
 	CHECK (base64_decode ("a", 1, &len) == NULL, "base64 of one digit");
 }
 
+/* Scrolling the viewport into the scrollback, keeping it pinned as new
+   lines arrive, resetting on clear/alt-screen, and clipping wide
+   characters when the terminal narrows. */
+static void
+test_scroll_view (void)
+{
+	VTerm *t = new_term (4, 10);
+	for (int i = 0; i < 8; i++) {
+		char line[32];
+		snprintf (line, sizeof line, "line-%d%s", i, i < 7 ? "\r\n" : "");
+		put (t, line);
+	}
+	/* 4 lines on screen (4..7), 4 in scrollback (0..3). */
+	CHECK (vterm_scrollback_len (t) == 4, "sb_len %zu, expected 4", vterm_scrollback_len (t));
+	CHECK (vterm_scroll_offset (t) == 0, "initial offset %zu", vterm_scroll_offset (t));
+	CHECK (vterm_view_cell (t, 0, 5)->cp == '4' && vterm_view_cell (t, 3, 5)->cp == '7',
+	       "live screen rows wrong");
+
+	/* Scroll up 2 lines: rows 0..3 show line-2..line-5. */
+	vterm_scroll_view (t, -2);
+	CHECK (vterm_scroll_offset (t) == 2, "offset %zu, expected 2", vterm_scroll_offset (t));
+	CHECK (vterm_view_cell (t, 0, 5)->cp == '2' && vterm_view_cell (t, 1, 5)->cp == '3' &&
+	       vterm_view_cell (t, 2, 5)->cp == '4' && vterm_view_cell (t, 3, 5)->cp == '5',
+	       "scrolled view rows wrong");
+	/* Past the stored length of a scrollback line returns a blank cell. */
+	CHECK (vterm_view_cell (t, 0, 9)->cp == ' ', "trailing cell in scrollback not blank");
+
+	/* New output keeps the same scrollback lines pinned in view. */
+	put (t, "\r\nline-8\r\nline-9");
+	CHECK (vterm_scrollback_len (t) == 6, "sb_len %zu, expected 6", vterm_scrollback_len (t));
+	CHECK (vterm_scroll_offset (t) == 4, "pinned offset %zu, expected 4", vterm_scroll_offset (t));
+	CHECK (vterm_view_cell (t, 0, 5)->cp == '2' && vterm_view_cell (t, 3, 5)->cp == '5',
+	       "viewport drifted on output");
+
+	/* Clamp to top and bottom. */
+	vterm_scroll_view (t, -100);
+	CHECK (vterm_scroll_offset (t) == 6, "clamped top offset %zu", vterm_scroll_offset (t));
+	CHECK (vterm_view_cell (t, 0, 5)->cp == '0', "top row not line-0");
+	vterm_scroll_view (t, 100);
+	CHECK (vterm_scroll_offset (t) == 0, "clamped bottom offset %zu", vterm_scroll_offset (t));
+	CHECK (vterm_view_cell (t, 3, 5)->cp == '9', "bottom row not line-9");
+
+	/* Alternate screen resets offset and ignores viewport scroll. */
+	vterm_scroll_view (t, -3);
+	CHECK (vterm_scroll_offset (t) == 3, "offset before alt %zu", vterm_scroll_offset (t));
+	put (t, "\033[?1049h\033[HALT");
+	CHECK (vterm_on_alt (t) && vterm_scroll_offset (t) == 0, "alt screen did not reset offset");
+	vterm_scroll_view (t, -2);
+	CHECK (vterm_scroll_offset (t) == 0 && vterm_view_cell (t, 0, 0)->cp == 'A',
+	       "scrolled while on alt screen");
+	put (t, "\033[?1049l");
+	CHECK (!vterm_on_alt (t) && vterm_scroll_offset (t) == 0, "after leaving alt screen");
+
+	/* CSI 3 J clears scrollback and resets offset. */
+	vterm_scroll_view (t, -2);
+	CHECK (vterm_scroll_offset (t) == 2, "offset before CSI 3 J");
+	put (t, "\033[3J");
+	CHECK (vterm_scrollback_len (t) == 0 && vterm_scroll_offset (t) == 0, "CSI 3 J did not reset offset");
+
+	/* A wide character in scrollback cut in half by narrowing becomes blank. */
+	put (t, "\033[H\033[2Jab\xe4\xb8\xad\r\n1\r\n2\r\n3\r\n4");
+	vterm_resize (t, 4, 3);
+	vterm_scroll_view (t, -1);
+	CHECK (vterm_view_cell (t, 0, 0)->cp == 'a' && vterm_view_cell (t, 0, 1)->cp == 'b' &&
+	       vterm_view_cell (t, 0, 2)->cp == ' ' && vterm_view_cell (t, 0, 2)->width == 1,
+	       "cut wide char in scrollback not blanked");
+
+	/* vterm_scroll_reset returns to live screen. */
+	vterm_scroll_reset (t);
+	CHECK (vterm_scroll_offset (t) == 0, "vterm_scroll_reset did not reset");
+	vterm_free (t);
+}
+
 int
 main (void)
 {
@@ -618,6 +691,7 @@ main (void)
 	test_files ();
 	test_show_image ();
 	test_other ();
+	test_scroll_view ();
 	sb_free (&replies);
 	if (failures > 0) {
 		fprintf (stderr, "%d terminal emulator test(s) failed\n", failures);

@@ -23,9 +23,11 @@
    In char mode, which is the default, the window shows the terminal
    and keys are sent to the program, except for C-x, which is a prefix
    for the usual C-x commands (C-x C-x sends C-x itself), and M-x.
-   Mouse events go to a program that has asked for them; otherwise a
-   click on a FILE:LINE[:COL] reference visits it (see follow_link in
-   window.c), and a drag selects text on the screen, copied on release.
+   Mouse events go to a program that has asked for them; otherwise the
+   wheel and scroll bar move through the scrollback (typing or pasting
+   returns to the live screen), a click on a FILE:LINE[:COL] reference
+   visits it (see follow_link in window.c), and a drag selects text on
+   the screen, copied on release.
    In line mode (C-x C-j), the buffer holds the scrollback and screen
    as ordinary read-only text; C-x C-k or q returns to char mode.
    Pictures that programs show are drawn by xzile-gui, or by the
@@ -268,9 +270,8 @@ row_text (Buffer *bp, int y, StrBuf *sb, size_t *at)
 {
 	VTerm *vt = bp->shell->vt;
 	int cols = vterm_cols (vt);
-	const VCell *cells = vterm_cell (vt, y, 0);
 	for (int c = 0; c < cols; c++) {
-		const VCell *cell = &cells[c];
+		const VCell *cell = vterm_view_cell (vt, y, c);
 		/* The right half of a wide character is the character. */
 		at[c] = cell->width == 0 && c > 0 ? at[c - 1] : sb->len;
 		if (cell->width == 0)
@@ -320,7 +321,7 @@ cell_selected (const Shell *sh, int y, int x)
 {
 	if (!sh->selected)
 		return false;
-	size_t r0, r1, r = vterm_scrolled (sh->vt) + (size_t) y;
+	size_t r0, r1, r = vterm_scrolled (sh->vt) - vterm_scroll_offset (sh->vt) + (size_t) y;
 	int c0, c1;
 	selection_bounds (sh, &r0, &c0, &r1, &c1);
 	return r >= r0 && r <= r1 && (r > r0 || x >= c0) && (r < r1 || x <= c1);
@@ -388,7 +389,7 @@ shell_draw (Window *wp, size_t topline, size_t leftcol)
 			row_links (wp->bp, (int) y, at, link_col);
 		if ((int) y < vrows)
 			for (; x < wp->ewidth && (int) x < vcols; x++) {
-				const VCell *c = vterm_cell (sh->vt, (int) y, (int) x);
+				const VCell *c = vterm_view_cell (sh->vt, (int) y, (int) x);
 				if (c->width == 0)
 					continue;
 				if (c->width == 2 && x + 1 >= wp->ewidth) {
@@ -428,11 +429,36 @@ shell_cursor (Window *wp, size_t *y, size_t *x)
 {
 	if (!shell_char_mode (wp->bp))
 		return false;
+	VTerm *vt = wp->bp->shell->vt;
 	int cy, cx;
-	vterm_cursor (wp->bp->shell->vt, &cy, &cx);
-	*y = (size_t) cy;
+	vterm_cursor (vt, &cy, &cx);
+	size_t vy = (size_t) cy + vterm_scroll_offset (vt);
+	if (vy >= (size_t) vterm_rows (vt) || vy >= wp->eheight) {
+		*y = 0;
+		*x = 0;
+		return false;
+	}
+	*y = vy;
 	*x = (size_t) cx;
-	return vterm_cursor_visible (wp->bp->shell->vt) && process_alive (wp->bp->shell->proc);
+	return vterm_cursor_visible (vt) && process_alive (wp->bp->shell->proc);
+}
+
+void
+shell_scroll (Window *wp, long n)
+{
+	if (!shell_char_mode (wp->bp))
+		return;
+	vterm_scroll_view (wp->bp->shell->vt, n);
+}
+
+void
+shell_scroll_position (const Window *wp, double *total, double *top)
+{
+	VTerm *vt = wp->bp->shell->vt;
+	size_t sb = vterm_on_alt (vt) ? 0 : vterm_scrollback_len (vt);
+	size_t off = vterm_scroll_offset (vt);
+	*total = (double) (sb + wp->eheight);
+	*top = (double) (sb - off);
 }
 
 
@@ -528,6 +554,7 @@ enter_char_mode (Shell *sh)
 	bp->readonly = true;
 	bp->modified = false;
 	sh->line_mode = false;
+	vterm_scroll_reset (sh->vt);
 	clear_selection (sh);
 	bp->keymap = char_map;
 	update_mode_label (sh);
@@ -582,6 +609,7 @@ send_to (Shell *sh, const char *s, size_t len)
 		return false;
 	}
 	clear_selection (sh);
+	vterm_scroll_reset (sh->vt);
 	process_send (sh->proc, s, len);
 	return true;
 }
@@ -738,7 +766,7 @@ static bool
 tracks_mouse (const Window *wp)
 {
 	return shell_char_mode (wp->bp) && process_alive (wp->bp->shell->proc) &&
-		vterm_mouse_tracking (wp->bp->shell->vt);
+		vterm_mouse_tracking (wp->bp->shell->vt) && vterm_scroll_offset (wp->bp->shell->vt) == 0;
 }
 
 /* The window whose text area has screen cell `*y', `*x', which become
@@ -865,9 +893,9 @@ set_selection_end (Window *wp, int end, size_t y, size_t x)
 	int rows = vterm_rows (sh->vt), cols = vterm_cols (sh->vt);
 	int row = (int) MIN (y, (size_t) rows - 1), col = (int) MIN (x, (size_t) cols - 1);
 	/* The right half of a wide character is the character. */
-	if (col > 0 && vterm_cell (sh->vt, row, col)->width == 0)
+	if (col > 0 && vterm_view_cell (sh->vt, row, col)->width == 0)
 		col--;
-	sh->sel_row[end] = vterm_scrolled (sh->vt) + (size_t) row;
+	sh->sel_row[end] = vterm_scrolled (sh->vt) - vterm_scroll_offset (sh->vt) + (size_t) row;
 	sh->sel_col[end] = col;
 }
 
@@ -895,27 +923,40 @@ shell_select_extend (Window *wp, size_t y, size_t x)
 
 /* Put the selected text of the current terminal in the kill ring, and
    so on the clipboard; false if nothing is selected. Rows that have
-   scrolled off the screen are left out. */
+   fallen out of the scrollback are left out. */
 static bool
 copy_selection (void)
 {
 	Shell *sh = cur_bp->shell;
 	if (sh == NULL || sh->line_mode || !sh->selected)
 		return false;
-	size_t r0, r1, top = vterm_scrolled (sh->vt);
+	size_t r0, r1, scrolled = vterm_scrolled (sh->vt);
+	size_t sb_len = vterm_on_alt (sh->vt) ? 0 : vterm_scrollback_len (sh->vt);
+	size_t oldest = scrolled - sb_len;
 	int c0, c1, rows = vterm_rows (sh->vt), cols = vterm_cols (sh->vt);
 	selection_bounds (sh, &r0, &c0, &r1, &c1);
 	StrBuf sb;
 	sb_init (&sb);
-	for (size_t r = MAX (r0, top); r <= r1 && r < top + (size_t) rows; r++) {
+	size_t first = MAX (r0, oldest), last = scrolled + (size_t) rows;
+	for (size_t r = first; r <= r1 && r < last; r++) {
 		int from = r == r0 ? c0 : 0, to = r == r1 ? c1 : cols - 1;
-		if (r > MAX (r0, top))
+		if (r > first)
 			sb_addc (&sb, '\n');
-		const VCell *cells = vterm_cell (sh->vt, (int) (r - top), 0);
-		/* A wide character at the end is taken whole. */
-		if (to + 1 < cols && cells[to].width == 2)
-			to++;
-		add_cells (sh->vt, &sb, cells + from, (size_t) (to - from + 1));
+		const VCell *cells;
+		size_t ncells;
+		if (r < scrolled)
+			cells = vterm_scrollback_line (sh->vt, r - oldest, &ncells);
+		else {
+			cells = vterm_cell (sh->vt, (int) (r - scrolled), 0);
+			ncells = (size_t) cols;
+		}
+		if ((size_t) from < ncells) {
+			size_t end = MIN ((size_t) to, ncells - 1);
+			/* A wide character at the end is taken whole. */
+			if (end + 1 < ncells && cells[end].width == 2)
+				end++;
+			add_cells (sh->vt, &sb, cells + from, end - (size_t) from + 1);
+		}
 	}
 	estr_free (kill_ring_text);
 	kill_ring_text = NULL;
@@ -1277,7 +1318,9 @@ terminal_init (void)
 		       "panel is shown, C-g cancels it rather than going to the shell.\n"
 		       "\n"
 		       "A program that reads the mouse gets the clicks, drags and wheel\n"
-		       "in its window. Otherwise, dragging selects text on the screen and\n"
+		       "in its window. Otherwise, the mouse wheel and scroll bar move\n"
+		       "through the scrollback right in char mode (typing or pasting\n"
+		       "returns to the bottom), dragging selects text on the screen and\n"
 		       "copies it to the kill ring and the clipboard; M-w (Command-C in\n"
 		       "xzile-gui) copies the selection again. A click on a FILE:LINE[:COL]\n"
 		       "reference visits that place in the window on the left, splitting a\n"

@@ -262,6 +262,18 @@ calculate_highlight_region (Window *wp, Region *rp)
 static char *
 make_screen_pos (Window *wp)
 {
+	if (shell_char_mode (wp->bp)) {
+		double total, top;
+		shell_scroll_position (wp, &total, &top);
+		double range = total - (double) wp->eheight;
+		if (range <= 0)
+			return xstrdup ("All");
+		if (top <= 0)
+			return xstrdup ("Top");
+		if (top >= range)
+			return xstrdup ("Bot");
+		return xasprintf ("%2d%%", (int) (100.0 * top / range));
+	}
 	bool tv = window_top_visible (wp);
 	bool bv = window_bottom_visible (wp);
 
@@ -592,7 +604,7 @@ draw_scroll_bar (size_t topline, size_t leftcol, Window *wp)
 		return;
 	int x = (int) (leftcol + wp->ewidth);
 	TuiScroll s = { 0, 0, 0 };
-	if (!shell_char_mode (wp->bp) && !preview_showing (wp->bp)) {
+	if (!preview_showing (wp->bp)) {
 		window_scroll_position (wp, &s.total, &s.offset);
 		s.viewport = (double) wp->eheight;
 		/* Scrolled past the end: the thumb stays at the bottom. */

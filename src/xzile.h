@@ -439,10 +439,13 @@ void vterm_resize (VTerm *t, int rows, int cols);
 int vterm_rows (const VTerm *t);
 int vterm_cols (const VTerm *t);
 const VCell *vterm_cell (const VTerm *t, int y, int x);
+/* Cell at viewport row `y', column `x', taking the scrollback offset into account. */
+const VCell *vterm_view_cell (const VTerm *t, int y, int x);
 void vterm_cursor (const VTerm *t, int *y, int *x);
 bool vterm_cursor_visible (const VTerm *t);
 /* End synchronized output, as when the program has exited. */
 void vterm_end_sync (VTerm *t);
+bool vterm_on_alt (const VTerm *t);
 bool vterm_app_cursor (const VTerm *t);
 bool vterm_bracketed_paste (const VTerm *t);
 bool vterm_mouse_tracking (const VTerm *t);
@@ -455,6 +458,11 @@ bool vterm_mouse (VTerm *t, int button, enum VMouseAction action, int y, int x);
 size_t vterm_scrollback_len (const VTerm *t);
 /* How many lines have ever scrolled off the top of the main screen. */
 size_t vterm_scrolled (const VTerm *t);
+/* How many lines above the live screen the viewport is scrolled back (0 at bottom). */
+size_t vterm_scroll_offset (const VTerm *t);
+/* Scroll the viewport by `delta' rows (negative up into scrollback, positive down). */
+void vterm_scroll_view (VTerm *t, long delta);
+void vterm_scroll_reset (VTerm *t);
 const VCell *vterm_scrollback_line (const VTerm *t, size_t i, size_t *len);
 /* The size of a character cell in pixels, for pictures and reports;
    returns whether it changed. */
@@ -1114,6 +1122,7 @@ bool term_minibuf_active (void);
 void term_minibuf_enter (void);
 void term_minibuf_leave (void);
 void minibuf_set_reserved_height (size_t h);
+char *minibuf_sanitize_paste (const char *s, size_t len, size_t *out_len);
 
 /*--------------------------------------------------------------------------
  * Picker (picker.c, selectors.c).
@@ -1258,6 +1267,7 @@ void line_init (void);
 extern Estr *kill_ring_text;
 void maybe_destroy_kill_ring (void);
 void kill_ring_push (EstrView es);
+void kill_ring_set (const char *text, size_t len);
 void kill_ring_take_clipboard (void);
 
 /* paren.c */
@@ -1299,6 +1309,8 @@ Buffer *terminal_start (Buffer *bp, const char *name, const char *const *argv, c
 			const char *dir);
 bool shell_draw (Window *wp, size_t topline, size_t leftcol);
 bool shell_cursor (Window *wp, size_t *y, size_t *x);
+void shell_scroll (Window *wp, long n);
+void shell_scroll_position (const Window *wp, double *total, double *top);
 bool shell_send_paste (Buffer *bp, const char *text);
 /* Whether screen cell `y', `x' is in a terminal whose program reads
    the mouse. */

@@ -69,8 +69,33 @@ display_width_of (const char *s, size_t byte_len)
 	return col;
 }
 
+/* Normalize text pasted into a single-line prompt: strip trailing CR/LF
+   and turn embedded line breaks into single spaces. */
+char *
+minibuf_sanitize_paste (const char *s, size_t len, size_t *out_len)
+{
+	while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r'))
+		len--;
+	StrBuf sb;
+	sb_init (&sb);
+	for (size_t i = 0; i < len; i++) {
+		if (s[i] == '\r') {
+			sb_addc (&sb, ' ');
+			if (i + 1 < len && s[i + 1] == '\n')
+				i++;
+		} else if (s[i] == '\n')
+			sb_addc (&sb, ' ');
+		else if (s[i] != '\0')
+			sb_addc (&sb, s[i]);
+	}
+	if (out_len != NULL)
+		*out_len = sb.len;
+	return sb_take (&sb);
+}
+
 static void
-draw_read (const char *prompt, const char *val, size_t prompt_len, const char *match, size_t pointo)
+draw_read (const char *prompt, const char *val, size_t prompt_len, const char *match,
+	   size_t pointo, bool mark_active, size_t mark)
 {
 	size_t width = term_width ();
 	size_t val_len = strlen (val);
@@ -107,7 +132,19 @@ draw_read (const char *prompt, const char *val, size_t prompt_len, const char *m
 		n_col = dcol;
 	}
 
-	term_addstr (val + n);
+	if (mark_active && mark != pointo) {
+		size_t r0 = MIN (mark, pointo), r1 = MAX (mark, pointo);
+		size_t s0 = MAX (n, r0), s1 = MAX (n, r1);
+		if (s0 > n)
+			term_addnstr (val + n, s0 - n);
+		if (s1 > s0) {
+			term_apply_face (FACE_REGION);
+			term_addnstr (val + s0, s1 - s0);
+			term_apply_face (FACE_DEFAULT);
+		}
+		term_addstr (val + s1);
+	} else
+		term_addstr (val + n);
 	term_addstr (match);
 
 	/* Determine whether a right-overflow marker is needed. */
@@ -190,6 +227,8 @@ utf8_feed (Utf8Accum *acc, unsigned char b, char *out, size_t *out_len)
 typedef struct {
 	char *a;		/* The text being edited; NULL when cancelled. */
 	size_t pos;		/* Byte offset of the point in `a'. */
+	bool mark_active;
+	size_t mark;		/* Byte offset of the mark in `a'. */
 	Completion *cp;
 	int thistab, lasttab;
 	Utf8Accum accum;
@@ -200,6 +239,7 @@ set_text (ReadState *st, char *s)
 {
 	free (st->a);
 	st->a = s;
+	st->mark_active = false;
 }
 
 static void
@@ -312,6 +352,8 @@ term_minibuf_read (const char *prompt, const char *val, long pos, Completion *cp
 
 	ReadState st;
 	st.a = xstrdup (val);
+	st.mark_active = false;
+	st.mark = 0;
 	st.cp = cp;
 	st.thistab = 0;
 	st.lasttab = -1;
@@ -338,7 +380,7 @@ term_minibuf_read (const char *prompt, const char *val, long pos, Completion *cp
 			s = "";
 			break;
 		}
-		draw_read (prompt, st.a, prompt_len, s, st.pos);
+		draw_read (prompt, st.a, prompt_len, s, st.pos, st.mark_active, st.mark);
 
 		st.thistab = -1;
 		size_t len = strlen (st.a);
@@ -351,6 +393,10 @@ term_minibuf_read (const char *prompt, const char *val, long pos, Completion *cp
 			funcall ("suspend-emacs");
 			break;
 		case KBD_CANCEL:
+			break;
+		case KBD_CTRL | '@':
+			st.mark = st.pos;
+			st.mark_active = true;
 			break;
 		case KBD_CTRL | 'a':
 		case KBD_HOME:
@@ -374,21 +420,70 @@ term_minibuf_read (const char *prompt, const char *val, long pos, Completion *cp
 			else
 				ding ();
 			break;
+		case KBD_META | 'w': {
+			size_t from = st.mark_active ? MIN (st.pos, st.mark) : 0;
+			size_t to = st.mark_active ? MAX (st.pos, st.mark) : len;
+			if (to > from)
+				kill_ring_set (st.a + from, to - from);
+			else
+				ding ();
+			st.mark_active = false;
+			break;
+		}
+		case KBD_CTRL | 'w':
+			if (st.mark_active) {
+				size_t from = MIN (st.pos, st.mark);
+				size_t to = MAX (st.pos, st.mark);
+				if (to > from) {
+					kill_ring_set (st.a + from, to - from);
+					splice (&st, from, to, "", 0);
+					st.pos = from;
+				} else
+					ding ();
+				st.mark_active = false;
+			} else
+				ding ();
+			break;
 		case KBD_CTRL | 'k':
-			maybe_destroy_kill_ring ();
 			if (st.pos < len) {
-				kill_ring_push (ev_of (st.a + st.pos, len - st.pos, eol_lf));
+				kill_ring_set (st.a + st.pos, len - st.pos);
 				st.a[st.pos] = '\0';
 			} else
 				ding ();
+			st.mark_active = false;
 			break;
 		case KBD_CTRL | 'y':
-			if (kill_ring_text != NULL) {
-				splice (&st, st.pos, st.pos, kill_ring_text->text, strlen (kill_ring_text->text));
-				st.pos += strlen (kill_ring_text->text);
+			st.accum.n = 0;
+			kill_ring_take_clipboard ();
+			if (kill_ring_text != NULL && kill_ring_text->len > 0) {
+				size_t ins_len;
+				char *ins = minibuf_sanitize_paste (kill_ring_text->text, kill_ring_text->len, &ins_len);
+				if (ins_len > 0) {
+					splice (&st, st.pos, st.pos, ins, ins_len);
+					st.pos += ins_len;
+				} else
+					ding ();
+				free (ins);
 			} else
 				ding ();
+			st.mark_active = false;
 			break;
+		case KBD_BRACKETED_PASTE: {
+			st.accum.n = 0;
+			char *text = term_take_pending_paste ();
+			if (text != NULL && text[0] != '\0') {
+				size_t ins_len;
+				char *ins = minibuf_sanitize_paste (text, strlen (text), &ins_len);
+				if (ins_len > 0) {
+					splice (&st, st.pos, st.pos, ins, ins_len);
+					st.pos += ins_len;
+				}
+				free (ins);
+			}
+			free (text);
+			st.mark_active = false;
+			break;
+		}
 		case KBD_BS:
 			if (st.pos > 0) {
 				size_t new_pos = utf8_prev_char (st.a, len, st.pos);

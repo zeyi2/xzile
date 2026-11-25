@@ -1012,9 +1012,7 @@ edit_message (NewThread *nt, Keystroke key)
 			while (to < len && s[to] != '\n')
 				to++;
 		if (to > nt->pos) {
-			estr_free (kill_ring_text);
-			kill_ring_text = NULL;
-			kill_ring_push (ev_of (s + nt->pos, to - nt->pos, eol_lf));
+			kill_ring_set (s + nt->pos, to - nt->pos);
 			splice (nt, nt->pos, to, "", 0);
 		}
 		break;
@@ -1128,6 +1126,36 @@ handle_project_dropdown_key (NewThread *nt, Keystroke key, Utf8Pending *utf8)
 		splice_buf (&nt->proj_filter, &nt->proj_fpos, 0, nt->proj_fpos, "", 0);
 		filter_projects (nt);
 		return true;
+	case KBD_CTRL | 'y':
+		utf8->n = 0;
+		kill_ring_take_clipboard ();
+		if (kill_ring_text != NULL && kill_ring_text->len > 0) {
+			size_t ins_len;
+			char *ins = minibuf_sanitize_paste (kill_ring_text->text, kill_ring_text->len, &ins_len);
+			if (ins_len > 0) {
+				splice_buf (&nt->proj_filter, &nt->proj_fpos, nt->proj_fpos, nt->proj_fpos, ins, ins_len);
+				filter_projects (nt);
+			} else
+				ding ();
+			free (ins);
+		} else
+			ding ();
+		return true;
+	case KBD_BRACKETED_PASTE: {
+		utf8->n = 0;
+		char *text = term_take_pending_paste ();
+		if (text != NULL && text[0] != '\0') {
+			size_t ins_len;
+			char *ins = minibuf_sanitize_paste (text, strlen (text), &ins_len);
+			if (ins_len > 0) {
+				splice_buf (&nt->proj_filter, &nt->proj_fpos, nt->proj_fpos, nt->proj_fpos, ins, ins_len);
+				filter_projects (nt);
+			}
+			free (ins);
+		}
+		free (text);
+		return true;
+	}
 	default:
 		if (key <= 0xff && key >= 0x20 && key != 0x7f) {
 			char ch[4];
@@ -2272,8 +2300,9 @@ run (NewThread *nt)
 					choose (nt, key == KBD_HOME ? 0 : nt->dial.n - 1);
 				break;
 			case KBD_CTRL | 'y':
-				if (kill_ring_text != NULL)
-					type_text (nt, kill_ring_text->text, strlen (kill_ring_text->text));
+				kill_ring_take_clipboard ();
+				if (kill_ring_text != NULL && kill_ring_text->len > 0)
+					type_text (nt, kill_ring_text->text, kill_ring_text->len);
 				else
 					ding ();
 				break;

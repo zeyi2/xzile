@@ -127,6 +127,7 @@ struct VTerm {
 	ScrollLine *sb;		/* Scrollback ring. */
 	size_t sb_start, sb_len;
 	size_t scrolled;	/* Lines ever pushed to the scrollback. */
+	size_t view_offset;	/* Lines scrolled back from the live screen. */
 
 	enum ParseState state;
 	char inter;
@@ -218,6 +219,9 @@ push_scrollback (VTerm *t, const VCell *line)
 	sl->cells = xmalloc ((len ? len : 1) * sizeof (VCell));
 	memcpy (sl->cells, line, len * sizeof (VCell));
 	t->scrolled++;
+	/* Keep the same scrollback lines in view while scrolled up. */
+	if (t->view_offset > 0 && t->view_offset < t->sb_len)
+		t->view_offset++;
 }
 
 /* Scroll lines [top, bot] up by n. */
@@ -290,6 +294,7 @@ reset (VTerm *t)
 	t->g0_graphics = t->g1_graphics = t->shift_out = false;
 	t->on_alt = false;
 	t->screen = t->main;
+	t->view_offset = 0;
 	t->saved_main.x = t->saved_main.y = 0;
 	t->saved_main.attr = default_attr;
 	t->saved_alt = t->saved_main;
@@ -394,6 +399,8 @@ vterm_resize (VTerm *t, int rows, int cols)
 	t->top = 0;
 	t->bot = rows - 1;
 	t->synced = false;
+	if (t->view_offset > t->sb_len)
+		t->view_offset = t->sb_len;
 	reset_tabs (t);
 }
 
@@ -412,10 +419,34 @@ vterm_cols (const VTerm *t)
 	return t->cols;
 }
 
+static const VCell blank_cell = { ' ', 1, { VCOLOR_DEFAULT, VCOLOR_DEFAULT, 0, VCOLOR_DEFAULT }, 0, 0, 0, 0 };
+
 const VCell *
 vterm_cell (const VTerm *t, int y, int x)
 {
 	return &t->screen[(size_t) y * (size_t) t->cols + (size_t) x];
+}
+
+const VCell *
+vterm_view_cell (const VTerm *t, int y, int x)
+{
+	if (y < 0 || y >= t->rows || x < 0 || x >= t->cols)
+		return &blank_cell;
+	size_t off = t->on_alt ? 0 : t->view_offset;
+	if (off == 0)
+		return &t->screen[(size_t) y * (size_t) t->cols + (size_t) x];
+	size_t line = t->sb_len - off + (size_t) y;
+	if (line < t->sb_len) {
+		const ScrollLine *sl = &t->sb[(t->sb_start + line) % SCROLLBACK_LINES];
+		if ((size_t) x >= sl->len)
+			return &blank_cell;
+		const VCell *c = &sl->cells[x];
+		if (c->width == 2 && x + 1 >= t->cols)
+			return &blank_cell;
+		return c;
+	}
+	int sy = (int) (line - t->sb_len);
+	return &t->screen[(size_t) sy * (size_t) t->cols + (size_t) x];
 }
 
 void
@@ -435,6 +466,12 @@ void
 vterm_end_sync (VTerm *t)
 {
 	t->synced = false;
+}
+
+bool
+vterm_on_alt (const VTerm *t)
+{
+	return t->on_alt;
 }
 
 bool
@@ -465,6 +502,38 @@ size_t
 vterm_scrolled (const VTerm *t)
 {
 	return t->scrolled;
+}
+
+size_t
+vterm_scroll_offset (const VTerm *t)
+{
+	return t->on_alt ? 0 : t->view_offset;
+}
+
+void
+vterm_scroll_view (VTerm *t, long delta)
+{
+	if (t->on_alt || delta == 0)
+		return;
+	if (delta < 0) {
+		size_t up = (size_t) (-(delta + 1)) + 1;
+		if (up > t->sb_len - t->view_offset)
+			t->view_offset = t->sb_len;
+		else
+			t->view_offset += up;
+	} else {
+		size_t down = (size_t) delta;
+		if (down >= t->view_offset)
+			t->view_offset = 0;
+		else
+			t->view_offset -= down;
+	}
+}
+
+void
+vterm_scroll_reset (VTerm *t)
+{
+	t->view_offset = 0;
 }
 
 const VCell *
@@ -810,6 +879,7 @@ set_alt_screen (VTerm *t, bool on, bool clear)
 		return;
 	t->on_alt = on;
 	t->screen = on ? t->alt : t->main;
+	t->view_offset = 0;
 	if (on && clear) {
 		VAttr saved = t->attr;
 		t->attr = default_attr;
@@ -1068,6 +1138,7 @@ csi_dispatch (VTerm *t, char f)
 			for (size_t i = 0; i < t->sb_len; i++)
 				free (t->sb[(t->sb_start + i) % SCROLLBACK_LINES].cells);
 			t->sb_start = t->sb_len = 0;
+			t->view_offset = 0;
 			break;
 		}
 		t->wrap_pending = false;
