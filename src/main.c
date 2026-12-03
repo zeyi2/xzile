@@ -50,26 +50,31 @@ void
 zile_exit (int reason)
 {
 	if (reason == EXIT_SUCCESS) {
+		session_save ();
 		recentf_save ();
 		term_finish ();
 		remote_shutdown ();
 	}
 	else {
 		term_close ();
-		fprintf (stderr, "Trying to save modified buffers (if any)...\n");
-		char package_upper[sizeof PACKAGE];
-		for (size_t i = 0; i < sizeof PACKAGE; i++)
-			package_upper[i] = (char) toupper ((unsigned char) PACKAGE[i]);
-		for (Buffer *bp = head_bp; bp != NULL; bp = bp->next)
-			if (bp->modified && !bp->nosave) {
-				char *name = xasprintf ("%s.%sSAVE", buffer_get_filename_or_name (bp), package_upper);
-				fprintf (stderr, "Saving %s...\n", name);
-				write_to_disk (bp, name, S_IRUSR | S_IWUSR);
-				free (name);
-			}
-		if (reason == EXIT_COREDUMP)
-			abort ();
-		remote_shutdown ();
+		if (reason == EXIT_SIGNAL && session_active () && session_save ()) {
+			remote_shutdown ();
+		} else {
+			fprintf (stderr, "Trying to save modified buffers (if any)...\n");
+			char package_upper[sizeof PACKAGE];
+			for (size_t i = 0; i < sizeof PACKAGE; i++)
+				package_upper[i] = (char) toupper ((unsigned char) PACKAGE[i]);
+			for (Buffer *bp = head_bp; bp != NULL; bp = bp->next)
+				if (bp->modified && !bp->nosave) {
+					char *name = xasprintf ("%s.%sSAVE", buffer_get_filename_or_name (bp), package_upper);
+					fprintf (stderr, "Saving %s...\n", name);
+					write_to_disk (bp, name, S_IRUSR | S_IWUSR);
+					free (name);
+				}
+			if (reason == EXIT_COREDUMP)
+				abort ();
+			remote_shutdown ();
+		}
 	}
 
 	lsp_shutdown (reason == EXIT_SUCCESS);
@@ -115,6 +120,7 @@ enum OptionId {
 	OPT_NO_INIT_FILE,
 	OPT_FUNCALL,
 	OPT_LOAD,
+	OPT_SESSION,
 	OPT_DEBUG_LOG,
 	OPT_DEBUG_CATEGORIES,
 	OPT_HELP,
@@ -134,6 +140,7 @@ static const Option options[] = {
 	{ OPT_NO_INIT_FILE, "no-init-file", 'q', false, "", "do not load ~/." PACKAGE },
 	{ OPT_FUNCALL, "funcall", 'f', true, "FUNC", "call " PACKAGE_NAME " Lisp function FUNC with no arguments" },
 	{ OPT_LOAD, "load", 'l', true, "FILE", "load " PACKAGE_NAME " Lisp FILE using the load function" },
+	{ OPT_SESSION, "session", '\0', true, "NAME", "save and restore editor session NAME" },
 	{ OPT_DEBUG_LOG, "debug-log", '\0', true, "FILE", "append debug logs to FILE" },
 	{ OPT_DEBUG_CATEGORIES, "debug-categories", '\0', true, "CATS", "comma-separated debug categories, e.g. syntax,filetype" },
 	{ OPT_HELP, "help", '\0', false, "", "display this help message and exit" },
@@ -248,6 +255,9 @@ handle_option (const Option *opt, const char *optarg, const char *argv0, bool *q
 		add_cmd_arg (ARG_LOADFILE, a != NULL ? a : xstrdup (optarg), 0);
 		break;
 	}
+	case OPT_SESSION:
+		session_set_name (optarg);
+		break;
 	case OPT_DEBUG_LOG:
 		debug_set_log_path (optarg);
 		break;
@@ -370,6 +380,7 @@ main (int argc, char **argv)
 	archive_mode_init ();
 	amp_mode_init ();
 	selectors_init ();
+	session_init ();
 	eval_init ();
 	file_init ();
 	funcs_init ();
@@ -421,12 +432,19 @@ main (int argc, char **argv)
 		free (home);
 		recentf_load ();
 		locations_load ();
+		if (!session_active ()) {
+			const char *env_sess = getenv ("XZILE_SESSION");
+			if (env_sess != NULL && env_sess[0] != '\0')
+				session_set_name (env_sess);
+		}
 	}
 
+	bool restored_session = session_restore ();
+
 	/* Create the splash buffer & message only if no files, function or
-	   load file is specified on the command line, and there has been no
-	   error. */
-	if (ncmd_args == 0 && minibuf_no_error () && !get_variable_bool ("inhibit-splash-screen")) {
+	   load file is specified on the command line, no session was restored,
+	   and there has been no error. */
+	if (!restored_session && ncmd_args == 0 && minibuf_no_error () && !get_variable_bool ("inhibit-splash-screen")) {
 		Buffer *bp = create_auto_buffer ("*" PACKAGE_NAME "*");
 		buffer_switch_to (bp, true);
 		bprintf ("%s", splash_str);
@@ -460,21 +478,24 @@ main (int argc, char **argv)
 	}
 	lastflag |= FLAG_NEED_RESYNC;
 
-	/* Set up screen according to number of files loaded. */
-	Buffer *last_bp = NULL;
-	int files = 0;
-	for (Buffer *bp = head_bp; bp != NULL; bp = bp->next) {
-		/* Last buffer that isn't *scratch*. */
-		if (bp->next != NULL && bp->next->next == NULL)
-			last_bp = bp;
-		files++;
+	/* Set up screen according to number of files loaded (unless restored
+	   from a saved session layout). */
+	if (!restored_session) {
+		Buffer *last_bp = NULL;
+		int files = 0;
+		for (Buffer *bp = head_bp; bp != NULL; bp = bp->next) {
+			/* Last buffer that isn't *scratch*. */
+			if (bp->next != NULL && bp->next->next == NULL)
+				last_bp = bp;
+			files++;
+		}
+		if (files == 3) { /* *scratch* and two files. */
+			funcall ("split-window");
+			buffer_switch_to (last_bp, true);
+			funcall ("other-window");
+		} else if (files > 3) /* More than two files. */
+			funcall ("list-buffers");
 	}
-	if (files == 3) { /* *scratch* and two files. */
-		funcall ("split-window");
-		buffer_switch_to (last_bp, true);
-		funcall ("other-window");
-	} else if (files > 3) /* More than two files. */
-		funcall ("list-buffers");
 
 	/* Reinitialise the scratch buffer to catch settings */
 	if (buffer_is_live (scratch_bp))

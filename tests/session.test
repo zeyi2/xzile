@@ -1,0 +1,76 @@
+#!/bin/sh
+# Session persistence: WinNode split tree, unsaved dirty drafts, and *scratch*.
+#
+# Copyright (c) 2026 Zeyi2 <zeyi2@nekoarch.cc>
+#
+# This file is part of XZile.
+
+set -u
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/xzile-session.XXXXXX") || exit 1
+trap 'rm -rf "$work"' EXIT
+
+home="$work/home"
+mkdir -p "$home"
+
+printf 'alpha\nbeta\n' > "$work/a.txt"
+printf 'second\nfile\n' > "$work/b.txt"
+
+# Run 1: Start on a.txt (single file so startup auto-split does not trigger),
+# then build a 3-pane layout interactively:
+#   C-x 3 (split cols) -> C-x o -> open b.txt -> type "DIRTY_DRAFT "
+#   -> C-x 2 (split rows) -> C-x o -> switch to *scratch* -> type "SCRATCH_KEEP"
+#   -> C-x o -> C-x o (focus back on b.txt) -> C-x C-c (answer n, yes to keep b.txt unsaved).
+cat > "$work/step1.el" <<EOF
+(execute-kbd-macro "\\C-x3\\C-xo\\C-x\\C-f$work/b.txt\\rDIRTY_DRAFT \\C-x2\\C-xo\\C-xb*scratch*\\r\\M->SCRATCH_KEEP\\C-xo\\C-xo\\C-x\\C-cnyes\\r")
+EOF
+
+errors=$(HOME="$home" "$XZILE" -q --session test1 "$work/a.txt" --load "$work/step1.el" </dev/null 2>&1 >/dev/null)
+status=$?
+[ $status -eq 0 ] && [ -z "$errors" ] || { echo "step1 failed ($status): $errors"; exit 1; }
+
+# Verify b.txt on disk was NOT overwritten yet.
+if grep -q "DIRTY_DRAFT" "$work/b.txt"; then
+	echo "b.txt should still be unmodified on disk"
+	exit 1
+fi
+
+state="$home/.xzile.d/sessions/test1/state"
+[ -f "$state" ] || { echo "missing session state file"; exit 1; }
+
+# Verify both split kinds (C and R) and 3 leaves were saved.
+grep -q '^S	C	' "$state" || { echo "missing column split in state:"; cat "$state"; exit 1; }
+grep -q '^S	R	' "$state" || { echo "missing row split in state:"; cat "$state"; exit 1; }
+leaves=$(grep -c '^L	' "$state")
+[ "$leaves" -eq 3 ] || { echo "expected 3 leaves, got $leaves:"; cat "$state"; exit 1; }
+
+# Run 2: Restore session with NO file arguments.
+# Focused window must be b.txt with its unsaved dirty draft intact (modified=true),
+# so save-buffer immediately writes DIRTY_DRAFT to b.txt. Also verify *scratch*
+# kept SCRATCH_KEEP and all 3 windows were restored cleanly.
+cat > "$work/step2.el" <<EOF
+(execute-kbd-macro "\\C-x\\C-s\\C-xo\\C-x\\C-w$work/scratch.out\\r\\C-x\\C-c")
+EOF
+
+errors=$(HOME="$home" "$XZILE" -q --session test1 --load "$work/step2.el" </dev/null 2>&1 >/dev/null)
+status=$?
+[ $status -eq 0 ] && [ -z "$errors" ] || { echo "step2 failed ($status): $errors"; exit 1; }
+
+grep -q '^DIRTY_DRAFT second$' "$work/b.txt" || {
+	echo "restored dirty draft not saved from b.txt:"
+	cat "$work/b.txt"
+	exit 1
+}
+
+grep -q 'SCRATCH_KEEP' "$work/scratch.out" || {
+	echo "restored *scratch* content missing:"
+	cat "$work/scratch.out"
+	exit 1
+}
+
+# Verify no stray .XZILESAVE files exist.
+for f in "$work"/*.XZILESAVE; do
+	[ -e "$f" ] && { echo "unexpected save file: $f"; exit 1; }
+done
+
+exit 0

@@ -93,6 +93,7 @@ CORE_OBJS = \
 	src/screen.o \
 	src/search.o \
 	src/selectors.o \
+	src/session.o \
 	src/shell.o \
 	src/speech.o \
 	src/syntax.o \

@@ -133,6 +133,15 @@ wm_split (Window *wp, enum SplitKind kind)
 		replace_leaf_with_split (leaf, kind, wp, newwp);
 }
 
+void
+wm_split_raw (Window *wp, enum SplitKind kind, double ratio)
+{
+	wm_split (wp, kind);
+	WinNode *leaf = find_leaf_for (wp);
+	if (leaf != NULL && leaf->parent != NULL)
+		leaf->parent->ratio = ratio;
+}
+
 static void
 wm_split_rows (Window *wp)
 {

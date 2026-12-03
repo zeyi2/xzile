@@ -1145,6 +1145,20 @@ user_shell (void)
 	return xstrdup (shell != NULL && shell[0] != '\0' ? shell : "/bin/sh");
 }
 
+Buffer *
+terminal_restore_shell (const char *name, const char *dir)
+{
+	char *shell = user_shell ();
+	char *base = path_basename (shell);
+	char *argv0 = xstrcat3 ("-", base, "");
+	const char *argv[] = { argv0, NULL };
+	bool ok = start_terminal (NULL, name, argv, shell, base, NULL, NULL, dir);
+	free (argv0);
+	free (base);
+	free (shell);
+	return ok ? cur_bp : NULL;
+}
+
 /* The name of terminal buffers called `base' for `r': on another
    machine, its label is added, so that each machine has its own. */
 static char *

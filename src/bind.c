@@ -385,6 +385,7 @@ call_command (LispFunc *f, long uniarg, Args *args)
 	if (command_depth == 0) {
 		speech_after_command ();
 		lsp_after_command ();
+		session_after_command ();
 	}
 	return ok;
 }

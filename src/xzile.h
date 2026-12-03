@@ -982,6 +982,7 @@ void window_show_buffer (Window *wp, Buffer *bp, size_t o);
 void window_init (void);
 
 enum SplitKind { SPLIT_ROWS, SPLIT_COLS };
+void wm_split_raw (Window *wp, enum SplitKind kind, double ratio);
 
 typedef struct WinNode {
 	struct WinNode *parent;
@@ -1307,6 +1308,7 @@ unsigned long shell_session (const Buffer *bp);
    having said why, if `argv' cannot be started. */
 Buffer *terminal_start (Buffer *bp, const char *name, const char *const *argv, const char *program,
 			const char *dir);
+Buffer *terminal_restore_shell (const char *name, const char *dir);
 bool shell_draw (Window *wp, size_t topline, size_t leftcol);
 bool shell_cursor (Window *wp, size_t *y, size_t *x);
 void shell_scroll (Window *wp, long n);
@@ -1602,6 +1604,15 @@ void markdown_mode_init (void);
 /* bookmark.c */
 void bookmarks_load (void);
 void bookmark_init (void);
+
+/* session.c */
+void session_set_name (const char *name);
+const char *session_get_name (void);
+bool session_active (void);
+bool session_save (void);
+bool session_restore (void);
+void session_after_command (void);
+void session_init (void);
 
 /* search.c */
 /* While an incremental search or query-replace runs in the buffer of
