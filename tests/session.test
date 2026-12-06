@@ -13,6 +13,14 @@ trap 'rm -rf "$work"' EXIT
 home="$work/home"
 mkdir -p "$home"
 
+# Include a real ~/.xzile init file executing Lisp commands during startup,
+# verifying startup init never autosaves over a saved session before restore.
+cat > "$home/.xzile" <<'EOF'
+(setq standard-indent 4)
+(setq tab-width 4)
+(setq indent-tabs-mode nil)
+EOF
+
 printf 'alpha\nbeta\n' > "$work/a.txt"
 printf 'second\nfile\n' > "$work/b.txt"
 
@@ -25,7 +33,7 @@ cat > "$work/step1.el" <<EOF
 (execute-kbd-macro "\\C-x3\\C-xo\\C-x\\C-f$work/b.txt\\rDIRTY_DRAFT \\C-x2\\C-xo\\C-xb*scratch*\\r\\M->SCRATCH_KEEP\\C-xo\\C-xo\\C-x\\C-cnyes\\r")
 EOF
 
-errors=$(HOME="$home" "$XZILE" -q --session test1 "$work/a.txt" --load "$work/step1.el" </dev/null 2>&1 >/dev/null)
+errors=$(HOME="$home" "$XZILE" --session test1 "$work/a.txt" --load "$work/step1.el" </dev/null 2>&1 >/dev/null)
 status=$?
 [ $status -eq 0 ] && [ -z "$errors" ] || { echo "step1 failed ($status): $errors"; exit 1; }
 
@@ -52,7 +60,7 @@ cat > "$work/step2.el" <<EOF
 (execute-kbd-macro "\\C-x\\C-s\\C-xo\\C-x\\C-w$work/scratch.out\\r\\C-x\\C-c")
 EOF
 
-errors=$(HOME="$home" "$XZILE" -q --session test1 --load "$work/step2.el" </dev/null 2>&1 >/dev/null)
+errors=$(HOME="$home" "$XZILE" --session test1 --load "$work/step2.el" </dev/null 2>&1 >/dev/null)
 status=$?
 [ $status -eq 0 ] && [ -z "$errors" ] || { echo "step2 failed ($status): $errors"; exit 1; }
 

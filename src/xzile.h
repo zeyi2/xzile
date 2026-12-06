@@ -1609,6 +1609,8 @@ void bookmark_init (void);
 void session_set_name (const char *name);
 const char *session_get_name (void);
 bool session_active (void);
+bool session_is_ready (void);
+void session_enable_autosave (void);
 bool session_save (void);
 bool session_restore (void);
 void session_after_command (void);

@@ -50,14 +50,15 @@ void
 zile_exit (int reason)
 {
 	if (reason == EXIT_SUCCESS) {
-		session_save ();
+		if (session_is_ready ())
+			session_save ();
 		recentf_save ();
 		term_finish ();
 		remote_shutdown ();
 	}
 	else {
 		term_close ();
-		if (reason == EXIT_SIGNAL && session_active () && session_save ()) {
+		if (reason == EXIT_SIGNAL && session_is_ready () && session_save ()) {
 			remote_shutdown ();
 		} else {
 			fprintf (stderr, "Trying to save modified buffers (if any)...\n");
@@ -440,6 +441,7 @@ main (int argc, char **argv)
 	}
 
 	bool restored_session = session_restore ();
+	session_enable_autosave ();
 
 	/* Create the splash buffer & message only if no files, function or
 	   load file is specified on the command line, no session was restored,

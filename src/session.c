@@ -30,6 +30,7 @@
 #define AUTOSAVE_INTERVAL_MS 3000
 
 static char *session_name = NULL;
+static bool session_ready = false;
 static bool session_restoring = false;
 static bool session_saving = false;
 static uint64_t last_saved_fp = 0;
@@ -74,6 +75,12 @@ bool
 session_active (void)
 {
 	return session_name != NULL;
+}
+
+bool
+session_is_ready (void)
+{
+	return session_name != NULL && session_ready;
 }
 
 static char *
@@ -476,9 +483,22 @@ session_save (void)
 }
 
 void
+session_enable_autosave (void)
+{
+	if (session_name == NULL)
+		return;
+	session_ready = true;
+	if (!have_saved_fp && head_bp != NULL && root_node != NULL) {
+		last_saved_fp = session_fingerprint ();
+		have_saved_fp = true;
+		last_save_ms = monotonic_ms ();
+	}
+}
+
+void
 session_after_command (void)
 {
-	if (session_name == NULL || session_restoring || session_saving)
+	if (session_name == NULL || !session_ready || session_restoring || session_saving)
 		return;
 	int64_t now = monotonic_ms ();
 	if (have_saved_fp && now - last_save_ms < AUTOSAVE_INTERVAL_MS)
