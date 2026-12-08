@@ -221,7 +221,7 @@ bool
 resize_window_layout (Window *wp, int delta, bool vertical)
 {
 	WinNode *leaf = find_leaf_for (wp);
-	if (leaf == NULL)
+	if (leaf == NULL || delta == 0)
 		return false;
 
 	WinNode *split = leaf->parent;
@@ -232,28 +232,12 @@ resize_window_layout (Window *wp, int delta, bool vertical)
 		if (split->kind == needed_kind) {
 			bool is_left_top = split->left_or_top == child;
 			size_t total_size = vertical ? split->height : split->width;
-			size_t current_part_size = (size_t) ((double) total_size * split->ratio);
-
-			if (!is_left_top)
-				current_part_size = total_size - current_part_size;
-
-			int new_size = (int) current_part_size + delta;
-			if (new_size > (int) total_size - 2)
-				new_size = (int) total_size - 2;
-			if (new_size < 2)
-				new_size = 2;
-			if (new_size == (int) current_part_size)
+			size_t cur = first_size (split, total_size);
+			long target = is_left_top ? (long) cur + delta : (long) cur - delta;
+			if (layout_resize_split (split, (size_t) MAX (target, 0)))
+				return true;
+			if (delta < 0)
 				return false;
-			double new_ratio = is_left_top
-				? (double) new_size / (double) total_size
-				: (double) ((int) total_size - new_size) / (double) total_size;
-
-			if (new_ratio < 0.05)
-				new_ratio = 0.05;
-			if (new_ratio > 0.95)
-				new_ratio = 0.95;
-			split->ratio = new_ratio;
-			return true;
 		}
 		child = split;
 		split = split->parent;

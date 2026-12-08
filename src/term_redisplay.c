@@ -385,15 +385,6 @@ window_by_id (unsigned long id)
 	return NULL;
 }
 
-static void
-keep_point_visible (WinNode *leaf, void *data)
-{
-	(void) data;
-	Window *wp = leaf->wp;
-	if (wp->topdelta >= wp->eheight)
-		wp->topdelta = wp->eheight > 0 ? wp->eheight - 1 : 0;
-}
-
 /* A press on a divider, or on a mode line that is one, starts a drag
    that resizes the windows either side; a double click shares the space
    equally. A release where it was pressed is a click on the part of the
@@ -429,10 +420,10 @@ chrome_event (const TuiEvent *ev, void *data)
 		if (split == NULL || (unsigned long) ev->state[1] != layout_generation ())
 			return true;
 		long size = ev->state[3] - ev->state[2] + (split->kind == SPLIT_ROWS ? y : x);
-		if (layout_resize_split (split, (size_t) MAX (size, 0))) {
+		/* Keep each window's topdelta unchanged so the top line of the
+		   lower window moves with the divider rather than being covered. */
+		if (layout_resize_split (split, (size_t) MAX (size, 0)))
 			update_windows_geometry (0, 0, term_width (), get_main_window_height ());
-			winnode_each_leaf (root_node, keep_point_visible, NULL);
-		}
 		return true;
 	}
 	case TUI_RELEASE:
@@ -845,11 +836,14 @@ term_redraw_cursor (void)
 		term_move (cur_topline, cur_leftcol);
 		return;
 	}
-	term_set_cursor_visible (true);
-	if (cursor_found)
+	if (cursor_found) {
+		term_set_cursor_visible (true);
 		term_move (cursor_y, cur_leftcol + cur_wp->gutter_width + cursor_x);
-	else
-		term_move (cur_topline + MIN (cur_wp->topdelta, cur_wp->eheight - 1), cur_leftcol + cur_wp->gutter_width + col);
+	} else {
+		term_set_cursor_visible (false);
+		term_move (cur_topline + (cur_wp->eheight > 0 ? cur_wp->eheight - 1 : 0),
+			   cur_leftcol + cur_wp->gutter_width);
+	}
 }
 
 /*

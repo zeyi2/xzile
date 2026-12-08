@@ -1,0 +1,228 @@
+#!/bin/sh
+# Vertical split resizing: dragging the horizontal divider moves the lower
+# buffer with the divider rather than covering its top lines, keyboard
+# resizing steps accurately, and interaction restores an off-screen point.
+#
+# Copyright (c) 2026 Zeyi2 <zeyi2@nekoarch.cc>
+#
+# This file is part of XZile.
+#
+# XZile is free software; you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 3, or (at your option)
+# any later version.
+#
+# XZile is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, see <https://www.gnu.org/licenses/>.
+
+set -u
+
+command -v python3 >/dev/null 2>&1 || exit 0
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/xzile-vresize.XXXXXX") || exit 1
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/home"
+
+i=1
+while [ "$i" -le 50 ]; do
+	printf 'TOP-%02d\n' "$i"
+	i=$((i + 1))
+done > "$work/top.txt"
+
+i=1
+while [ "$i" -le 50 ]; do
+	printf 'BOT-%02d\n' "$i"
+	i=$((i + 1))
+done > "$work/bot.txt"
+
+cat > "$work/drive.py" <<'PY'
+import fcntl, os, pty, re, select, struct, sys, termios, time, unicodedata
+
+EDITOR = sys.argv[1]
+WORK = sys.argv[2]
+TOP_FILE = os.path.join(WORK, 'top.txt')
+BOT_FILE = os.path.join(WORK, 'bot.txt')
+
+class Session:
+    def __init__(self, args, rows=20, cols=50):
+        self.rows = rows
+        self.cols = cols
+        self.cells = [[' '] * cols for _ in range(rows)]
+        self.y = 0
+        self.x = 0
+        self.cursor_vis = True
+        self.pending = ''
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.environ['TERM'] = 'xterm-256color'
+            os.environ['HOME'] = os.path.join(WORK, 'home')
+            os.environ.pop('LINES', None)
+            os.environ.pop('COLUMNS', None)
+            os.execv(EDITOR, [EDITOR, '--no-init-file'] + args)
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
+        self.pump(0.35)
+
+    def feed(self, text):
+        text = self.pending + text
+        self.pending = ''
+        i = 0
+        while i < len(text):
+            c = text[i]
+            if c == '\x1b':
+                m = re.compile(r'\x1b\[([?0-9;]*)([A-Za-z])').match(text, i)
+                if not m:
+                    if len(text) - i < 16:
+                        self.pending = text[i:]
+                        return
+                    i += 1
+                    continue
+                p, f = m.group(1), m.group(2)
+                if f == 'H':
+                    a = (p.split(';') + ['1', '1'])[:2] if p else ['1', '1']
+                    self.y, self.x = int(a[0] or 1) - 1, int(a[1] or 1) - 1
+                elif f == 'J':
+                    for r in range(self.rows):
+                        self.cells[r] = [' '] * self.cols
+                elif f == 'l' and p == '?25':
+                    self.cursor_vis = False
+                elif f == 'h' and p == '?25':
+                    self.cursor_vis = True
+                i = m.end()
+                continue
+            i += 1
+            w = 0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in 'WF' else 1
+            if c >= ' ' and w > 0 and 0 <= self.y < self.rows and 0 <= self.x < self.cols:
+                self.cells[self.y][self.x] = c
+                if w == 2 and self.x + 1 < self.cols:
+                    self.cells[self.y][self.x + 1] = ''
+            self.x += w
+
+    def pump(self, secs=0.15):
+        end = time.time() + secs
+        while True:
+            left = end - time.time()
+            if left <= 0:
+                return
+            if select.select([self.fd], [], [], left)[0]:
+                try:
+                    data = os.read(self.fd, 65536)
+                except OSError:
+                    return
+                if not data:
+                    return
+                self.feed(data.decode('utf-8', 'replace'))
+
+    def send(self, data, secs=0.15):
+        os.write(self.fd, data)
+        self.pump(secs)
+
+    def mouse(self, cb, r, c, final='M', secs=0.1):
+        self.send(f'\x1b[<{cb};{c + 1};{r + 1}{final}'.encode(), secs)
+
+    def row(self, r):
+        return ''.join(self.cells[r])
+
+    def dump(self):
+        return '\n'.join(f'{r:2d}| {self.row(r).rstrip()}' for r in range(self.rows))
+
+    def close(self):
+        self.send(b'\x18\x03', 0.1)
+        try:
+            os.kill(self.pid, 9)
+        except OSError:
+            pass
+        os.waitpid(self.pid, 0)
+
+def check(cond, msg, sess):
+    if not cond:
+        print(f'FAIL: {msg}\ncursor=({sess.y},{sess.x}) vis={sess.cursor_vis}\n{sess.dump()}')
+        sess.close()
+        sys.exit(1)
+
+# 1. Dragging divider down when bottom buffer's point is at the bottom row:
+#    BOT-01 must move down with the divider instead of being covered, cursor
+#    hides while off-screen, and dragging back up restores the view and cursor.
+s = Session([TOP_FILE, BOT_FILE], rows=20, cols=50)
+s.send(b'\x0e' * 8)
+check(s.row(9).startswith('BOT-01'), 'initial row 9 should be BOT-01', s)
+check(s.row(17).startswith('BOT-09'), 'initial row 17 should be BOT-09', s)
+check(s.y == 17 and s.cursor_vis, 'initial cursor should be visible at row 17', s)
+
+s.mouse(0, 8, 2, 'M')
+for target in (9, 11, 14):
+    s.mouse(32, target, 2, 'M')
+    check('top.txt' in s.row(target), f'divider should be at row {target}', s)
+    check(s.row(target + 1).startswith('BOT-01'), f'BOT-01 should follow divider to row {target + 1}', s)
+    check(not s.cursor_vis, f'cursor should be hidden while point is below row {target}', s)
+
+# Drag back up to row 8: BOT-01..BOT-09 and cursor at row 17 must return intact.
+s.mouse(32, 8, 2, 'M')
+s.mouse(0, 8, 2, 'm')
+check(s.row(9).startswith('BOT-01'), 'BOT-01 should return to row 9 after dragging back up', s)
+check(s.row(17).startswith('BOT-09'), 'BOT-09 should return to row 17 after dragging back up', s)
+check(s.y == 17 and s.cursor_vis, 'cursor should reappear at row 17 after dragging back up', s)
+s.close()
+
+# 2. Clicking a visible row while point is off-screen moves point without
+#    scrolling; pressing C-p or typing brings an off-screen point back into view.
+s = Session([TOP_FILE, BOT_FILE], rows=20, cols=50)
+s.send(b'\x0e' * 8)
+s.mouse(0, 8, 2, 'M')
+s.mouse(32, 14, 2, 'M')
+s.mouse(0, 14, 2, 'm')
+check(s.row(15).startswith('BOT-01') and not s.cursor_vis, 'setup off-screen state', s)
+s.mouse(0, 16, 2, 'M')
+s.mouse(0, 16, 2, 'm')
+check(s.row(15).startswith('BOT-01'), 'clicking BOT-02 should not jump scroll', s)
+check(s.y == 16 and s.x == 2 and s.cursor_vis, 'cursor should move to clicked BOT-02 cell', s)
+s.close()
+
+s = Session([TOP_FILE, BOT_FILE], rows=20, cols=50)
+s.send(b'\x0e' * 8)
+s.mouse(0, 8, 2, 'M')
+s.mouse(32, 14, 2, 'M')
+s.mouse(0, 14, 2, 'm')
+s.send(b'\x10')  # C-p from off-screen BOT-09 -> BOT-08 should come into view
+check(s.cursor_vis and 'BOT-08' in s.row(s.y), 'C-p should bring off-screen point into view', s)
+s.close()
+
+s = Session([TOP_FILE, BOT_FILE], rows=20, cols=50)
+s.send(b'\x0e' * 8)
+s.mouse(0, 8, 2, 'M')
+s.mouse(32, 14, 2, 'M')
+s.mouse(0, 14, 2, 'm')
+s.send(b'Z')  # typing on off-screen line should bring point into view
+check(s.cursor_vis and 'ZBOT-09' in s.row(s.y), 'typing should bring off-screen point into view', s)
+s.send(b'\x1f')  # undo so quit does not prompt
+s.close()
+
+# 3. Keyboard vertical resizing: repeated C-x ^ does not stick on rounding,
+#    and C-u 5 M-x shrink-window shrinks by 5 (not picker-skewed 7).
+s = Session([TOP_FILE, BOT_FILE], rows=24, cols=60)
+s.send(b'\x18o')  # top window
+s.send(b'\x18^' * 6)
+check('top.txt' in s.row(16), 'six C-x ^ presses should move divider from row 10 to 16', s)
+check(s.row(17).startswith('BOT-01'), 'BOT-01 should sit directly below divider at row 17', s)
+s.close()
+
+s = Session([TOP_FILE, BOT_FILE], rows=24, cols=60)
+s.send(b'\x155\x1bxshrink-window\r', 0.25)
+check('top.txt' in s.row(15), 'C-u 5 M-x shrink-window should move divider from row 10 to 15', s)
+check(s.row(16).startswith('BOT-01'), 'BOT-01 should sit directly below divider at row 16', s)
+s.close()
+
+# 4. Splitting vertically when cursor is in the lower half recenters both windows.
+s = Session([BOT_FILE], rows=24, cols=60)
+s.send(b'\x0e' * 18)  # point at BOT-19 in lower half
+s.send(b'\x182')      # split-window
+check(any('BOT-19' in s.row(r) for r in range(0, 10)), 'top window after C-x 2 should show BOT-19', s)
+check(any('BOT-19' in s.row(r) for r in range(11, 22)), 'bottom window after C-x 2 should show BOT-19', s)
+s.close()
+PY
+
+exec python3 "$work/drive.py" "$XZILE" "$work"

@@ -327,6 +327,13 @@ bracketed_paste_command (void)
 		else if (strchr (text, '\r') != NULL)
 			eol = eol_cr;
 		ok = buffer_insert_estr (cur_bp, ev_of (text, strlen (text), eol));
+		if (ok && cur_wp != NULL && cur_wp->bp == cur_bp &&
+		    cur_wp->topdelta >= cur_wp->eheight &&
+		    !preview_showing (cur_bp)) {
+			window_resync (cur_wp);
+			if (cur_wp->topdelta >= cur_wp->eheight)
+				recenter (cur_wp);
+		}
 	}
 	free (text);
 	return ok;
@@ -367,6 +374,11 @@ call_command (LispFunc *f, long uniarg, Args *args)
 	if (!(thisflag & FLAG_SET_UNIARG))
 		last_uniarg = 1;
 
+	unsigned long win_id_before = cur_wp != NULL ? cur_wp->id : 0;
+	Buffer *bp_before = cur_bp;
+	size_t pt_before = cur_bp != NULL ? buffer_pt (cur_bp) : 0;
+	size_t changes_before = cur_bp != NULL ? cur_bp->changes : 0;
+
 	/* Execute the command. */
 	this_command_fn = f;
 	command_depth++;
@@ -383,6 +395,18 @@ call_command (LispFunc *f, long uniarg, Args *args)
 	lastflag = thisflag;
 
 	if (command_depth == 0) {
+		/* If a window was resized smaller than its topdelta, its top
+		   stayed anchored and point may be off screen; bring point
+		   back into view as soon as a command moves or edits there. */
+		if (cur_wp != NULL && cur_wp->id == win_id_before &&
+		    cur_bp != NULL && cur_bp == bp_before && cur_wp->bp == cur_bp &&
+		    cur_wp->topdelta >= cur_wp->eheight &&
+		    !shell_char_mode (cur_bp) && !preview_showing (cur_bp) &&
+		    (buffer_pt (cur_bp) != pt_before || cur_bp->changes != changes_before)) {
+			window_resync (cur_wp);
+			if (cur_wp->topdelta >= cur_wp->eheight)
+				recenter (cur_wp);
+		}
 		speech_after_command ();
 		lsp_after_command ();
 		session_after_command ();

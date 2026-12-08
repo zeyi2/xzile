@@ -149,6 +149,8 @@ wm_split_rows (Window *wp)
 	update_windows_geometry (0, 0, term_width (), get_main_window_height ());
 	if (wp->topdelta >= wp->eheight)
 		recenter (wp);
+	if (wp->next != NULL && wp->next->topdelta >= wp->next->eheight)
+		recenter (wp->next);
 }
 
 static void
@@ -328,31 +330,41 @@ F_delete_window (long uniarg, Args *args)
 }
 
 static bool
+resize_current_window (int delta, bool vertical)
+{
+	update_windows_geometry (0, 0, term_width (), get_main_window_height ());
+	if (!resize_window_layout (cur_wp, delta, vertical))
+		return false;
+	update_windows_geometry (0, 0, term_width (), get_main_window_height ());
+	return true;
+}
+
+static bool
 F_enlarge_window (long uniarg, Args *args)
 {
 	(void) args;
-	return resize_window_layout (cur_wp, (int) uniarg, true);
+	return resize_current_window ((int) uniarg, true);
 }
 
 static bool
 F_shrink_window (long uniarg, Args *args)
 {
 	(void) args;
-	return resize_window_layout (cur_wp, (int) -uniarg, true);
+	return resize_current_window ((int) -uniarg, true);
 }
 
 static bool
 F_enlarge_window_horizontally (long uniarg, Args *args)
 {
 	(void) args;
-	return resize_window_layout (cur_wp, (int) uniarg, false);
+	return resize_current_window ((int) uniarg, false);
 }
 
 static bool
 F_shrink_window_horizontally (long uniarg, Args *args)
 {
 	(void) args;
-	return resize_window_layout (cur_wp, (int) -uniarg, false);
+	return resize_current_window ((int) -uniarg, false);
 }
 
 static bool

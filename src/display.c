@@ -347,7 +347,8 @@ window_resync (Window *wp)
 	/* How far point moved on the screen, when it stayed near. */
 	long delta;
 	long lines = (long) n - (long) wp->lastpointn;
-	if (labs (lines) > (long) wp->eheight * 2 + 2 || wp->lastpointn > buffer_offset_to_line (bp, buffer_length (bp)))
+	size_t span = MAX (wp->eheight, wp->topdelta + 1);
+	if (labs (lines) > (long) span * 2 + 2 || wp->lastpointn > buffer_offset_to_line (bp, buffer_length (bp)))
 		delta = LONG_MAX;
 	else {
 		size_t lo = buffer_start_of_line (bp, o), old = lo;
@@ -359,13 +360,14 @@ window_resync (Window *wp)
 			delta = LONG_MAX;
 		else {
 			size_t old_k = MIN (wp->lastpointrow, window_line_nrows (wp, old) - 1);
-			delta = rows_between (wp, old, old_k, lo, k, wp->eheight * 2);
+			delta = rows_between (wp, old, old_k, lo, k, span * 2);
 		}
 	}
 
 	if (delta != LONG_MAX && delta != 0 &&
 	    ((delta > 0 && wp->topdelta + (size_t) delta < wp->eheight) ||
-	     (delta < 0 && wp->topdelta >= (size_t) (-delta))))
+	     (delta < 0 && wp->topdelta >= (size_t) (-delta) &&
+	      wp->topdelta - (size_t) (-delta) < wp->eheight)))
 		wp->topdelta += (size_t) delta;
 	else if (delta != 0)
 		recenter (wp);

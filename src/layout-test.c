@@ -216,6 +216,73 @@ generation (void)
 	CHECK (layout_divider_at (10, 0) == NULL);
 }
 
+static void
+resize_layout (void)
+{
+	/* Vertical stepping from top and bottom must never get stuck on
+	   floating-point rounding (e.g. 12 -> 13 out of 23). */
+	Window *a = first_window (), *b = split (a, SPLIT_ROWS, 0.5);
+	layout ();
+	CHECK (a->fheight == 11 && b->fheight == 12);
+	for (size_t want = 12; want <= H - 2; want++) {
+		CHECK (resize_window_layout (a, 1, true));
+		layout ();
+		CHECK (a->fheight == want && b->fheight == H - want);
+	}
+	CHECK (!resize_window_layout (a, 1, true));
+
+	/* Enlarge the bottom window one row at a time back to H - 2. */
+	for (size_t want = 3; want <= H - 2; want++) {
+		CHECK (resize_window_layout (b, 1, true));
+		layout ();
+		CHECK (b->fheight == want && a->fheight == H - want);
+	}
+	CHECK (!resize_window_layout (b, 1, true));
+
+	/* Shrink the bottom window one row at a time back down to 2. */
+	for (size_t want = H - 3; want >= 2; want--) {
+		CHECK (resize_window_layout (b, -1, true));
+		layout ();
+		CHECK (b->fheight == want && a->fheight == H - want);
+	}
+	CHECK (!resize_window_layout (b, -1, true));
+
+	/* Horizontal resize respects minimum width 4 on both sides. */
+	a = first_window ();
+	b = split (a, SPLIT_COLS, 0.5);
+	layout ();
+	CHECK (resize_window_layout (a, -W, false));
+	layout ();
+	CHECK (a->fwidth == 4 && b->fwidth == W - 4);
+	CHECK (!resize_window_layout (a, -1, false));
+	CHECK (resize_window_layout (a, W, false));
+	layout ();
+	CHECK (a->fwidth == W - 4 && b->fwidth == 4);
+	CHECK (!resize_window_layout (a, 1, false));
+
+	/* Nested vertical splits: enlarging past the inner sibling's minimum
+	   cascades to the outer split; shrinking stops without squeezing the
+	   sibling. */
+	a = first_window ();
+	Window *c = split (a, SPLIT_ROWS, 0.5);
+	b = split (a, SPLIT_ROWS, 0.5);
+	layout ();
+	CHECK (resize_window_layout (a, 100, true));
+	layout ();
+	CHECK (b->fheight == 2 && a->fheight + b->fheight + c->fheight == H);
+	size_t prev_a = a->fheight;
+	CHECK (resize_window_layout (a, 1, true));
+	layout ();
+	CHECK (a->fheight > prev_a && b->fheight == 2 && c->fheight >= 2);
+	CHECK (resize_window_layout (a, -100, true));
+	layout ();
+	CHECK (a->fheight == 2);
+	size_t prev_b = b->fheight;
+	CHECK (!resize_window_layout (a, -1, true));
+	layout ();
+	CHECK (a->fheight == 2 && b->fheight == prev_b);
+}
+
 int
 main (void)
 {
@@ -224,6 +291,7 @@ main (void)
 	cols ();
 	nested ();
 	generation ();
+	resize_layout ();
 
 	printf ("layout test successful.\n");
 
