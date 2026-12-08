@@ -127,7 +127,8 @@ MODE_OBJS = \
 	modes/image_probe.o \
 	modes/pdf.o \
 	modes/preview.o \
-	modes/preview_view.o
+	modes/preview_view.o \
+	modes/todo.o
 
 OBJS = $(CORE_OBJS) src/term.o
 
@@ -198,7 +199,8 @@ src/screen.o src/term.o src/gui.o src/tui.o modes/gui_preview.o src/termimg.o: s
 src/vterm.o src/termimg.o src/vterm-test.o: modes/preview.h
 src/tui.o src/term_redisplay.o src/picker.o src/window.o src/bind.o src/term.o src/gui.o src/tui-test.o src/speech.o src/lsp.o modes/amp_new.o: src/tui.h
 src/lsp.o src/lsp_json.o src/lsp_worker.o src/lsp-test.o modes/amp.o: src/lsp.h
-modes/amp.o modes/amp_dial.o modes/amp_new.o modes/amp-test.o: modes/amp.h src/lsp.h
+modes/amp.o modes/amp_dial.o modes/amp_new.o modes/amp-test.o modes/todo.o: modes/amp.h src/lsp.h
+modes/todo.o: src/tui.h
 modes/image.o modes/image_probe.o modes/pdf.o modes/preview.o modes/preview_view.o: modes/preview.h
 $(GUI_MODE_OBJS) $(GUI_RENDER_OBJS) modes/preview-test.o: modes/preview.h
 src/gui.o modes/gui_preview.o: modes/gui_preview.h
@@ -310,6 +312,7 @@ check-gui: src/xzile-gui
 install: all speech
 	$(INSTALL) -d $(DESTDIR)$(bindir) $(DESTDIR)$(docdir) $(DESTDIR)$(man1dir)
 	$(INSTALL) -m 755 src/xzile $(DESTDIR)$(bindir)/$(PACKAGE)
+	$(INSTALL) -m 755 scripts/xzile-todo $(DESTDIR)$(bindir)/$(PACKAGE)-todo
 	$(INSTALL) -m 755 src/xzile-orb-tunnel $(DESTDIR)$(bindir)/$(PACKAGE)-orb-tunnel
 	$(INSTALL) -m 755 src/xzile-speech $(DESTDIR)$(bindir)/$(PACKAGE)-speech
 	$(INSTALL) -m 644 $(DOCS) $(DESTDIR)$(docdir)

@@ -380,6 +380,7 @@ main (int argc, char **argv)
 	markdown_mode_init ();
 	archive_mode_init ();
 	amp_mode_init ();
+	todo_mode_init ();
 	selectors_init ();
 	session_init ();
 	eval_init ();

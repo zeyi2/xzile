@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""xzile-todo: CLI for XZile's daily GitHub-Issue-style TODO tracker (~/.xzile.d/todos.json).
+
+Designed for both human use and coding agents (Amp, Droid `dr`) so agents can
+create, schedule by day, query, attach Fix PRs / file refs / URLs, link sessions,
+and close TODOs while XZile's *TODO* buffer live-reloads automatically.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+STORE_DIR = Path.home() / ".xzile.d"
+STORE_FILE = STORE_DIR / "todos.json"
+LOCK_FILE = STORE_DIR / "todos.lock"
+
+STATUS_ALIASES = {
+    "open": "open",
+    "in_progress": "in_progress",
+    "in-progress": "in_progress",
+    "wip": "in_progress",
+    "blocked": "blocked",
+    "block": "blocked",
+    "blk": "blocked",
+    "postponed": "postponed",
+    "postpone": "postponed",
+    "deferred": "postponed",
+    "defer": "postponed",
+    "done": "done",
+    "closed": "done",
+}
+
+
+def normalize_status(s: str) -> str:
+    v = STATUS_ALIASES.get(s.strip().lower())
+    if not v:
+        raise SystemExit(f"Invalid status {s!r} (expected: open, in_progress, blocked, postponed, done)")
+    return v
+
+
+def normalize_date(raw: str | None, base_ymd: str | None = None) -> str:
+    """Parse YYYY-MM-DD, MM-DD, today, tomorrow, yesterday, +Nd, -Nd, or none/backlog -> ''."""
+    if raw is None:
+        return dt.date.today().isoformat()
+    s = raw.strip().lower()
+    if s in ("", "none", "backlog", "-"):
+        return ""
+    today = dt.date.today()
+    if s in ("today", "t", "."):
+        return today.isoformat()
+    if s in ("tomorrow", "tmr", "tom"):
+        return (today + dt.timedelta(days=1)).isoformat()
+    if s in ("yesterday", "y"):
+        return (today - dt.timedelta(days=1)).isoformat()
+    m = re.fullmatch(r"([+-]\d+)d?", s)
+    if m:
+        delta = int(m.group(1))
+        anchor = today
+        if base_ymd:
+            try:
+                anchor = dt.date.fromisoformat(base_ymd)
+            except ValueError:
+                pass
+        return (anchor + dt.timedelta(days=delta)).isoformat()
+    if re.fullmatch(r"\d{2}-\d{2}", s):
+        s = f"{today.year:04d}-{s}"
+    try:
+        return dt.date.fromisoformat(s).isoformat()
+    except ValueError:
+        raise SystemExit(f"Invalid date {raw!r} (expected YYYY-MM-DD, today, tomorrow, +Nd, or none)")
+
+
+def item_date(it: dict[str, Any]) -> str:
+    if "date" in it and isinstance(it["date"], str):
+        return it["date"]
+    created = it.get("created")
+    if isinstance(created, (int, float)) and created > 0:
+        return dt.date.fromtimestamp(created).isoformat()
+    return ""
+
+
+def guess_ref_kind(value: str) -> str:
+    if value.startswith(("http://", "https://")):
+        return "url"
+    if value.startswith(("/", "~/", "./", "../")):
+        return "file"
+    base = value
+    if ":" in value:
+        head, tail = value.rsplit(":", 1)
+        if tail.isdigit():
+            base = head
+    if os.path.exists(os.path.expanduser(base)):
+        return "file"
+    return "text"
+
+
+def load_store_unlocked() -> dict[str, Any]:
+    if not STORE_FILE.is_file():
+        return {"version": 1, "next_id": 1, "items": []}
+    try:
+        data = json.loads(STORE_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("items"), list):
+            data.setdefault("version", 1)
+            data.setdefault("next_id", max((int(it.get("id", 0)) for it in data["items"]), default=0) + 1)
+            for it in data["items"]:
+                it["date"] = item_date(it)
+            return data
+    except (OSError, json.JSONDecodeError, ValueError):
+        pass
+    return {"version": 1, "next_id": 1, "items": []}
+
+
+def save_store_unlocked(data: dict[str, Any]) -> None:
+    STORE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STORE_FILE.with_suffix(".json.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, STORE_FILE)
+
+
+class StoreLock:
+    def __enter__(self):
+        STORE_DIR.mkdir(parents=True, exist_ok=True)
+        self.f = open(LOCK_FILE, "a+")
+        fcntl.flock(self.f.fileno(), fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            fcntl.flock(self.f.fileno(), fcntl.LOCK_UN)
+        finally:
+            self.f.close()
+
+
+def find_item(data: dict[str, Any], todo_id: int) -> dict[str, Any]:
+    for it in data["items"]:
+        if int(it.get("id", -1)) == todo_id:
+            return it
+    raise SystemExit(f"TODO #{todo_id} not found")
+
+
+def format_item_short(it: dict[str, Any], show_date: bool = True) -> str:
+    st = it.get("status", "open")
+    icon = {"open": "○", "in_progress": "◐", "blocked": "⊘", "postponed": "»", "done": "✓"}.get(st, "○")
+    badge = {"open": "open", "in_progress": "wip", "blocked": "blocked", "postponed": "postponed", "done": "done"}.get(st, st)
+    d = item_date(it)
+    dpart = f" [{d}]" if (show_date and d) else (" [backlog]" if show_date else "")
+    meta = []
+    nrefs = len(it.get("refs") or [])
+    if nrefs:
+        meta.append(f"{nrefs} ref" + ("s" if nrefs != 1 else ""))
+    for s in it.get("sessions") or []:
+        meta.append(f"{s.get('agent')}:{str(s.get('id', ''))[:8]}")
+    suffix = f"  ({', '.join(meta)})" if meta else ""
+    return f"{icon} #{it['id']:<3} [{badge:<4}]{dpart}  {it.get('title', '')}{suffix}"
+
+
+def format_item_detail(it: dict[str, Any]) -> str:
+    lines = [format_item_short(it, show_date=True)]
+    if it.get("dir"):
+        lines.append(f"  dir:  {it['dir']}")
+    if it.get("body"):
+        lines.append("  body:")
+        for bl in str(it["body"]).splitlines():
+            lines.append(f"    {bl}")
+    for r in it.get("refs") or []:
+        lbl = f"{r['label']} — " if r.get("label") else ""
+        lines.append(f"  fix:  [{r.get('kind', 'text')}] {lbl}{r.get('value', '')}")
+    for s in it.get("sessions") or []:
+        d = f" ({s['dir']})" if s.get("dir") else ""
+        lines.append(f"  run:  [{s.get('agent', '?')}] {s.get('id', '')}{d}")
+    return "\n".join(lines)
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    data = load_store_unlocked()
+    items = data["items"]
+    today = dt.date.today().isoformat()
+
+    if args.date and args.date.strip().lower() != "all":
+        raw = args.date.strip().lower()
+        if raw == "overdue":
+            items = [
+                it for it in items
+                if it.get("status") not in ("done", "postponed") and item_date(it) and item_date(it) < today
+            ]
+        elif raw in ("backlog", "none"):
+            items = [it for it in items if item_date(it) == ""]
+        else:
+            want_day = normalize_date(args.date)
+            items = [it for it in items if item_date(it) == want_day]
+
+    if args.status:
+        want = normalize_status(args.status)
+        items = [it for it in items if it.get("status") == want]
+    if args.query:
+        q = args.query.lower()
+        items = [
+            it for it in items
+            if q in str(it.get("title", "")).lower()
+            or q in str(it.get("body", "")).lower()
+            or q in str(it.get("dir", "")).lower()
+        ]
+    if args.json:
+        print(json.dumps(items, indent=2, ensure_ascii=False))
+        return 0
+
+    # Group by date descending (backlog last)
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for it in items:
+        groups.setdefault(item_date(it), []).append(it)
+    ordered_keys = sorted((k for k in groups if k), reverse=True)
+    if "" in groups:
+        ordered_keys.append("")
+
+    for idx, day in enumerate(ordered_keys):
+        if idx > 0:
+            print()
+        if day == today:
+            hdr = f"Today · {day}"
+        elif day == "":
+            hdr = "Backlog (Unscheduled)"
+        else:
+            hdr = day
+        print(f"── {hdr} ({len(groups[day])}) ──")
+        for it in groups[day]:
+            print("  " + format_item_short(it, show_date=False))
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    data = load_store_unlocked()
+    it = find_item(data, args.id)
+    if args.json:
+        print(json.dumps(it, indent=2, ensure_ascii=False))
+    else:
+        print(format_item_detail(it))
+    return 0
+
+
+def cmd_add(args: argparse.Namespace) -> int:
+    now = int(time.time())
+    status = normalize_status(args.status)
+    scheduled = normalize_date(args.date)
+    work_dir = os.path.abspath(os.path.expanduser(args.dir)) if args.dir else os.getcwd()
+    refs = []
+    for raw in args.ref or []:
+        refs.append({"kind": guess_ref_kind(raw), "value": raw, "label": ""})
+    sessions = []
+    if args.amp:
+        sessions.append({"agent": "amp", "id": args.amp, "dir": work_dir, "created": now})
+    if args.dr:
+        sessions.append({"agent": "dr", "id": args.dr, "dir": work_dir, "created": now})
+    if not sessions and not args.no_auto_link:
+        amp_tid = os.environ.get("AMP_CURRENT_THREAD_ID") or os.environ.get("AMP_THREAD_ID")
+        if amp_tid:
+            sessions.append({"agent": "amp", "id": amp_tid, "dir": work_dir, "created": now})
+
+    with StoreLock():
+        data = load_store_unlocked()
+        tid = int(data["next_id"])
+        data["next_id"] = tid + 1
+        item = {
+            "id": tid,
+            "status": status,
+            "date": scheduled,
+            "title": args.title,
+            "body": args.body or "",
+            "dir": work_dir,
+            "refs": refs,
+            "sessions": sessions,
+            "created": now,
+            "updated": now,
+        }
+        data["items"].insert(0, item)
+        save_store_unlocked(data)
+
+    if args.json:
+        print(json.dumps(item, indent=2, ensure_ascii=False))
+    else:
+        dnote = scheduled if scheduled else "backlog"
+        print(f"Created TODO #{tid} [{dnote}]: {args.title}")
+    return 0
+
+
+def cmd_edit(args: argparse.Namespace) -> int:
+    with StoreLock():
+        data = load_store_unlocked()
+        it = find_item(data, args.id)
+        if args.title is not None:
+            it["title"] = args.title
+        if args.body is not None:
+            it["body"] = args.body
+        if args.status is not None:
+            it["status"] = normalize_status(args.status)
+        if args.date is not None:
+            it["date"] = normalize_date(args.date, item_date(it))
+        if args.dir is not None:
+            it["dir"] = os.path.abspath(os.path.expanduser(args.dir))
+        it["updated"] = int(time.time())
+        save_store_unlocked(data)
+    print(f"Updated TODO #{args.id}")
+    return 0
+
+
+def cmd_schedule(args: argparse.Namespace) -> int:
+    with StoreLock():
+        data = load_store_unlocked()
+        it = find_item(data, args.id)
+        new_date = normalize_date(args.date, item_date(it))
+        it["date"] = new_date
+        it["updated"] = int(time.time())
+        save_store_unlocked(data)
+    print(f"Scheduled TODO #{args.id} -> {new_date or 'backlog'}")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    st = normalize_status(args.status)
+    with StoreLock():
+        data = load_store_unlocked()
+        it = find_item(data, args.id)
+        it["status"] = st
+        it["updated"] = int(time.time())
+        save_store_unlocked(data)
+    print(f"TODO #{args.id} -> {st}")
+    return 0
+
+
+def cmd_ref(args: argparse.Namespace) -> int:
+    kind = args.kind or guess_ref_kind(args.value)
+    with StoreLock():
+        data = load_store_unlocked()
+        it = find_item(data, args.id)
+        it.setdefault("refs", []).append({"kind": kind, "value": args.value, "label": args.label or ""})
+        it["updated"] = int(time.time())
+        save_store_unlocked(data)
+    print(f"Added [{kind}] ref to TODO #{args.id}")
+    return 0
+
+
+def cmd_link(args: argparse.Namespace) -> int:
+    if not args.amp and not args.dr:
+        raise SystemExit("Specify --amp THREAD_ID or --dr SESSION_ID")
+    work_dir = os.path.abspath(os.path.expanduser(args.dir)) if args.dir else os.getcwd()
+    now = int(time.time())
+    with StoreLock():
+        data = load_store_unlocked()
+        it = find_item(data, args.id)
+        sess = it.setdefault("sessions", [])
+        for agent, sid in (("amp", args.amp), ("dr", args.dr)):
+            if not sid:
+                continue
+            if not any(s.get("agent") == agent and s.get("id") == sid for s in sess):
+                sess.append({"agent": agent, "id": sid, "dir": work_dir, "created": now})
+        it["updated"] = now
+        save_store_unlocked(data)
+    print(f"Linked session to TODO #{args.id}")
+    return 0
+
+
+def cmd_rm(args: argparse.Namespace) -> int:
+    with StoreLock():
+        data = load_store_unlocked()
+        before = len(data["items"])
+        data["items"] = [it for it in data["items"] if int(it.get("id", -1)) != args.id]
+        if len(data["items"]) == before:
+            raise SystemExit(f"TODO #{args.id} not found")
+        save_store_unlocked(data)
+    print(f"Deleted TODO #{args.id}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="xzile-todo",
+        description="Manage XZile's daily TODO issues (~/.xzile.d/todos.json) from shell, Amp, or Droid (dr).",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_list = sub.add_parser("list", aliases=["ls"], help="List TODO items grouped by day")
+    p_list.add_argument("--date", help="Filter by date (today, tomorrow, YYYY-MM-DD, overdue, backlog, all)")
+    p_list.add_argument("--status", help="Filter by status (open, in_progress, blocked, postponed, done)")
+    p_list.add_argument("-q", "--query", help="Filter by substring")
+    p_list.add_argument("--json", action="store_true", help="Output JSON")
+    p_list.set_defaults(func=cmd_list)
+
+    p_show = sub.add_parser("show", help="Show full details of a TODO")
+    p_show.add_argument("id", type=int)
+    p_show.add_argument("--json", action="store_true")
+    p_show.set_defaults(func=cmd_show)
+
+    p_add = sub.add_parser("add", aliases=["new"], help="Create a new TODO issue")
+    p_add.add_argument("title", help="Issue title")
+    p_add.add_argument("-b", "--body", default="", help="Issue body / description")
+    p_add.add_argument("--date", default=None, help="Schedule date (default: today; accepts tomorrow, +Nd, YYYY-MM-DD, none)")
+    p_add.add_argument("-d", "--dir", default=None, help="Working directory (default: cwd)")
+    p_add.add_argument("-s", "--status", default="open", help="Status: open, in_progress, blocked, postponed, done")
+    p_add.add_argument("-r", "--ref", action="append", help="Attach a Fix PR / file[:line] / URL / note (repeatable)")
+    p_add.add_argument("--amp", help="Link an Amp thread ID (T-...)")
+    p_add.add_argument("--dr", help="Link a Droid session UUID")
+    p_add.add_argument("--no-auto-link", action="store_true", help="Do not auto-link AMP_CURRENT_THREAD_ID")
+    p_add.add_argument("--json", action="store_true")
+    p_add.set_defaults(func=cmd_add)
+
+    p_edit = sub.add_parser("edit", help="Edit fields of a TODO")
+    p_edit.add_argument("id", type=int)
+    p_edit.add_argument("--title")
+    p_edit.add_argument("--body")
+    p_edit.add_argument("--status")
+    p_edit.add_argument("--date")
+    p_edit.add_argument("--dir")
+    p_edit.set_defaults(func=cmd_edit)
+
+    p_sched = sub.add_parser("schedule", aliases=["date"], help="Reschedule a TODO to a date or backlog")
+    p_sched.add_argument("id", type=int)
+    p_sched.add_argument("date", help="today, tomorrow, +Nd, YYYY-MM-DD, or none")
+    p_sched.set_defaults(func=cmd_schedule)
+
+    p_st = sub.add_parser("status", help="Update TODO status")
+    p_st.add_argument("id", type=int)
+    p_st.add_argument("status", help="open, in_progress, blocked, postponed, or done")
+    p_st.set_defaults(func=cmd_status)
+
+    p_ref = sub.add_parser("ref", help="Attach a Fix PR / file / URL / text ref to a TODO")
+    p_ref.add_argument("id", type=int)
+    p_ref.add_argument("value", help="File path (optionally :line), URL, or text note")
+    p_ref.add_argument("-l", "--label", default="", help="Optional short label")
+    p_ref.add_argument("-k", "--kind", choices=("file", "url", "text"), help="Override auto-detected kind")
+    p_ref.set_defaults(func=cmd_ref)
+
+    p_link = sub.add_parser("link", help="Link an Amp or Droid session ID to a TODO")
+    p_link.add_argument("id", type=int)
+    p_link.add_argument("--amp", help="Amp thread ID")
+    p_link.add_argument("--dr", help="Droid session UUID")
+    p_link.add_argument("-d", "--dir", help="Working directory for the session")
+    p_link.set_defaults(func=cmd_link)
+
+    p_rm = sub.add_parser("rm", aliases=["delete"], help="Delete a TODO")
+    p_rm.add_argument("id", type=int)
+    p_rm.set_defaults(func=cmd_rm)
+
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

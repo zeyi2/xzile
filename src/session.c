@@ -251,6 +251,8 @@ buffer_session_kind (const Buffer *bp)
 	if (bp->amp != NULL || bp->amp_thread != NULL || bp->compilation != NULL ||
 	    bp->html != NULL || bp->preview != NULL || bp->archive != NULL)
 		return NULL;
+	if (bp->todo != NULL)
+		return "todo";
 	if (bp->magit != NULL) {
 		if (magit_buffer_is_transient (bp) || bp->remote != NULL)
 			return NULL;
@@ -719,6 +721,9 @@ restore_one_buffer (const char *dir, size_t idx, const char *kind, bool modified
 			bp = cur_bp;
 			buffer_goto_offset (bp, MIN (point, buffer_length (bp)));
 		}
+	} else if (strcmp (kind, "todo") == 0) {
+		if (funcall ("todo"))
+			bp = cur_bp;
 	} else if (strcmp (kind, "shell") == 0) {
 		const char *sdir = (arg1[0] != '\0' && file_is_dir (arg1)) ? arg1 : NULL;
 		bp = terminal_restore_shell (name[0] != '\0' ? name : "*shell*", sdir);
