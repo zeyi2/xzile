@@ -69,10 +69,95 @@ if [ ! -f "$src/.unpacked" ]; then
 	touch "$src/.unpacked"
 fi
 
+# Cache the encoder output across whisper_lang_auto_detect() and
+# whisper_full() for the same mel spectrogram, offset and audio_ctx,
+# avoiding a duplicate 32-layer encoder pass on every transcription.
+if [ ! -f "$src/.patched-enc-cache" ]; then
+	patch -d "$src" -p1 <<'PATCH'
+--- a/src/whisper.cpp
++++ b/src/whisper.cpp
+@@ -932,6 +932,9 @@ struct whisper_state {
+     // [EXPERIMENTAL] speed-up techniques
+     int32_t exp_n_audio_ctx = 0; // 0 - use default
+ 
++    bool    enc_cached        = false;
++    int     enc_cached_offset = -1;
++    int     enc_cached_n_ctx  = -1;
+     whisper_vad_context * vad_context = nullptr;
+ 
+     struct vad_segment_info {
+@@ -2408,6 +2411,12 @@ static bool whisper_encode_internal(
+                    void * abort_callback_data) {
+     const int64_t t_start_us = ggml_time_us();
+ 
++    const int enc_n_ctx = wstate.exp_n_audio_ctx > 0 ? wstate.exp_n_audio_ctx : wctx.model.hparams.n_audio_ctx;
++    if (wstate.enc_cached && wstate.enc_cached_offset == mel_offset && wstate.enc_cached_n_ctx == enc_n_ctx) {
++        return !(abort_callback && abort_callback(abort_callback_data));
++    }
++    wstate.enc_cached = false;
++
+     // conv
+     {
+         auto & sched = wstate.sched_conv.sched;
+@@ -2515,7 +2524,13 @@ static bool whisper_encode_internal(
+     wstate.t_encode_us += ggml_time_us() - t_start_us;
+     wstate.n_encode++;
+ 
+-    return !(abort_callback && abort_callback(abort_callback_data));
++    if (abort_callback && abort_callback(abort_callback_data)) {
++        return false;
++    }
++    wstate.enc_cached        = true;
++    wstate.enc_cached_offset = mel_offset;
++    wstate.enc_cached_n_ctx  = enc_n_ctx;
++    return true;
+ }
+ 
+ static struct ggml_cgraph * whisper_build_graph_decoder(
+@@ -4008,6 +4023,7 @@ void whisper_free_context_params(struct whisper_context_params * params) {
+ }
+ 
+ int whisper_pcm_to_mel_with_state(struct whisper_context * ctx, struct whisper_state * state, const float * samples, int n_samples, int n_threads) {
++    state->enc_cached = false;
+     if (!log_mel_spectrogram(*state, samples, n_samples, WHISPER_SAMPLE_RATE, WHISPER_N_FFT, WHISPER_HOP_LENGTH, ctx->model.filters.n_mel, n_threads, ctx->model.filters, false, state->mel)) {
+         WHISPER_LOG_ERROR("%s: failed to compute mel spectrogram\n", __func__);
+         return -1;
+@@ -4031,6 +4047,7 @@ int whisper_set_mel_with_state(
+         return -1;
+     }
+ 
++    state->enc_cached    = false;
+     state->mel.n_len     = n_len;
+     state->mel.n_len_org = n_len;
+     state->mel.n_mel     = n_mel;
+PATCH
+	touch "$src/.patched-enc-cache"
+fi
+
+have_vulkan () {
+	[ "${WHISPER_VULKAN:-1}" != 0 ] || return 1
+	command -v glslc >/dev/null 2>&1 || return 1
+	vk_hdr=0
+	for d in /usr/include /usr/local/include "${VULKAN_SDK:-}/include"; do
+		[ -f "$d/vulkan/vulkan.hpp" ] && vk_hdr=1 && break
+	done
+	[ "$vk_hdr" = 1 ] || return 1
+	for d in /usr/share/cmake /usr/lib/cmake /usr/local/share/cmake /usr/local/lib/cmake "${VULKAN_SDK:-}/share/cmake"; do
+		[ -f "$d/SPIRV-Headers/SPIRV-HeadersConfig.cmake" ] && return 0
+	done
+	return 1
+}
+
 build=$dir/build
 case $(uname -s) in
 Darwin)	platform="-DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_BLAS=OFF" ;;
-*)	platform="-DGGML_METAL=OFF -DGGML_BLAS=OFF" ;;
+*)
+	if have_vulkan; then
+		platform="-DGGML_METAL=OFF -DGGML_BLAS=OFF -DGGML_LLAMAFILE=ON -DGGML_VULKAN=ON"
+	else
+		platform="-DGGML_METAL=OFF -DGGML_BLAS=OFF -DGGML_LLAMAFILE=ON -DGGML_VULKAN=OFF"
+	fi
+	;;
 esac
 # shellcheck disable=SC2086
 "$cmake" -S "$src" -B "$build" -DCMAKE_BUILD_TYPE=Release \
@@ -88,9 +173,14 @@ jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 
 libs=
 for lib in src/libwhisper.a ggml/src/libggml.a ggml/src/libggml-cpu.a \
-	ggml/src/ggml-metal/libggml-metal.a ggml/src/libggml-base.a; do
+	ggml/src/ggml-metal/libggml-metal.a ggml/src/ggml-vulkan/libggml-vulkan.a \
+	ggml/src/libggml-base.a; do
 	[ -f "$build/$lib" ] && libs="$libs $build/$lib"
 done
+if [ -f "$build/ggml/src/ggml-vulkan/libggml-vulkan.a" ]; then
+	vk_libs=$(pkg-config --libs vulkan 2>/dev/null || echo -lvulkan)
+	libs="$libs $vk_libs"
+fi
 if [ "$(uname -s)" = Darwin ]; then
 	case $libs in
 	*libggml-metal.a*) ;;

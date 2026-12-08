@@ -463,6 +463,7 @@ capture_stop (void)
 /* Set by the loader under model_lock, and only read once model_done
    has been seen under it. */
 static pthread_mutex_t model_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t model_cond = PTHREAD_COND_INITIALIZER;
 static bool model_done;
 static struct whisper_context *ctx;
 static char model_error[1024];
@@ -521,6 +522,7 @@ load_model (void *arg)
 	ctx = c;
 	memcpy (model_error, err, sizeof err);
 	model_done = true;
+	pthread_cond_signal (&model_cond);
 	pthread_mutex_unlock (&model_lock);
 	return NULL;
 }
@@ -529,6 +531,33 @@ static bool
 model_loaded (void)
 {
 	pthread_mutex_lock (&model_lock);
+	bool done = model_done;
+	pthread_mutex_unlock (&model_lock);
+	return done;
+}
+
+static struct timespec
+deadline_ms (int ms)
+{
+	struct timespec ts;
+	clock_gettime (CLOCK_REALTIME, &ts);
+	ts.tv_sec += ms / 1000;
+	ts.tv_nsec += (long) (ms % 1000) * 1000000L;
+	if (ts.tv_nsec >= 1000000000L) {
+		ts.tv_sec++;
+		ts.tv_nsec -= 1000000000L;
+	}
+	return ts;
+}
+
+static bool
+wait_model (int ms)
+{
+	pthread_mutex_lock (&model_lock);
+	if (!model_done) {
+		struct timespec ts = deadline_ms (ms);
+		pthread_cond_timedwait (&model_cond, &model_lock, &ts);
+	}
 	bool done = model_done;
 	pthread_mutex_unlock (&model_lock);
 	return done;
@@ -619,6 +648,7 @@ typedef struct {
 	const float *pcm;
 	size_t n;
 	pthread_mutex_t lock;	/* For progress and done. */
+	pthread_cond_t cond;
 	int progress;
 	bool done;
 	char *text;		/* Set before done; read after the join. */
@@ -641,14 +671,20 @@ job_finished (Job *job)
 {
 	pthread_mutex_lock (&job->lock);
 	job->done = true;
+	pthread_cond_signal (&job->cond);
 	pthread_mutex_unlock (&job->lock);
 }
 
-/* Whether it is done; else sets `progress'. */
+/* Wait up to `ms' for the job to finish; returns whether it is done,
+   else sets `progress'. */
 static bool
-job_done (Job *job, int *progress)
+job_wait (Job *job, int ms, int *progress)
 {
 	pthread_mutex_lock (&job->lock);
+	if (!job->done) {
+		struct timespec ts = deadline_ms (ms);
+		pthread_cond_timedwait (&job->cond, &job->lock, &ts);
+	}
 	bool done = job->done;
 	*progress = job->progress;
 	pthread_mutex_unlock (&job->lock);
@@ -689,11 +725,11 @@ transcribe_job (void *arg)
 		job_finished (job);
 		return NULL;
 	}
-	if (whisper_pcm_to_mel (ctx, job->pcm, (int) job->n, threads) == 0) {
-		if (whisper_lang_auto_detect (ctx, 0, threads, probs) >= 0 &&
-		    probs[whisper_lang_id ("zh")] > probs[whisper_lang_id ("en")])
-			lang = "zh";
-	}
+	bool have_mel = whisper_pcm_to_mel (ctx, job->pcm, (int) job->n, threads) == 0;
+	if (have_mel &&
+	    whisper_lang_auto_detect (ctx, 0, threads, probs) >= 0 &&
+	    probs[whisper_lang_id ("zh")] > probs[whisper_lang_id ("en")])
+		lang = "zh";
 	free (probs);
 
 	struct whisper_full_params p = whisper_full_default_params (WHISPER_SAMPLING_BEAM_SEARCH);
@@ -719,7 +755,9 @@ transcribe_job (void *arg)
 	   (no_speech_thold, logprob_thold); whatever text it gives is kept,
 	   however short or familiar. */
 
-	if (whisper_full (ctx, p, job->pcm, (int) job->n) != 0) {
+	/* Reuse the mel spectrogram and cached first-chunk encoder state
+	   from whisper_lang_auto_detect above when have_mel is true. */
+	if (whisper_full (ctx, p, have_mel ? NULL : job->pcm, have_mel ? 0 : (int) job->n) != 0) {
 		pthread_mutex_lock (&log_lock);
 		snprintf (job->error, sizeof job->error, "Transcription failed%s%s",
 			  last_log[0] != '\0' ? ": " : "", last_log);
@@ -750,10 +788,8 @@ finish (void)
 {
 	if (!model_loaded ()) {
 		say ("state loading");
-		while (!model_loaded ()) {
-			sleep_ms (TICK_MS);
+		while (!wait_model (TICK_MS))
 			say ("progress 0");
-		}
 	}
 	if (ctx == NULL)
 		return fail ("%s", model_error);
@@ -784,18 +820,20 @@ finish (void)
 	job.pcm = pcm;
 	job.n = padded;
 	pthread_mutex_init (&job.lock, NULL);
+	pthread_cond_init (&job.cond, NULL);
 	pthread_t th;
 	int rc = pthread_create (&th, NULL, transcribe_job, &job);
 	if (rc != 0) {
+		pthread_cond_destroy (&job.cond);
+		pthread_mutex_destroy (&job.lock);
 		free (pcm);
 		return fail ("Cannot start transcribing: %s", strerror (rc));
 	}
 	int progress;
-	while (!job_done (&job, &progress)) {
-		sleep_ms (TICK_MS);
+	while (!job_wait (&job, TICK_MS, &progress))
 		say ("progress %d", progress);
-	}
 	pthread_join (th, NULL);
+	pthread_cond_destroy (&job.cond);
 	pthread_mutex_destroy (&job.lock);
 	free (pcm);
 	if (job.text == NULL)
