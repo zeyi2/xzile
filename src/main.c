@@ -381,6 +381,7 @@ main (int argc, char **argv)
 	archive_mode_init ();
 	amp_mode_init ();
 	todo_mode_init ();
+	mail_mode_init ();
 	selectors_init ();
 	session_init ();
 	eval_init ();

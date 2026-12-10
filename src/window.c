@@ -454,6 +454,8 @@ follow_link (size_t y, size_t x, bool on_text)
 		return amp_follow_link (buffer_pt (cur_bp));
 	if (cur_bp->todo != NULL)
 		return todo_follow_link (buffer_pt (cur_bp));
+	if (cur_bp->mail != NULL)
+		return mail_follow_link (buffer_pt (cur_bp));
 	if (cur_bp->shell != NULL || cur_bp->compilation != NULL)
 		return follow_reference_at (cur_wp, buffer_pt (cur_bp));
 	return false;
@@ -541,6 +543,9 @@ link_at (size_t y, size_t x, ScreenLink *link)
 				return false;
 		} else if (bp->todo != NULL) {
 			if (!todo_link_at (bp, lo, i, &span, &target, &kind))
+				return false;
+		} else if (bp->mail != NULL) {
+			if (!mail_link_at (bp, lo, i, &span, &target, &kind))
 				return false;
 		} else if ((bp->shell == NULL && bp->compilation == NULL) || !references_followable (bp) ||
 			   !reference_line_link_at (bp, lo, i, &span, &target))

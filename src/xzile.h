@@ -682,6 +682,7 @@ typedef struct Markdown Markdown;
 typedef struct Archive Archive;
 typedef struct Amp Amp;
 typedef struct Todo Todo;
+typedef struct Mail Mail;
 typedef struct Mode Mode;
 typedef struct CommentStyle CommentStyle;
 typedef struct Remote Remote;
@@ -765,6 +766,7 @@ struct Buffer {
 	Amp *amp;		/* Amp task list state, or NULL. */
 	char *amp_thread;	/* The Amp thread a terminal runs, or NULL. */
 	Todo *todo;		/* TODO issue tracker state, or NULL. */
+	Mail *mail;		/* Email client state, or NULL. */
 	char *dr_session;	/* The Droid (`dr') session a terminal runs, or NULL. */
 	char *mode_label;	/* Mode line name overriding the highlighter's. */
 	LspDoc *lsp;		/* Language server state, or NULL. */
@@ -1526,6 +1528,14 @@ bool todo_link_at (Buffer *bp, size_t lo, size_t i, LinkSpan *span, char **targe
 void todo_redisplay (void);
 bool todo_follow_link (size_t o);
 void todo_mode_init (void);
+
+/* Email client (modes/mail.c). */
+bool mail_is_index (const Buffer *bp);
+void mail_free (Buffer *bp);
+bool mail_link_at (Buffer *bp, size_t lo, size_t i, LinkSpan *span, char **target, enum LinkKind *kind);
+void mail_redisplay (void);
+bool mail_follow_link (size_t o);
+void mail_mode_init (void);
 
 /*--------------------------------------------------------------------------
  * Speech input (speech.c).

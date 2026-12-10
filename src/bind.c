@@ -529,6 +529,7 @@ static const struct {
 	{ "\\C-x0", "delete-window" },
 	{ "\\C-xd", "dired" },
 	{ "\\C-xg", "magit-status" },
+	{ "\\C-xm", "mail" },
 	{ "\\C-xt", "todo" },
 	{ "\\C-x\\M-g", "magit-dispatch" },
 	{ "\\C-x\\C-j", "dired-jump" },

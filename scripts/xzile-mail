@@ -1,0 +1,1898 @@
+#!/usr/bin/env python3
+"""xzile-mail: Fast, zero-dependency IMAP/SMTP/SQLite backend for XZile Mail.
+
+Pre-configured for Aliyun Enterprise Mail (zeyi2@nekoarch.cc) with server-side
+IMAP exclusion of noisy senders (e.g. github.com) so we never waste bandwidth
+or compute fetching GitHub notification floods, and only sync INBOX by default.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import email
+import email.header
+import email.message
+import email.policy
+import email.utils
+import html
+import html.parser
+import imaplib
+import json
+import mimetypes
+import os
+import re
+import shlex
+import smtplib
+import socket
+import sqlite3
+import ssl
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+# Allow large IMAP responses (e.g. big UID SEARCH lists or attachments).
+imaplib._MAXLINE = 10_000_000
+
+STORE_DIR = Path.home() / ".xzile.d"
+CONFIG_FILE = STORE_DIR / "mail.json"
+DB_FILE = STORE_DIR / "mail.db"
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "email": "zeyi2@nekoarch.cc",
+    "name": "Zeyi2",
+    "imap_host": "imap.qiye.aliyun.com",
+    "imap_port": 993,
+    "imap_ssl": True,
+    "smtp_host": "smtp.qiye.aliyun.com",
+    "smtp_port": 465,
+    "smtp_ssl": True,
+    "password": "",
+    "password_cmd": "",
+    "folder": "INBOX",
+    "exclude_from": ["github.com"],
+    "sync_limit": 80,
+    "timeout": 20,
+}
+
+
+# ---------------------------------------------------------------------------
+# Helpers: JSON output, permissions, config
+# ---------------------------------------------------------------------------
+
+
+def jout(obj: dict[str, Any], exit_code: int = 0) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    raise SystemExit(exit_code)
+
+
+def ensure_store_dir() -> None:
+    STORE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(STORE_DIR, 0o700)
+    except OSError:
+        pass
+
+
+def load_config() -> dict[str, Any]:
+    cfg = dict(DEFAULT_CONFIG)
+    cfg["exclude_from"] = list(DEFAULT_CONFIG["exclude_from"])
+    if CONFIG_FILE.is_file():
+        try:
+            raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    if k in cfg and v is not None:
+                        cfg[k] = v
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+    if not isinstance(cfg.get("exclude_from"), list):
+        cfg["exclude_from"] = ["github.com"]
+    cfg["exclude_from"] = [
+        str(x).strip().lower() for x in cfg["exclude_from"] if str(x).strip()
+    ]
+    return cfg
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    ensure_store_dir()
+    tmp = CONFIG_FILE.with_suffix(".json.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, CONFIG_FILE)
+    try:
+        os.chmod(CONFIG_FILE, 0o600)
+    except OSError:
+        pass
+
+
+def resolve_password(cfg: dict[str, Any]) -> str:
+    env_pw = os.environ.get("XZILE_MAIL_PASSWORD", "")
+    if env_pw:
+        return env_pw
+    cmd = str(cfg.get("password_cmd") or "").strip()
+    if cmd:
+        try:
+            res = subprocess.run(
+                cmd,
+                shell=True,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout.splitlines()[0].strip()
+        except Exception:
+            pass
+    return str(cfg.get("password") or "")
+
+
+def has_credentials(cfg: dict[str, Any]) -> bool:
+    return bool(str(cfg.get("email") or "").strip()) and bool(resolve_password(cfg))
+
+
+# ---------------------------------------------------------------------------
+# IMAP Modified UTF-7 (RFC 3501 Section 5.1.3) for Chinese folder names
+# ---------------------------------------------------------------------------
+
+
+def decode_mutf7(s: str) -> str:
+    """Decode IMAP modified UTF-7 folder name (e.g. '&XfJT0ZAB-' -> '已发送')."""
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] != "&":
+            out.append(s[i])
+            i += 1
+            continue
+        end = s.find("-", i + 1)
+        if end == -1:
+            out.append(s[i:])
+            break
+        if end == i + 1:
+            out.append("&")
+        else:
+            b64 = s[i + 1 : end].replace(",", "/")
+            pad = (-len(b64)) % 4
+            try:
+                raw = base64.b64decode(b64 + ("=" * pad))
+                out.append(raw.decode("utf-16-be", errors="replace"))
+            except Exception:
+                out.append(s[i : end + 1])
+        i = end + 1
+    return "".join(out)
+
+
+def quote_imap_folder(folder: str) -> str:
+    escaped = folder.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+# ---------------------------------------------------------------------------
+# Charset & MIME decoding (with GB18030/GBK/Big5 resilience)
+# ---------------------------------------------------------------------------
+
+
+def normalize_charset(cs: str | None) -> str:
+    if not cs:
+        return "utf-8"
+    c = cs.strip().lower().strip('"').strip("'")
+    if c in ("gb2312", "gbk", "gb_2312", "gb_2312-80", "cp936", "x-gbk", "chinese"):
+        return "gb18030"
+    if c in ("big5-hkscs", "x-big5"):
+        return "big5hkscs"
+    if c in ("utf8", "utf_8", "unicode-1-1-utf-8"):
+        return "utf-8"
+    if c in ("latin1", "iso8859-1", "iso-8859-1", "us-ascii", "ascii"):
+        return "latin-1"
+    return c
+
+
+def safe_decode_bytes(data: bytes, charset: str | None = None) -> str:
+    if not data:
+        return ""
+    tried: list[str] = []
+    for cs in (normalize_charset(charset), "utf-8", "gb18030", "latin-1"):
+        if cs and cs not in tried:
+            tried.append(cs)
+            try:
+                return data.decode(cs)
+            except (LookupError, UnicodeDecodeError):
+                continue
+    return data.decode("utf-8", errors="replace")
+
+
+def decode_mime_header(val: Any) -> str:
+    if val is None:
+        return ""
+    s = str(val)
+    if not s:
+        return ""
+    try:
+        parts = email.header.decode_header(s)
+        chunks: list[str] = []
+        for part, cs in parts:
+            if isinstance(part, bytes):
+                chunks.append(safe_decode_bytes(part, cs))
+            else:
+                chunks.append(str(part))
+        text = "".join(chunks)
+    except Exception:
+        text = s
+    # Collapse RFC 5322 folded whitespace/newlines into single spaces.
+    return re.sub(r"[\r\n\t]+", " ", text).strip()
+
+
+def parse_sender(raw_from: str) -> tuple[str, str]:
+    decoded = decode_mime_header(raw_from)
+    name, addr = email.utils.parseaddr(decoded)
+    name = decode_mime_header(name).strip().strip('"').strip("'")
+    addr = addr.strip()
+    if not name:
+        name = addr or decoded
+    return name, addr
+
+
+def parse_date_ts(raw_date: str) -> int:
+    if not raw_date:
+        return 0
+    try:
+        parsed = email.utils.parsedate_to_datetime(raw_date)
+        if parsed is None:
+            return 0
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return int(parsed.timestamp())
+    except Exception:
+        return 0
+
+
+def format_address_list(raw: str) -> str:
+    decoded = decode_mime_header(raw)
+    if not decoded:
+        return ""
+    pairs = email.utils.getaddresses([decoded])
+    out: list[str] = []
+    for name, addr in pairs:
+        name = decode_mime_header(name).strip().strip('"')
+        addr = addr.strip()
+        if name and addr and name.lower() != addr.lower():
+            out.append(f"{name} <{addr}>")
+        elif addr:
+            out.append(addr)
+        elif name:
+            out.append(name)
+    return ", ".join(out) if out else decoded
+
+
+# ---------------------------------------------------------------------------
+# Clean HTML -> Plain Text renderer (stdlib HTMLParser)
+# ---------------------------------------------------------------------------
+
+
+class _HtmlToText(html.parser.HTMLParser):
+    SKIP_TAGS = {"script", "style", "head", "title", "noscript", "svg", "template"}
+    BLOCK_TAGS = {
+        "p", "div", "section", "article", "header", "footer", "main", "aside",
+        "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "table", "tr",
+        "ul", "ol", "dl", "dt", "dd",
+    }
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.out: list[str] = []
+        self.skip_depth = 0
+        self.in_pre = 0
+        self.in_blockquote = 0
+        self.link_stack: list[str | None] = []
+        self.link_text_start: list[int] = []
+        self.list_depth = 0
+
+    def _emit(self, text: str) -> None:
+        self.out.append(text)
+
+    def _newline(self, count: int = 1) -> None:
+        cur = "".join(self.out[-4:])
+        trailing = 0
+        for ch in reversed(cur):
+            if ch == "\n":
+                trailing += 1
+            elif ch in (" ", "\t"):
+                continue
+            else:
+                break
+        if trailing < count:
+            self._emit("\n" * (count - trailing))
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in self.SKIP_TAGS:
+            self.skip_depth += 1
+            return
+        if self.skip_depth > 0:
+            return
+        ad = dict(attrs)
+        if t == "br":
+            self._emit("\n")
+        elif t == "hr":
+            self._newline(2)
+            self._emit("─" * 56 + "\n")
+        elif t in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            self._newline(2)
+            self._emit("#" * min(int(t[1]), 3) + " ")
+        elif t == "li":
+            self._newline(1)
+            indent = "  " * max(self.list_depth - 1, 0)
+            self._emit(f"{indent}• ")
+        elif t in ("ul", "ol"):
+            self._newline(1)
+            self.list_depth += 1
+        elif t == "blockquote":
+            self._newline(2)
+            self.in_blockquote += 1
+            self._emit("> ")
+        elif t == "pre":
+            self._newline(2)
+            self.in_pre += 1
+        elif t in ("td", "th"):
+            if self.out and not self.out[-1].endswith(("\n", "\t", "  ")):
+                self._emit("   ")
+        elif t == "a":
+            href = (ad.get("href") or "").strip()
+            if href.startswith(("http://", "https://", "mailto:")):
+                self.link_stack.append(href)
+            else:
+                self.link_stack.append(None)
+            self.link_text_start.append(len(self.out))
+        elif t == "img":
+            alt = (ad.get("alt") or "").strip()
+            if alt and len(alt) > 1:
+                self._emit(f"[img: {alt}]")
+        elif t in self.BLOCK_TAGS:
+            self._newline(2 if t == "p" else 1)
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self.SKIP_TAGS:
+            if self.skip_depth > 0:
+                self.skip_depth -= 1
+            return
+        if self.skip_depth > 0:
+            return
+        if t in ("ul", "ol"):
+            self.list_depth = max(0, self.list_depth - 1)
+            self._newline(2)
+        elif t == "blockquote":
+            self.in_blockquote = max(0, self.in_blockquote - 1)
+            self._newline(2)
+        elif t == "pre":
+            self.in_pre = max(0, self.in_pre - 1)
+            self._newline(2)
+        elif t == "a":
+            if self.link_stack:
+                href = self.link_stack.pop()
+                start_idx = self.link_text_start.pop()
+                if href:
+                    label = "".join(self.out[start_idx:]).strip()
+                    clean_href = href[7:] if href.startswith("mailto:") else href
+                    if not label:
+                        self._emit(clean_href)
+                    elif clean_href not in label and label not in clean_href:
+                        self._emit(f" ({clean_href})")
+        elif t in self.BLOCK_TAGS:
+            self._newline(2 if t in ("p", "h1", "h2", "h3", "h4", "h5", "h6") else 1)
+
+    def handle_data(self, data: str) -> None:
+        if self.skip_depth > 0 or not data:
+            return
+        if self.in_pre > 0:
+            self._emit(data)
+            return
+        text = re.sub(r"[ \t\r\n]+", " ", data)
+        if not text.strip():
+            if self.out and not self.out[-1].endswith((" ", "\n", "\t")):
+                self._emit(" ")
+            return
+        if self.out and self.out[-1].endswith("\n"):
+            text = text.lstrip(" ")
+            if self.in_blockquote > 0:
+                text = ("> " * self.in_blockquote) + text
+        self._emit(text)
+
+
+def html_to_text(raw_html: str) -> str:
+    if not raw_html:
+        return ""
+    parser = _HtmlToText()
+    try:
+        parser.feed(raw_html)
+        parser.close()
+    except Exception:
+        return re.sub(r"<[^>]+>", " ", html.unescape(raw_html))
+    text = "".join(parser.out)
+    # Strip trailing spaces on each line and collapse >2 consecutive blank lines.
+    lines = [ln.rstrip() for ln in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    cleaned: list[str] = []
+    blank = 0
+    for ln in lines:
+        if ln == "":
+            blank += 1
+            if blank <= 2:
+                cleaned.append("")
+        else:
+            blank = 0
+            cleaned.append(ln)
+    return "\n".join(cleaned).strip()
+
+
+# ---------------------------------------------------------------------------
+# Exclusion filter (keep GitHub floods out of compute & storage)
+# ---------------------------------------------------------------------------
+
+
+def is_excluded_headers(
+    from_addr: str,
+    from_name: str,
+    raw_headers: str,
+    patterns: list[str],
+) -> bool:
+    if not patterns:
+        return False
+    hay_from = f"{from_name} {from_addr}".lower()
+    for pat in patterns:
+        if pat in hay_from:
+            return True
+    # Also check Sender / Return-Path / List-Id lines in raw headers.
+    for line in raw_headers.splitlines():
+        low = line.lower()
+        if low.startswith(("from:", "sender:", "return-path:", "list-id:")):
+            for pat in patterns:
+                if pat in low:
+                    return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# SQLite cache
+# ---------------------------------------------------------------------------
+
+
+def open_db() -> sqlite3.Connection:
+    ensure_store_dir()
+    conn = sqlite3.connect(str(DB_FILE), timeout=15)
+    conn.row_factory = sqlite3.Row
+    try:
+        os.chmod(DB_FILE, 0o600)
+    except OSError:
+        pass
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS folder_state (
+            folder TEXT PRIMARY KEY,
+            uidvalidity INTEGER DEFAULT 0,
+            high_uid INTEGER DEFAULT 0,
+            low_uid INTEGER DEFAULT 0,
+            total_exists INTEGER DEFAULT 0,
+            last_sync INTEGER DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS messages (
+            folder TEXT NOT NULL,
+            uid INTEGER NOT NULL,
+            message_id TEXT DEFAULT '',
+            in_reply_to TEXT DEFAULT '',
+            references_hdr TEXT DEFAULT '',
+            from_name TEXT DEFAULT '',
+            from_addr TEXT DEFAULT '',
+            to_addr TEXT DEFAULT '',
+            cc_addr TEXT DEFAULT '',
+            subject TEXT DEFAULT '',
+            date_ts INTEGER DEFAULT 0,
+            date_raw TEXT DEFAULT '',
+            seen INTEGER DEFAULT 0,
+            flagged INTEGER DEFAULT 0,
+            answered INTEGER DEFAULT 0,
+            deleted INTEGER DEFAULT 0,
+            has_attachments INTEGER DEFAULT 0,
+            size_bytes INTEGER DEFAULT 0,
+            snippet TEXT DEFAULT '',
+            body_fetched INTEGER DEFAULT 0,
+            text_body TEXT DEFAULT '',
+            html_body TEXT DEFAULT '',
+            raw_headers TEXT DEFAULT '',
+            attachments_json TEXT DEFAULT '[]',
+            PRIMARY KEY (folder, uid)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_messages_folder_date
+            ON messages(folder, date_ts DESC, uid DESC);
+
+        CREATE TABLE IF NOT EXISTS attachments (
+            folder TEXT NOT NULL,
+            uid INTEGER NOT NULL,
+            idx INTEGER NOT NULL,
+            filename TEXT DEFAULT '',
+            content_type TEXT DEFAULT '',
+            size_bytes INTEGER DEFAULT 0,
+            content_id TEXT DEFAULT '',
+            data BLOB,
+            PRIMARY KEY (folder, uid, idx)
+        );
+        """
+    )
+    conn.commit()
+    return conn
+
+
+# ---------------------------------------------------------------------------
+# IMAP connection & protocol helpers
+# ---------------------------------------------------------------------------
+
+
+def imap_connect(cfg: dict[str, Any]) -> imaplib.IMAP4:
+    host = str(cfg.get("imap_host") or "").strip()
+    port = int(cfg.get("imap_port") or 993)
+    use_ssl = bool(cfg.get("imap_ssl", True))
+    timeout = int(cfg.get("timeout") or 20)
+    user = str(cfg.get("email") or "").strip()
+    pw = resolve_password(cfg)
+    if not host or not user or not pw:
+        raise RuntimeError(
+            "Mail account not configured. Press S in *Mail* to set your password."
+        )
+    if use_ssl:
+        ctx = ssl.create_default_context()
+        imap: imaplib.IMAP4 = imaplib.IMAP4_SSL(host, port, ssl_context=ctx, timeout=timeout)
+    else:
+        imap = imaplib.IMAP4(host, port, timeout=timeout)
+
+    imap.login(user, pw)
+
+    # Send RFC 2971 IMAP ID if server advertises it (good practice for Aliyun / 163 / QQ).
+    try:
+        caps = set(c.upper() for c in (imap.capabilities or ()))
+        if "ID" in caps:
+            tag = imap._new_tag()
+            cmd = b'%s ID ("name" "xzile-mail" "version" "1.0" "vendor" "xzile")\r\n' % tag
+            imap.send(cmd)
+            while True:
+                line = imap._get_line()
+                if line.startswith(tag):
+                    break
+    except Exception:
+        pass
+    return imap
+
+
+def imap_select_folder(
+    imap: imaplib.IMAP4, folder: str, readonly: bool = False
+) -> tuple[int, int, int]:
+    """Select folder and return (exists, uidvalidity, uidnext)."""
+    typ, data = imap.select(quote_imap_folder(folder), readonly=readonly)
+    if typ != "OK":
+        # Fallback unquoted for simple names like INBOX.
+        typ, data = imap.select(folder, readonly=readonly)
+        if typ != "OK":
+            raise RuntimeError(f"IMAP SELECT {folder!r} failed: {data}")
+    exists = 0
+    if data and data[0]:
+        try:
+            exists = int(data[0])
+        except ValueError:
+            exists = 0
+
+    uidvalidity = 0
+    uidnext = 0
+    uv = imap.response("UIDVALIDITY")[1]
+    if uv and uv[0]:
+        try:
+            uidvalidity = int(uv[0])
+        except ValueError:
+            pass
+    un = imap.response("UIDNEXT")[1]
+    if un and un[0]:
+        try:
+            uidnext = int(un[0])
+        except ValueError:
+            pass
+    # Also parse from untagged responses if needed.
+    if uidvalidity == 0 or uidnext == 0:
+        try:
+            st, sdata = imap.status(quote_imap_folder(folder), "(UIDVALIDITY UIDNEXT MESSAGES)")
+            if st == "OK" and sdata and sdata[0]:
+                s = sdata[0].decode("latin-1", errors="ignore")
+                m = re.search(r"UIDVALIDITY\s+(\d+)", s)
+                if m and uidvalidity == 0:
+                    uidvalidity = int(m.group(1))
+                m = re.search(r"UIDNEXT\s+(\d+)", s)
+                if m and uidnext == 0:
+                    uidnext = int(m.group(1))
+                m = re.search(r"MESSAGES\s+(\d+)", s)
+                if m and exists == 0:
+                    exists = int(m.group(1))
+        except Exception:
+            pass
+    return exists, uidvalidity, uidnext
+
+
+def parse_flags_and_uid(meta: bytes) -> tuple[int, set[str], int]:
+    s = meta.decode("latin-1", errors="ignore")
+    uid = 0
+    m_uid = re.search(r"\bUID\s+(\d+)", s, re.IGNORECASE)
+    if m_uid:
+        uid = int(m_uid.group(1))
+    flags: set[str] = set()
+    m_fl = re.search(r"\bFLAGS\s+\(([^)]*)\)", s, re.IGNORECASE)
+    if m_fl:
+        for tok in m_fl.group(1).split():
+            flags.add(tok.lower())
+    size = 0
+    m_sz = re.search(r"\bRFC822\.SIZE\s+(\d+)", s, re.IGNORECASE)
+    if m_sz:
+        size = int(m_sz.group(1))
+    return uid, flags, size
+
+
+def imap_uid_search_filtered(
+    imap: imaplib.IMAP4,
+    exclude_from: list[str],
+    uid_range: str | None = None,
+    since_days: int | None = None,
+) -> list[int] | None:
+    """Server-side IMAP UID SEARCH excluding noisy senders (like github.com).
+
+    Returns sorted list of matching UIDs, or None if the server rejected NOT FROM.
+    """
+    terms: list[str] = []
+    if uid_range:
+        terms.extend(["UID", uid_range])
+    if since_days is not None and since_days > 0:
+        since_dt = dt.date.today() - dt.timedelta(days=since_days)
+        months = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ]
+        dstr = f"{since_dt.day:02d}-{months[since_dt.month - 1]}-{since_dt.year:04d}"
+        terms.extend(["SINCE", dstr])
+    for pat in exclude_from:
+        clean = pat.replace('"', "").replace("\\", "").strip()
+        if clean:
+            terms.extend(["NOT", "FROM", f'"{clean}"'])
+    if not terms:
+        terms = ["ALL"]
+
+    try:
+        typ, data = imap.uid("SEARCH", None, *terms)
+        if typ != "OK" or not data:
+            return None
+        raw = b" ".join(x for x in data if isinstance(x, bytes)).decode("latin-1", errors="ignore").strip()
+        if not raw:
+            return []
+        uids = [int(tok) for tok in raw.split() if tok.isdigit()]
+        uids.sort()
+        return uids
+    except Exception:
+        return None
+
+
+def imap_uid_search_all(imap: imaplib.IMAP4, uid_range: str | None = None) -> list[int]:
+    terms = ["UID", uid_range] if uid_range else ["ALL"]
+    typ, data = imap.uid("SEARCH", None, *terms)
+    if typ != "OK" or not data:
+        return []
+    raw = b" ".join(x for x in data if isinstance(x, bytes)).decode("latin-1", errors="ignore").strip()
+    if not raw:
+        return []
+    uids = [int(tok) for tok in raw.split() if tok.isdigit()]
+    uids.sort()
+    return uids
+
+
+def imap_fallback_filter_uids(
+    imap: imaplib.IMAP4,
+    candidate_uids: list[int],
+    exclude_from: list[str],
+    limit: int,
+) -> list[int]:
+    """Fallback if server rejects NOT FROM: fetch only tiny FROM headers newest-first."""
+    kept: list[int] = []
+    # Walk newest -> oldest in chunks of 50 so we stop as soon as we have `limit`.
+    rev = list(reversed(candidate_uids))
+    for i in range(0, len(rev), 50):
+        chunk = rev[i : i + 50]
+        uid_set = ",".join(str(u) for u in chunk)
+        typ, data = imap.uid("FETCH", uid_set, "(UID BODY.PEEK[HEADER.FIELDS (FROM)])")
+        if typ != "OK" or not data:
+            continue
+        by_uid: dict[int, str] = {}
+        for item in data:
+            if isinstance(item, tuple) and len(item) >= 2:
+                uid, _, _ = parse_flags_and_uid(item[0])
+                hdr = safe_decode_bytes(item[1], "utf-8")
+                if uid:
+                    by_uid[uid] = hdr
+        for u in chunk:
+            hdr = by_uid.get(u, "")
+            low = hdr.lower()
+            if any(pat in low for pat in exclude_from):
+                continue
+            kept.append(u)
+            if len(kept) >= limit:
+                kept.sort()
+                return kept
+    kept.sort()
+    return kept
+
+
+def compress_uid_set(uids: list[int]) -> str:
+    """Turn sorted UIDs into compact IMAP sequence set like '1:5,8,10:12'."""
+    if not uids:
+        return ""
+    s = sorted(set(uids))
+    ranges: list[str] = []
+    start = prev = s[0]
+    for u in s[1:]:
+        if u == prev + 1:
+            prev = u
+        else:
+            ranges.append(f"{start}:{prev}" if start != prev else str(start))
+            start = prev = u
+    ranges.append(f"{start}:{prev}" if start != prev else str(start))
+    return ",".join(ranges)
+
+
+def parse_header_block(raw_bytes: bytes) -> dict[str, Any]:
+    msg = email.message_from_bytes(raw_bytes, policy=email.policy.compat32)
+    raw_from = msg.get("From", "")
+    from_name, from_addr = parse_sender(raw_from)
+    to_addr = format_address_list(msg.get("To", ""))
+    cc_addr = format_address_list(msg.get("Cc", ""))
+    subject = decode_mime_header(msg.get("Subject", "")) or "(No Subject)"
+    date_raw = decode_mime_header(msg.get("Date", ""))
+    date_ts = parse_date_ts(msg.get("Date", ""))
+    message_id = decode_mime_header(msg.get("Message-ID", ""))
+    in_reply_to = decode_mime_header(msg.get("In-Reply-To", ""))
+    references_hdr = decode_mime_header(msg.get("References", ""))
+    ctype = (msg.get("Content-Type", "") or "").lower()
+    has_att = 1 if ("multipart/mixed" in ctype or "multipart/related" in ctype) else 0
+    raw_headers = safe_decode_bytes(raw_bytes, "utf-8")
+    return {
+        "from_name": from_name,
+        "from_addr": from_addr,
+        "to_addr": to_addr,
+        "cc_addr": cc_addr,
+        "subject": subject,
+        "date_raw": date_raw,
+        "date_ts": date_ts,
+        "message_id": message_id,
+        "in_reply_to": in_reply_to,
+        "references_hdr": references_hdr,
+        "has_attachments": has_att,
+        "raw_headers": raw_headers,
+    }
+
+
+def extract_full_message(raw_bytes: bytes) -> dict[str, Any]:
+    """Decode full RFC822 MIME email into clean text, optional HTML, and attachments."""
+    msg = email.message_from_bytes(raw_bytes, policy=email.policy.compat32)
+    hdr_only = raw_bytes.split(b"\r\n\r\n", 1)[0]
+    if hdr_only is raw_bytes:
+        hdr_only = raw_bytes.split(b"\n\n", 1)[0]
+    info = parse_header_block(hdr_only)
+
+    text_parts: list[str] = []
+    html_parts: list[str] = []
+    attachments: list[dict[str, Any]] = []
+
+    if msg.is_multipart():
+        for part in msg.walk():
+            if part.is_multipart():
+                continue
+            ctype = (part.get_content_type() or "application/octet-stream").lower()
+            disp = (part.get("Content-Disposition") or "").lower()
+            raw_fname = part.get_filename()
+            fname = decode_mime_header(raw_fname) if raw_fname else ""
+            cid = decode_mime_header(part.get("Content-ID", "")).strip("<>")
+            payload = part.get_payload(decode=True)
+            if payload is None:
+                continue
+
+            is_att = "attachment" in disp or (bool(fname) and ctype not in ("text/plain", "text/html"))
+            if is_att:
+                if not fname:
+                    ext = mimetypes.guess_extension(ctype) or ".bin"
+                    fname = f"attachment-{len(attachments) + 1}{ext}"
+                attachments.append(
+                    {
+                        "idx": len(attachments),
+                        "filename": fname,
+                        "content_type": ctype,
+                        "size_bytes": len(payload),
+                        "content_id": cid,
+                        "data": payload,
+                    }
+                )
+            elif ctype == "text/plain":
+                cs = part.get_content_charset()
+                text_parts.append(safe_decode_bytes(payload, cs))
+            elif ctype == "text/html":
+                cs = part.get_content_charset()
+                html_parts.append(safe_decode_bytes(payload, cs))
+            elif fname or not ctype.startswith("text/"):
+                if not fname:
+                    ext = mimetypes.guess_extension(ctype) or ".bin"
+                    fname = f"part-{len(attachments) + 1}{ext}"
+                attachments.append(
+                    {
+                        "idx": len(attachments),
+                        "filename": fname,
+                        "content_type": ctype,
+                        "size_bytes": len(payload),
+                        "content_id": cid,
+                        "data": payload,
+                    }
+                )
+    else:
+        ctype = (msg.get_content_type() or "text/plain").lower()
+        payload = msg.get_payload(decode=True) or b""
+        cs = msg.get_content_charset()
+        if ctype == "text/html":
+            html_parts.append(safe_decode_bytes(payload, cs))
+        else:
+            text_parts.append(safe_decode_bytes(payload, cs))
+
+    html_body = "\n".join(html_parts).strip()
+    text_body = "\n".join(p.rstrip() for p in text_parts if p.strip()).strip()
+    if not text_body and html_body:
+        text_body = html_to_text(html_body)
+    text_body = text_body.replace("\r\n", "\n").replace("\r", "\n")
+
+    # Build concise single-line snippet for index previews.
+    snippet_lines = [
+        ln.strip()
+        for ln in text_body.splitlines()
+        if ln.strip() and not ln.strip().startswith(">")
+    ]
+    snippet = re.sub(r"\s+", " ", " ".join(snippet_lines[:3]))[:140]
+
+    info["text_body"] = text_body
+    info["html_body"] = html_body
+    info["snippet"] = snippet
+    info["attachments"] = attachments
+    info["has_attachments"] = 1 if attachments else 0
+    return info
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+
+def cmd_config(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    raw_patch: str | None = None
+    if args.set_file is not None:
+        p = Path(args.set_file)
+        try:
+            raw_patch = p.read_text(encoding="utf-8")
+        finally:
+            if args.unlink:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+    elif args.set_json is not None:
+        raw_patch = sys.stdin.read() if args.set_json == "-" else args.set_json
+
+    if raw_patch is not None:
+        patch = json.loads(raw_patch)
+        if not isinstance(patch, dict):
+            jout({"ok": False, "error": "config patch must be JSON object"}, 1)
+        for k in (
+            "email", "name", "imap_host", "imap_port", "imap_ssl",
+            "smtp_host", "smtp_port", "smtp_ssl", "password_cmd",
+            "folder", "sync_limit", "timeout",
+        ):
+            if k in patch and patch[k] is not None:
+                cfg[k] = patch[k]
+        if "password" in patch and patch["password"] is not None:
+            cfg["password"] = str(patch["password"])
+        if "exclude_from" in patch:
+            ef = patch["exclude_from"]
+            if isinstance(ef, str):
+                ef = [x.strip().lower() for x in re.split(r"[,;\s]+", ef) if x.strip()]
+            elif isinstance(ef, list):
+                ef = [str(x).strip().lower() for x in ef if str(x).strip()]
+            cfg["exclude_from"] = ef
+        cfg["imap_port"] = int(cfg["imap_port"])
+        cfg["smtp_port"] = int(cfg["smtp_port"])
+        cfg["sync_limit"] = max(10, min(500, int(cfg["sync_limit"])))
+        save_config(cfg)
+
+    safe = dict(cfg)
+    has_pw = bool(resolve_password(cfg))
+    safe["has_password"] = has_pw
+    safe["password"] = ""  # Never leak raw password to stdout
+    safe["configured"] = has_credentials(cfg)
+    jout({"ok": True, "config": safe})
+
+
+def cmd_test(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    try:
+        imap = imap_connect(cfg)
+        try:
+            exists, uv, un = imap_select_folder(imap, cfg.get("folder") or "INBOX", readonly=True)
+        finally:
+            try:
+                imap.logout()
+            except Exception:
+                pass
+        jout(
+            {
+                "ok": True,
+                "email": cfg["email"],
+                "imap_host": cfg["imap_host"],
+                "inbox_exists": exists,
+                "uidvalidity": uv,
+                "uidnext": un,
+            }
+        )
+    except Exception as exc:
+        jout({"ok": False, "error": str(exc)}, 1)
+
+
+def cmd_sync(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    folder = args.folder or cfg.get("folder") or "INBOX"
+    limit = int(args.limit or cfg.get("sync_limit") or 80)
+    exclude = cfg.get("exclude_from") or []
+
+    conn = open_db()
+    try:
+        imap = imap_connect(cfg)
+    except Exception as exc:
+        conn.close()
+        jout({"ok": False, "error": str(exc)}, 1)
+
+    try:
+        exists, uidvalidity, uidnext = imap_select_folder(imap, folder, readonly=True)
+        row = conn.execute(
+            "SELECT * FROM folder_state WHERE folder = ?", (folder,)
+        ).fetchone()
+
+        prev_uv = int(row["uidvalidity"]) if row else 0
+        high_uid = int(row["high_uid"]) if row else 0
+        low_uid = int(row["low_uid"]) if row else 0
+
+        if prev_uv and uidvalidity and prev_uv != uidvalidity:
+            conn.execute("DELETE FROM messages WHERE folder = ?", (folder,))
+            conn.execute("DELETE FROM attachments WHERE folder = ?", (folder,))
+            high_uid = 0
+            low_uid = 0
+
+        target_uids: list[int] = []
+        skipped_est = 0
+
+        if args.older and low_uid > 1:
+            # Fetch next older batch before low_uid, excluding GitHub server-side.
+            rng = f"1:{low_uid - 1}"
+            uids = imap_uid_search_filtered(imap, exclude, uid_range=rng)
+            if uids is None:
+                all_uids = imap_uid_search_all(imap, uid_range=rng)
+                uids = imap_fallback_filter_uids(imap, all_uids, exclude, limit)
+            target_uids = uids[-limit:] if len(uids) > limit else uids
+        elif high_uid > 0:
+            # Fast incremental sync: ONLY inspect UIDs strictly greater than high_uid!
+            start_uid = high_uid + 1
+            if uidnext == 0 or start_uid < uidnext:
+                rng = f"{start_uid}:*"
+                uids = imap_uid_search_filtered(imap, exclude, uid_range=rng)
+                if uids is None:
+                    all_uids = [u for u in imap_uid_search_all(imap, uid_range=rng) if u >= start_uid]
+                    uids = imap_fallback_filter_uids(imap, all_uids, exclude, limit)
+                else:
+                    uids = [u for u in uids if u >= start_uid]
+                target_uids = uids[-limit:] if len(uids) > limit else uids
+                if uidnext > start_uid:
+                    skipped_est = max(0, (uidnext - start_uid) - len(uids))
+        else:
+            # Initial sync: avoid downloading thousands of GitHub notifications!
+            # First search recent 180 days with server-side NOT FROM exclusion when mailbox is large.
+            uids = None
+            if exists > 400:
+                uids = imap_uid_search_filtered(imap, exclude, since_days=180)
+                if uids is not None and len(uids) < limit:
+                    uids = imap_uid_search_filtered(imap, exclude)
+            else:
+                uids = imap_uid_search_filtered(imap, exclude)
+            if uids is None:
+                all_uids = imap_uid_search_all(imap)
+                uids = imap_fallback_filter_uids(imap, all_uids, exclude, limit)
+            target_uids = uids[-limit:] if len(uids) > limit else uids
+            if exists > len(uids):
+                skipped_est = exists - len(uids)
+
+        # Fetch compact headers ONLY (BODY.PEEK[HEADER.FIELDS ...]) in batches of 50.
+        header_spec = (
+            "(UID FLAGS RFC822.SIZE "
+            "BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID "
+            "IN-REPLY-TO REFERENCES CONTENT-TYPE SENDER RETURN-PATH LIST-ID)])"
+        )
+        new_count = 0
+        filtered_local = 0
+        for i in range(0, len(target_uids), 50):
+            chunk = target_uids[i : i + 50]
+            uid_set = compress_uid_set(chunk)
+            typ, data = imap.uid("FETCH", uid_set, header_spec)
+            if typ != "OK" or not data:
+                continue
+            for item in data:
+                if not (isinstance(item, tuple) and len(item) >= 2):
+                    continue
+                uid, flags, size_bytes = parse_flags_and_uid(item[0])
+                if uid <= 0:
+                    continue
+                if "\\deleted" in flags:
+                    continue
+                hdr = parse_header_block(item[1])
+                # Double-check exclusion locally so GitHub noise never slips in.
+                if is_excluded_headers(
+                    hdr["from_addr"], hdr["from_name"], hdr["raw_headers"], exclude
+                ):
+                    filtered_local += 1
+                    continue
+                seen = 1 if "\\seen" in flags else 0
+                flagged = 1 if "\\flagged" in flags else 0
+                answered = 1 if "\\answered" in flags else 0
+                conn.execute(
+                    """
+                    INSERT INTO messages (
+                        folder, uid, message_id, in_reply_to, references_hdr,
+                        from_name, from_addr, to_addr, cc_addr, subject,
+                        date_ts, date_raw, seen, flagged, answered, deleted,
+                        has_attachments, size_bytes, raw_headers
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                    ON CONFLICT(folder, uid) DO UPDATE SET
+                        seen=excluded.seen,
+                        flagged=excluded.flagged,
+                        answered=excluded.answered,
+                        size_bytes=excluded.size_bytes
+                    """,
+                    (
+                        folder,
+                        uid,
+                        hdr["message_id"],
+                        hdr["in_reply_to"],
+                        hdr["references_hdr"],
+                        hdr["from_name"],
+                        hdr["from_addr"],
+                        hdr["to_addr"],
+                        hdr["cc_addr"],
+                        hdr["subject"],
+                        hdr["date_ts"],
+                        hdr["date_raw"],
+                        seen,
+                        flagged,
+                        answered,
+                        hdr["has_attachments"],
+                        size_bytes,
+                        hdr["raw_headers"],
+                    ),
+                )
+                new_count += 1
+
+        # Sync flags for existing cached messages (tiny metadata-only request) & prune expunged ones.
+        if not args.older:
+            cached_rows = conn.execute(
+                "SELECT uid FROM messages WHERE folder = ? AND deleted = 0 ORDER BY uid DESC LIMIT 300",
+                (folder,),
+            ).fetchall()
+            cached_uids = [int(r["uid"]) for r in cached_rows]
+            if cached_uids:
+                seen_on_server: set[int] = set()
+                for i in range(0, len(cached_uids), 150):
+                    chunk = cached_uids[i : i + 150]
+                    uid_set = compress_uid_set(chunk)
+                    typ, fdata = imap.uid("FETCH", uid_set, "(UID FLAGS)")
+                    if typ != "OK" or not fdata:
+                        continue
+                    for item in fdata:
+                        raw_meta = item[0] if isinstance(item, tuple) else item
+                        if not isinstance(raw_meta, bytes):
+                            continue
+                        u, fl, _ = parse_flags_and_uid(raw_meta)
+                        if u <= 0:
+                            continue
+                        seen_on_server.add(u)
+                        conn.execute(
+                            """
+                            UPDATE messages SET seen = ?, flagged = ?, answered = ?, deleted = ?
+                            WHERE folder = ? AND uid = ?
+                            """,
+                            (
+                                1 if "\\seen" in fl else 0,
+                                1 if "\\flagged" in fl else 0,
+                                1 if "\\answered" in fl else 0,
+                                1 if "\\deleted" in fl else 0,
+                                folder,
+                                u,
+                            ),
+                        )
+                # Remove locally cached messages that were expunged/moved on the server.
+                if seen_on_server:
+                    missing = [u for u in cached_uids if u not in seen_on_server]
+                    if missing:
+                        q = ",".join("?" for _ in missing)
+                        conn.execute(
+                            f"DELETE FROM messages WHERE folder = ? AND uid IN ({q})",
+                            [folder, *missing],
+                        )
+                        conn.execute(
+                            f"DELETE FROM attachments WHERE folder = ? AND uid IN ({q})",
+                            [folder, *missing],
+                        )
+
+        # Advance high-water mark past all messages (including excluded GitHub UIDs!).
+        new_high = high_uid
+        if uidnext > 1:
+            new_high = max(new_high, uidnext - 1)
+        if target_uids:
+            new_high = max(new_high, max(target_uids))
+
+        new_low = low_uid
+        if target_uids:
+            min_fetched = min(target_uids)
+            new_low = min_fetched if new_low == 0 else min(new_low, min_fetched)
+
+        now_ts = int(time.time())
+        conn.execute(
+            """
+            INSERT INTO folder_state (folder, uidvalidity, high_uid, low_uid, total_exists, last_sync)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(folder) DO UPDATE SET
+                uidvalidity=excluded.uidvalidity,
+                high_uid=excluded.high_uid,
+                low_uid=excluded.low_uid,
+                total_exists=excluded.total_exists,
+                last_sync=excluded.last_sync
+            """,
+            (folder, uidvalidity, new_high, new_low, exists, now_ts),
+        )
+        conn.commit()
+
+        stats = conn.execute(
+            """
+            SELECT COUNT(*) AS total,
+                   SUM(CASE WHEN seen = 0 THEN 1 ELSE 0 END) AS unread,
+                   SUM(CASE WHEN flagged = 1 THEN 1 ELSE 0 END) AS starred
+            FROM messages WHERE folder = ? AND deleted = 0
+            """,
+            (folder,),
+        ).fetchone()
+    except Exception as exc:
+        conn.close()
+        try:
+            imap.logout()
+        except Exception:
+            pass
+        jout({"ok": False, "error": str(exc)}, 1)
+
+    try:
+        imap.logout()
+    except Exception:
+        pass
+    conn.close()
+
+    jout(
+        {
+            "ok": True,
+            "folder": folder,
+            "new_count": new_count,
+            "skipped_excluded": skipped_est + filtered_local,
+            "total": int(stats["total"] or 0),
+            "unread": int(stats["unread"] or 0),
+            "starred": int(stats["starred"] or 0),
+            "synced_at": now_ts,
+        }
+    )
+
+
+def _normalize_subject_for_thread(subj: str) -> str:
+    s = subj.strip()
+    while True:
+        ns = re.sub(r"^(?:re|fwd|fw|回复|转发)\s*[:：]\s*", "", s, flags=re.IGNORECASE)
+        if ns == s:
+            break
+        s = ns.strip()
+    return s.lower()
+
+
+def _order_threaded(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group messages into clean neomutt-style threads sorted by latest activity."""
+    by_mid: dict[str, dict[str, Any]] = {}
+    for m in rows:
+        mid = (m.get("message_id") or "").strip()
+        if mid:
+            by_mid[mid] = m
+
+    # Assign each message to a root key via References / In-Reply-To / normalized subject.
+    root_of: dict[int, str] = {}
+    depth_of: dict[int, int] = {}
+    subj_groups: dict[str, str] = {}
+
+    # Walk oldest -> newest so earlier roots anchor threads.
+    chrono = sorted(rows, key=lambda x: (x["date_ts"], x["uid"]))
+    for m in chrono:
+        uid = m["uid"]
+        parent = None
+        refs = (m.get("references_hdr") or "").split()
+        irt = (m.get("in_reply_to") or "").strip()
+        if irt and irt in by_mid and by_mid[irt]["uid"] != uid:
+            parent = by_mid[irt]
+        else:
+            for r in reversed(refs):
+                if r in by_mid and by_mid[r]["uid"] != uid:
+                    parent = by_mid[r]
+                    break
+        nsub = _normalize_subject_for_thread(m.get("subject") or "")
+        if parent is not None and parent["uid"] in root_of:
+            rk = root_of[parent["uid"]]
+            depth_of[uid] = min(depth_of.get(parent["uid"], 0) + 1, 4)
+        elif nsub and nsub in subj_groups:
+            rk = subj_groups[nsub]
+            depth_of[uid] = 1
+        else:
+            rk = f"uid:{uid}"
+            depth_of[uid] = 0
+            if nsub:
+                subj_groups[nsub] = rk
+        root_of[uid] = rk
+
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for m in chrono:
+        groups.setdefault(root_of[m["uid"]], []).append(m)
+
+    # Sort threads by newest message timestamp descending; inside each thread oldest->newest.
+    ordered_groups = sorted(
+        groups.values(),
+        key=lambda g: max((x["date_ts"], x["uid"]) for x in g),
+        reverse=True,
+    )
+    out: list[dict[str, Any]] = []
+    for g in ordered_groups:
+        for idx, m in enumerate(g):
+            item = dict(m)
+            item["thread_depth"] = 0 if idx == 0 else max(1, depth_of.get(m["uid"], 1))
+            item["thread_last"] = idx == len(g) - 1
+            item["thread_size"] = len(g)
+            out.append(item)
+    return out
+
+
+def cmd_list(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    folder = args.folder or cfg.get("folder") or "INBOX"
+    filt = (args.filter or "all").lower()
+    query = (args.query or "").strip().lower()
+
+    conn = open_db()
+    st = conn.execute(
+        "SELECT * FROM folder_state WHERE folder = ?", (folder,)
+    ).fetchone()
+    counts = conn.execute(
+        """
+        SELECT COUNT(*) AS total,
+               SUM(CASE WHEN seen = 0 THEN 1 ELSE 0 END) AS unread,
+               SUM(CASE WHEN flagged = 1 THEN 1 ELSE 0 END) AS starred
+        FROM messages WHERE folder = ? AND deleted = 0
+        """,
+        (folder,),
+    ).fetchone()
+
+    sql = """
+        SELECT uid, message_id, in_reply_to, references_hdr,
+               from_name, from_addr, to_addr, subject, date_ts, date_raw,
+               seen, flagged, answered, has_attachments, size_bytes, snippet, body_fetched
+        FROM messages
+        WHERE folder = ? AND deleted = 0
+    """
+    params: list[Any] = [folder]
+    if filt == "unread":
+        sql += " AND seen = 0"
+    elif filt == "starred":
+        sql += " AND flagged = 1"
+    if query:
+        like = f"%{query}%"
+        sql += (
+            " AND (LOWER(subject) LIKE ? OR LOWER(from_name) LIKE ?"
+            " OR LOWER(from_addr) LIKE ? OR LOWER(snippet) LIKE ? OR LOWER(text_body) LIKE ?)"
+        )
+        params.extend([like, like, like, like, like])
+    sql += " ORDER BY date_ts DESC, uid DESC LIMIT ?"
+    params.append(int(args.limit or 300))
+
+    rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+    conn.close()
+
+    if args.threaded and len(rows) > 1:
+        rows = _order_threaded(rows)
+    else:
+        for r in rows:
+            r["thread_depth"] = 0
+            r["thread_last"] = True
+            r["thread_size"] = 1
+
+    jout(
+        {
+            "ok": True,
+            "configured": has_credentials(cfg),
+            "email": cfg["email"],
+            "folder": folder,
+            "exclude_from": cfg["exclude_from"],
+            "total": int(counts["total"] or 0),
+            "unread": int(counts["unread"] or 0),
+            "starred": int(counts["starred"] or 0),
+            "last_sync": int(st["last_sync"]) if st else 0,
+            "low_uid": int(st["low_uid"]) if st else 0,
+            "messages": rows,
+        }
+    )
+
+
+def cmd_fetch(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    folder = args.folder or cfg.get("folder") or "INBOX"
+    uid = int(args.uid)
+
+    conn = open_db()
+    row = conn.execute(
+        "SELECT * FROM messages WHERE folder = ? AND uid = ?", (folder, uid)
+    ).fetchone()
+
+    need_body = (row is None) or (int(row["body_fetched"] or 0) == 0)
+    need_mark_seen = (not args.peek) and (row is None or int(row["seen"] or 0) == 0)
+
+    if need_body or need_mark_seen:
+        try:
+            imap = imap_connect(cfg)
+            try:
+                imap_select_folder(imap, folder, readonly=args.peek and not need_mark_seen)
+                if need_body:
+                    typ, data = imap.uid("FETCH", str(uid), "(UID FLAGS RFC822.SIZE BODY.PEEK[])")
+                    if typ != "OK" or not data:
+                        raise RuntimeError(f"IMAP fetch failed for UID {uid}")
+                    raw_msg = None
+                    flags: set[str] = set()
+                    size_bytes = 0
+                    for item in data:
+                        if isinstance(item, tuple) and len(item) >= 2:
+                            _, flags, size_bytes = parse_flags_and_uid(item[0])
+                            raw_msg = item[1]
+                            break
+                    if raw_msg is None:
+                        raise RuntimeError(f"Message UID {uid} no longer exists on server")
+
+                    parsed = extract_full_message(raw_msg)
+                    att_meta = [
+                        {
+                            "idx": a["idx"],
+                            "filename": a["filename"],
+                            "content_type": a["content_type"],
+                            "size_bytes": a["size_bytes"],
+                        }
+                        for a in parsed["attachments"]
+                    ]
+                    seen_val = 1 if ("\\seen" in flags or need_mark_seen) else 0
+                    flagged_val = 1 if "\\flagged" in flags else 0
+                    answered_val = 1 if "\\answered" in flags else 0
+
+                    conn.execute(
+                        """
+                        INSERT INTO messages (
+                            folder, uid, message_id, in_reply_to, references_hdr,
+                            from_name, from_addr, to_addr, cc_addr, subject,
+                            date_ts, date_raw, seen, flagged, answered, deleted,
+                            has_attachments, size_bytes, snippet, body_fetched,
+                            text_body, html_body, raw_headers, attachments_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 1, ?, ?, ?, ?)
+                        ON CONFLICT(folder, uid) DO UPDATE SET
+                            to_addr=excluded.to_addr,
+                            cc_addr=excluded.cc_addr,
+                            seen=excluded.seen,
+                            flagged=excluded.flagged,
+                            answered=excluded.answered,
+                            has_attachments=excluded.has_attachments,
+                            size_bytes=excluded.size_bytes,
+                            snippet=excluded.snippet,
+                            body_fetched=1,
+                            text_body=excluded.text_body,
+                            html_body=excluded.html_body,
+                            raw_headers=excluded.raw_headers,
+                            attachments_json=excluded.attachments_json
+                        """,
+                        (
+                            folder, uid,
+                            parsed["message_id"], parsed["in_reply_to"], parsed["references_hdr"],
+                            parsed["from_name"], parsed["from_addr"], parsed["to_addr"], parsed["cc_addr"],
+                            parsed["subject"], parsed["date_ts"], parsed["date_raw"],
+                            seen_val, flagged_val, answered_val,
+                            parsed["has_attachments"], size_bytes or len(raw_msg),
+                            parsed["snippet"], parsed["text_body"], parsed["html_body"],
+                            parsed["raw_headers"], json.dumps(att_meta, ensure_ascii=False),
+                        ),
+                    )
+                    conn.execute(
+                        "DELETE FROM attachments WHERE folder = ? AND uid = ?",
+                        (folder, uid),
+                    )
+                    for a in parsed["attachments"]:
+                        conn.execute(
+                            """
+                            INSERT INTO attachments (folder, uid, idx, filename, content_type, size_bytes, content_id, data)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                folder, uid, a["idx"], a["filename"], a["content_type"],
+                                a["size_bytes"], a["content_id"], sqlite3.Binary(a["data"]),
+                            ),
+                        )
+
+                if need_mark_seen:
+                    imap.uid("STORE", str(uid), "+FLAGS.SILENT", "(\\Seen)")
+                    conn.execute(
+                        "UPDATE messages SET seen = 1 WHERE folder = ? AND uid = ?",
+                        (folder, uid),
+                    )
+                conn.commit()
+            finally:
+                try:
+                    imap.logout()
+                except Exception:
+                    pass
+        except Exception as exc:
+            if row is None or int(row["body_fetched"] or 0) == 0:
+                conn.close()
+                jout({"ok": False, "error": str(exc)}, 1)
+            # If body is already cached locally, still show it even if offline.
+
+    row = conn.execute(
+        "SELECT * FROM messages WHERE folder = ? AND uid = ?", (folder, uid)
+    ).fetchone()
+    conn.close()
+    if row is None:
+        jout({"ok": False, "error": f"Message UID {uid} not found"}, 1)
+
+    d = dict(row)
+    try:
+        d["attachments"] = json.loads(d.pop("attachments_json", "[]") or "[]")
+    except Exception:
+        d["attachments"] = []
+    d["has_html"] = bool((d.get("html_body") or "").strip())
+    # Omit bulky html_body in standard fetch response (use export-html when opening HTML).
+    d.pop("html_body", None)
+    jout({"ok": True, "message": d})
+
+
+def _parse_uid_args(uid: int | None, uids_csv: str | None) -> list[int]:
+    out: list[int] = []
+    if uid is not None and uid > 0:
+        out.append(int(uid))
+    if uids_csv:
+        for tok in re.split(r"[,\s]+", uids_csv.strip()):
+            if tok.isdigit():
+                v = int(tok)
+                if v > 0:
+                    out.append(v)
+    return sorted(set(out))
+
+
+def cmd_flag(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    folder = args.folder or cfg.get("folder") or "INBOX"
+    uids = _parse_uid_args(args.uid, args.uids)
+    if not uids:
+        jout({"ok": False, "error": "No UIDs specified"}, 1)
+    flag_map = {
+        "seen": ("seen", "\\Seen"),
+        "flagged": ("flagged", "\\Flagged"),
+        "answered": ("answered", "\\Answered"),
+    }
+    if args.name not in flag_map:
+        jout({"ok": False, "error": f"Unknown flag: {args.name}"}, 1)
+    col, imap_flag = flag_map[args.name]
+    val = 1 if args.state == "set" else 0
+
+    conn = open_db()
+    q = ",".join("?" for _ in uids)
+    conn.execute(
+        f"UPDATE messages SET {col} = ? WHERE folder = ? AND uid IN ({q})",
+        [val, folder, *uids],
+    )
+    conn.commit()
+    conn.close()
+
+    try:
+        imap = imap_connect(cfg)
+        try:
+            imap_select_folder(imap, folder, readonly=False)
+            op = "+FLAGS.SILENT" if val else "-FLAGS.SILENT"
+            imap.uid("STORE", compress_uid_set(uids), op, f"({imap_flag})")
+        finally:
+            try:
+                imap.logout()
+            except Exception:
+                pass
+    except Exception as exc:
+        jout({"ok": False, "error": str(exc)}, 1)
+
+    jout({"ok": True, "folder": folder, "uids": uids, "flag": args.name, "value": val})
+
+
+def _list_imap_folders(imap: imaplib.IMAP4) -> list[dict[str, str]]:
+    typ, data = imap.list()
+    if typ != "OK" or not data:
+        return [{"raw": "INBOX", "name": "INBOX", "attrs": ""}]
+    folders: list[dict[str, str]] = []
+    for item in data:
+        if not isinstance(item, bytes):
+            continue
+        s = item.decode("latin-1", errors="ignore")
+        m = re.match(r'\(([^)]*)\)\s+(?:"([^"]*)"|NIL)\s+(.+)$', s)
+        if not m:
+            continue
+        attrs = m.group(1)
+        raw_name = m.group(3).strip()
+        if raw_name.startswith('"') and raw_name.endswith('"'):
+            raw_name = raw_name[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        if "\\noselect" in attrs.lower():
+            continue
+        folders.append(
+            {
+                "raw": raw_name,
+                "name": decode_mutf7(raw_name),
+                "attrs": attrs,
+            }
+        )
+    # Ensure INBOX comes first.
+    folders.sort(key=lambda f: (0 if f["raw"].upper() == "INBOX" else 1, f["name"].lower()))
+    return folders or [{"raw": "INBOX", "name": "INBOX", "attrs": ""}]
+
+
+def _find_special_folder(imap: imaplib.IMAP4, kind: str) -> str | None:
+    folders = _list_imap_folders(imap)
+    if kind == "trash":
+        attr_need = "\\trash"
+        names = ("deleted messages", "trash", "deleted", "已删除", "废纸篓")
+    else:
+        attr_need = "\\sent"
+        names = ("sent messages", "sent", "sent items", "已发送")
+    for f in folders:
+        if attr_need in f["attrs"].lower():
+            return f["raw"]
+    for f in folders:
+        if f["name"].lower() in names or f["raw"].lower() in names:
+            return f["raw"]
+    return None
+
+
+def cmd_delete(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    folder = args.folder or cfg.get("folder") or "INBOX"
+    uids = _parse_uid_args(args.uid, args.uids)
+    if not uids:
+        jout({"ok": False, "error": "No UIDs specified"}, 1)
+    uid_set = compress_uid_set(uids)
+
+    try:
+        imap = imap_connect(cfg)
+        try:
+            trash = _find_special_folder(imap, "trash")
+            imap_select_folder(imap, folder, readonly=False)
+            if trash and trash.lower() != folder.lower():
+                imap.uid("COPY", uid_set, quote_imap_folder(trash))
+            imap.uid("STORE", uid_set, "+FLAGS.SILENT", "(\\Deleted)")
+            imap.expunge()
+        finally:
+            try:
+                imap.logout()
+            except Exception:
+                pass
+    except Exception as exc:
+        jout({"ok": False, "error": str(exc)}, 1)
+
+    conn = open_db()
+    q = ",".join("?" for _ in uids)
+    conn.execute(f"DELETE FROM messages WHERE folder = ? AND uid IN ({q})", [folder, *uids])
+    conn.execute(f"DELETE FROM attachments WHERE folder = ? AND uid IN ({q})", [folder, *uids])
+    conn.commit()
+    conn.close()
+    jout({"ok": True, "folder": folder, "uids": uids, "deleted": len(uids)})
+
+
+def cmd_folders(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    try:
+        imap = imap_connect(cfg)
+        try:
+            folders = _list_imap_folders(imap)
+        finally:
+            try:
+                imap.logout()
+            except Exception:
+                pass
+        jout({"ok": True, "folders": folders})
+    except Exception as exc:
+        jout({"ok": False, "error": str(exc)}, 1)
+
+
+def cmd_save_attachment(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    folder = args.folder or cfg.get("folder") or "INBOX"
+    uid = int(args.uid)
+    idx = int(args.index)
+
+    conn = open_db()
+    row = conn.execute(
+        "SELECT filename, data FROM attachments WHERE folder = ? AND uid = ? AND idx = ?",
+        (folder, uid, idx),
+    ).fetchone()
+    conn.close()
+    if row is None:
+        jout({"ok": False, "error": f"Attachment #{idx} not found for UID {uid}"}, 1)
+
+    dest = Path(os.path.expanduser(args.dest))
+    if dest.is_dir():
+        fname = Path(row["filename"] or f"attachment-{idx}").name
+        dest = dest / fname
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(bytes(row["data"]))
+    jout({"ok": True, "path": str(dest), "size_bytes": len(row["data"])})
+
+
+def cmd_export_html(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    folder = args.folder or cfg.get("folder") or "INBOX"
+    uid = int(args.uid)
+
+    conn = open_db()
+    row = conn.execute(
+        "SELECT subject, html_body FROM messages WHERE folder = ? AND uid = ?",
+        (folder, uid),
+    ).fetchone()
+    conn.close()
+    if row is None or not (row["html_body"] or "").strip():
+        jout({"ok": False, "error": "This message has no HTML part"}, 1)
+
+    dest = Path(os.path.expanduser(args.dest))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    body = str(row["html_body"])
+    if "<meta" not in body.lower():
+        body = '<meta charset="utf-8">\n' + body
+    dest.write_text(body, encoding="utf-8")
+    jout({"ok": True, "path": str(dest)})
+
+
+def cmd_send(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    if args.payload_file:
+        p = Path(args.payload_file)
+        try:
+            raw_in = p.read_text(encoding="utf-8")
+        finally:
+            if args.unlink:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+    else:
+        raw_in = sys.stdin.read()
+    payload = json.loads(raw_in)
+    to_hdr = str(payload.get("to") or "").strip()
+    cc_hdr = str(payload.get("cc") or "").strip()
+    bcc_hdr = str(payload.get("bcc") or "").strip()
+    subject = str(payload.get("subject") or "").strip()
+    body = str(payload.get("body") or "")
+    in_reply_to = str(payload.get("in_reply_to") or "").strip()
+    references = str(payload.get("references") or "").strip()
+    att_paths = payload.get("attachments") or []
+    reply_folder = str(payload.get("reply_folder") or "").strip()
+    reply_uid = int(payload.get("reply_uid") or 0)
+
+    if not to_hdr:
+        jout({"ok": False, "error": "Missing To: recipient"}, 1)
+
+    sender_email = str(cfg.get("email") or "").strip()
+    sender_name = str(cfg.get("name") or "").strip()
+    pw = resolve_password(cfg)
+    smtp_host = str(cfg.get("smtp_host") or "").strip()
+    smtp_port = int(cfg.get("smtp_port") or 465)
+    smtp_ssl = bool(cfg.get("smtp_ssl", True))
+    timeout = int(cfg.get("timeout") or 20)
+    if not sender_email or not pw or not smtp_host:
+        jout({"ok": False, "error": "SMTP account not configured (press S in *Mail*)"}, 1)
+
+    msg = email.message.EmailMessage()
+    msg["From"] = email.utils.formataddr((sender_name, sender_email)) if sender_name else sender_email
+    msg["To"] = to_hdr
+    if cc_hdr:
+        msg["Cc"] = cc_hdr
+    msg["Subject"] = subject
+    msg["Date"] = email.utils.formatdate(localtime=True)
+    msg["Message-ID"] = email.utils.make_msgid(domain=sender_email.split("@")[-1] if "@" in sender_email else None)
+    if in_reply_to:
+        msg["In-Reply-To"] = in_reply_to
+    if references:
+        msg["References"] = references
+    elif in_reply_to:
+        msg["References"] = in_reply_to
+    msg["User-Agent"] = "XZile Mail"
+    msg.set_content(body, subtype="plain", charset="utf-8")
+
+    for raw_p in att_paths:
+        p = Path(os.path.expanduser(str(raw_p).strip()))
+        if not p.is_file():
+            jout({"ok": False, "error": f"Attachment not found: {p}"}, 1)
+        ctype, _ = mimetypes.guess_type(str(p))
+        if not ctype or "/" not in ctype:
+            maintype, subtype = "application", "octet-stream"
+        else:
+            maintype, subtype = ctype.split("/", 1)
+        msg.add_attachment(
+            p.read_bytes(),
+            maintype=maintype,
+            subtype=subtype,
+            filename=p.name,
+        )
+
+    hdr_list = [h for h in (to_hdr, cc_hdr, bcc_hdr) if h]
+    all_rcpts = [
+        addr for _, addr in email.utils.getaddresses(hdr_list) if addr
+    ]
+    if not all_rcpts:
+        jout({"ok": False, "error": "No valid recipient email address"}, 1)
+
+    raw_bytes = msg.as_bytes()
+    try:
+        if smtp_ssl:
+            ctx = ssl.create_default_context()
+            with smtplib.SMTP_SSL(smtp_host, smtp_port, context=ctx, timeout=timeout) as srv:
+                srv.login(sender_email, pw)
+                srv.sendmail(sender_email, all_rcpts, raw_bytes)
+        else:
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=timeout) as srv:
+                srv.ehlo()
+                if srv.has_extn("starttls"):
+                    srv.starttls(context=ssl.create_default_context())
+                    srv.ehlo()
+                srv.login(sender_email, pw)
+                srv.sendmail(sender_email, all_rcpts, raw_bytes)
+    except Exception as exc:
+        jout({"ok": False, "error": f"SMTP send failed: {exc}"}, 1)
+
+    # Best-effort: mark original email as \Answered and save copy to IMAP Sent folder.
+    try:
+        imap = imap_connect(cfg)
+        try:
+            if reply_folder and reply_uid > 0:
+                imap_select_folder(imap, reply_folder, readonly=False)
+                imap.uid("STORE", str(reply_uid), "+FLAGS.SILENT", "(\\Answered)")
+                conn = open_db()
+                conn.execute(
+                    "UPDATE messages SET answered = 1 WHERE folder = ? AND uid = ?",
+                    (reply_folder, reply_uid),
+                )
+                conn.commit()
+                conn.close()
+            sent = _find_special_folder(imap, "sent")
+            if sent:
+                imap.append(
+                    quote_imap_folder(sent),
+                    "(\\Seen)",
+                    imaplib.Time2Internaldate(time.time()),
+                    raw_bytes,
+                )
+        finally:
+            try:
+                imap.logout()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    jout({"ok": True, "recipients": all_rcpts, "subject": subject})
+
+
+# ---------------------------------------------------------------------------
+# CLI entrypoint
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="xzile-mail", description="XZile Mail IMAP/SMTP/SQLite backend")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    c_cfg = sub.add_parser("config")
+    c_cfg.add_argument("--set-json", default=None, help="JSON patch string or '-' for stdin")
+    c_cfg.add_argument("--set-file", default=None, help="Read JSON patch from file")
+    c_cfg.add_argument("--unlink", action="store_true", help="Delete --set-file after reading")
+    c_cfg.set_defaults(func=cmd_config)
+
+    c_test = sub.add_parser("test")
+    c_test.set_defaults(func=cmd_test)
+
+    c_sync = sub.add_parser("sync")
+    c_sync.add_argument("--folder", default=None)
+    c_sync.add_argument("--limit", type=int, default=None)
+    c_sync.add_argument("--older", action="store_true")
+    c_sync.set_defaults(func=cmd_sync)
+
+    c_list = sub.add_parser("list")
+    c_list.add_argument("--folder", default=None)
+    c_list.add_argument("--filter", default="all")
+    c_list.add_argument("--query", default="")
+    c_list.add_argument("--limit", type=int, default=300)
+    c_list.add_argument("--threaded", action="store_true")
+    c_list.set_defaults(func=cmd_list)
+
+    c_fetch = sub.add_parser("fetch")
+    c_fetch.add_argument("--folder", default=None)
+    c_fetch.add_argument("--uid", type=int, required=True)
+    c_fetch.add_argument("--peek", action="store_true")
+    c_fetch.set_defaults(func=cmd_fetch)
+
+    c_flag = sub.add_parser("flag")
+    c_flag.add_argument("--folder", default=None)
+    c_flag.add_argument("--uid", type=int, default=None)
+    c_flag.add_argument("--uids", default=None)
+    c_flag.add_argument("--name", required=True, choices=["seen", "flagged", "answered"])
+    c_flag.add_argument("--state", required=True, choices=["set", "clear"])
+    c_flag.set_defaults(func=cmd_flag)
+
+    c_del = sub.add_parser("delete")
+    c_del.add_argument("--folder", default=None)
+    c_del.add_argument("--uid", type=int, default=None)
+    c_del.add_argument("--uids", default=None)
+    c_del.set_defaults(func=cmd_delete)
+
+    c_fld = sub.add_parser("folders")
+    c_fld.set_defaults(func=cmd_folders)
+
+    c_att = sub.add_parser("save-attachment")
+    c_att.add_argument("--folder", default=None)
+    c_att.add_argument("--uid", type=int, required=True)
+    c_att.add_argument("--index", type=int, required=True)
+    c_att.add_argument("--dest", required=True)
+    c_att.set_defaults(func=cmd_save_attachment)
+
+    c_html = sub.add_parser("export-html")
+    c_html.add_argument("--folder", default=None)
+    c_html.add_argument("--uid", type=int, required=True)
+    c_html.add_argument("--dest", required=True)
+    c_html.set_defaults(func=cmd_export_html)
+
+    c_send = sub.add_parser("send")
+    c_send.add_argument("--payload-file", default=None, help="Read JSON send payload from file")
+    c_send.add_argument("--unlink", action="store_true", help="Delete --payload-file after reading")
+    c_send.set_defaults(func=cmd_send)
+
+    return p
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

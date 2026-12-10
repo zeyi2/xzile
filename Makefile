@@ -128,7 +128,8 @@ MODE_OBJS = \
 	modes/pdf.o \
 	modes/preview.o \
 	modes/preview_view.o \
-	modes/todo.o
+	modes/todo.o \
+	modes/mail.o
 
 OBJS = $(CORE_OBJS) src/term.o
 
@@ -180,7 +181,7 @@ LSP_TEST_OBJS = src/lsp-test.o src/lsp_json.o src/lsp_worker.o src/utf8.o src/ut
 VTERM_TEST_OBJS = src/vterm-test.o src/vterm.o modes/image_probe.o src/utf8.o src/util.o
 AMP_TEST_OBJS = modes/amp-test.o modes/amp_dial.o src/utf8.o src/util.o
 
-DOCS = AUTHORS FAQ NEWS README.md src/dotzile.sample
+DOCS = AUTHORS FAQ README.md src/dotzile.sample
 
 all: src/xzile src/xzile-orb-tunnel src/dotzile.sample
 
@@ -201,6 +202,7 @@ src/tui.o src/term_redisplay.o src/picker.o src/window.o src/bind.o src/term.o s
 src/lsp.o src/lsp_json.o src/lsp_worker.o src/lsp-test.o modes/amp.o: src/lsp.h
 modes/amp.o modes/amp_dial.o modes/amp_new.o modes/amp-test.o modes/todo.o: modes/amp.h src/lsp.h
 modes/todo.o: src/tui.h
+modes/mail.o: src/tui.h src/lsp.h
 modes/image.o modes/image_probe.o modes/pdf.o modes/preview.o modes/preview_view.o: modes/preview.h
 $(GUI_MODE_OBJS) $(GUI_RENDER_OBJS) modes/preview-test.o: modes/preview.h
 src/gui.o modes/gui_preview.o: modes/gui_preview.h
@@ -313,6 +315,7 @@ install: all speech
 	$(INSTALL) -d $(DESTDIR)$(bindir) $(DESTDIR)$(docdir) $(DESTDIR)$(man1dir)
 	$(INSTALL) -m 755 src/xzile $(DESTDIR)$(bindir)/$(PACKAGE)
 	$(INSTALL) -m 755 scripts/xzile-todo $(DESTDIR)$(bindir)/$(PACKAGE)-todo
+	$(INSTALL) -m 755 scripts/xzile-mail $(DESTDIR)$(bindir)/$(PACKAGE)-mail
 	$(INSTALL) -m 755 src/xzile-orb-tunnel $(DESTDIR)$(bindir)/$(PACKAGE)-orb-tunnel
 	$(INSTALL) -m 755 src/xzile-speech $(DESTDIR)$(bindir)/$(PACKAGE)-speech
 	$(INSTALL) -m 644 $(DOCS) $(DESTDIR)$(docdir)

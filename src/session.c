@@ -253,6 +253,8 @@ buffer_session_kind (const Buffer *bp)
 		return NULL;
 	if (bp->todo != NULL)
 		return "todo";
+	if (bp->mail != NULL)
+		return mail_is_index (bp) ? "mail" : NULL;
 	if (bp->magit != NULL) {
 		if (magit_buffer_is_transient (bp) || bp->remote != NULL)
 			return NULL;
@@ -723,6 +725,9 @@ restore_one_buffer (const char *dir, size_t idx, const char *kind, bool modified
 		}
 	} else if (strcmp (kind, "todo") == 0) {
 		if (funcall ("todo"))
+			bp = cur_bp;
+	} else if (strcmp (kind, "mail") == 0) {
+		if (funcall ("mail"))
 			bp = cur_bp;
 	} else if (strcmp (kind, "shell") == 0) {
 		const char *sdir = (arg1[0] != '\0' && file_is_dir (arg1)) ? arg1 : NULL;

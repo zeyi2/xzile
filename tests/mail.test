@@ -1,0 +1,467 @@
+#!/bin/sh
+# End-to-end tests for XZile Mail (modes/mail.c + scripts/xzile-mail)
+# Uses local mock IMAP + SMTP servers to verify:
+#  - Aliyun Enterprise Mail defaults (zeyi2@nekoarch.cc, INBOX-only, github.com excluded)
+#  - Server-side UID SEARCH NOT FROM "github.com" (ZERO fetches of GitHub UIDs)
+#  - GB18030 Chinese MIME decoding, HTML-to-text, attachments, modified UTF-7 folders
+#  - Flags, Trash delete, SMTP send + Sent append
+#  - Headless XZile *Mail* UI, navigation, compose buffer, and session persistence
+
+set -u
+
+srcdir=$(cd "$(dirname "$0")/.." && pwd)
+XZILE=${XZILE:-"$srcdir/src/xzile"}
+CLI="$srcdir/scripts/xzile-mail"
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/xzile-mail-test.XXXXXX") || exit 1
+trap 'rm -rf "$work"' EXIT
+home="$work/home"
+mkdir -p "$home"
+
+# 1. Verify default Aliyun Enterprise Mail configuration.
+cfg_check=$(HOME="$home" python3 "$CLI" config | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+c = d["config"]
+assert d["ok"] is True
+assert c["email"] == "zeyi2@nekoarch.cc", c
+assert c["imap_host"] == "imap.qiye.aliyun.com", c
+assert c["imap_port"] == 993, c
+assert c["smtp_host"] == "smtp.qiye.aliyun.com", c
+assert c["smtp_port"] == 465, c
+assert c["folder"] == "INBOX", c
+assert "github.com" in c["exclude_from"], c
+assert c["configured"] is False, c
+print("OK")
+')
+[ "$cfg_check" = "OK" ] || { echo "default config check failed: $cfg_check"; exit 1; }
+
+# 2. Run mock IMAP + SMTP integration test suite in Python.
+HOME="$home" WORK="$work" CLI="$CLI" python3 - <<'PYEOF'
+import base64
+import email.header
+import email.message
+import json
+import os
+import re
+import socket
+import subprocess
+import threading
+from pathlib import Path
+
+home = Path(os.environ["HOME"])
+work = Path(os.environ["WORK"])
+cli = os.environ["CLI"]
+
+def build_gb18030_msg():
+    subj = email.header.Header("关于下周LLVM会议安排", "gb18030").encode()
+    sender = f'{email.header.Header("张伟", "gb18030").encode()} <zhangwei@example.com>'
+    body = "你好 Zeyi，下周三上午 10 点开会讨论 clang-tidy。".encode("gb18030")
+    raw = (
+        f"From: {sender}\r\n"
+        f"To: zeyi2@nekoarch.cc\r\n"
+        f"Subject: {subj}\r\n"
+        f"Date: Mon, 08 Dec 2026 09:30:00 +0800\r\n"
+        f"Message-ID: <msg-2@example.com>\r\n"
+        f"MIME-Version: 1.0\r\n"
+        f"Content-Type: text/plain; charset=gb18030\r\n"
+        f"Content-Transfer-Encoding: base64\r\n"
+        f"\r\n"
+    ).encode("ascii") + base64.b64encode(body) + b"\r\n"
+    return raw
+
+def build_html_msg():
+    msg = email.message.EmailMessage()
+    msg["From"] = "Alice Chen <alice@example.com>"
+    msg["To"] = "zeyi2@nekoarch.cc"
+    msg["Subject"] = "Welcome to XZile Mail"
+    msg["Date"] = "Tue, 09 Dec 2026 08:15:00 +0800"
+    msg["Message-ID"] = "<msg-4@example.com>"
+    msg.set_content(
+        "<html><head><style>body{color:red}</style></head><body>"
+        "<h1>Hello Zeyi</h1><p>Check out <a href='https://llvm.org'>LLVM</a> today!</p>"
+        "<ul><li>Fast IMAP</li><li>No GitHub spam</li></ul></body></html>",
+        subtype="html",
+        charset="utf-8",
+    )
+    return msg.as_bytes()
+
+def build_reply_with_attachment():
+    msg = email.message.EmailMessage()
+    msg["From"] = "Bob Wang <bob@example.com>"
+    msg["To"] = "zeyi2@nekoarch.cc"
+    msg["Subject"] = "Re: 关于下周LLVM会议安排"
+    msg["Date"] = "Tue, 09 Dec 2026 10:00:00 +0800"
+    msg["Message-ID"] = "<msg-6@example.com>"
+    msg["In-Reply-To"] = "<msg-2@example.com>"
+    msg["References"] = "<msg-2@example.com>"
+    msg.set_content("Sounds great! Attached the patch.\n\n> 你好 Zeyi\n--\nBob", charset="utf-8")
+    msg.add_attachment(b"diff --git a/a.c b/a.c\n+int ok = 1;\n", maintype="text", subtype="plain", filename="patch.diff")
+    return msg.as_bytes()
+
+def build_github_msg(n):
+    msg = email.message.EmailMessage()
+    msg["From"] = f"GitHub Bot <notifications@github.com>"
+    msg["To"] = "zeyi2@nekoarch.cc"
+    msg["Subject"] = f"[llvm/llvm-project] PR #{n} updated"
+    msg["Date"] = "Tue, 09 Dec 2026 10:05:00 +0800"
+    msg["Message-ID"] = f"<gh-{n}@github.com>"
+    msg.set_content("Lots of GitHub noise that should NEVER be fetched!")
+    return msg.as_bytes()
+
+MAILBOX = {
+    1: {"from": "notifications@github.com", "flags": set(), "raw": build_github_msg(101)},
+    2: {"from": "zhangwei@example.com", "flags": set(), "raw": build_gb18030_msg()},
+    3: {"from": "noreply@github.com", "flags": set(), "raw": build_github_msg(102)},
+    4: {"from": "alice@example.com", "flags": set(), "raw": build_html_msg()},
+    5: {"from": "notifications@github.com", "flags": set(), "raw": build_github_msg(103)},
+    6: {"from": "bob@example.com", "flags": {"\\Flagged"}, "raw": build_reply_with_attachment()},
+}
+
+imap_state = {
+    "selected": [],
+    "search_cmds": [],
+    "fetched_uids": [],
+    "copied": [],
+    "appended": [],
+}
+
+def extract_hdr_fields(raw: bytes, fields: list[str]) -> bytes:
+    head = raw.split(b"\r\n\r\n", 1)[0]
+    want = {f.lower() for f in fields}
+    out = []
+    keep = False
+    for line in head.split(b"\r\n"):
+        if line[:1] in (b" ", b"\t"):
+            if keep:
+                out.append(line)
+        else:
+            name = line.split(b":", 1)[0].decode("latin-1", "ignore").strip().lower()
+            keep = name in want
+            if keep:
+                out.append(line)
+    return b"\r\n".join(out) + b"\r\n\r\n"
+
+def parse_uid_set(spec: str) -> list[int]:
+    res = []
+    for part in spec.split(","):
+        if ":" in part:
+            a, b = part.split(":", 1)
+            lo = int(a)
+            hi = max(MAILBOX.keys()) if b == "*" else int(b)
+            for u in sorted(MAILBOX.keys()):
+                if lo <= u <= hi:
+                    res.append(u)
+        elif part.isdigit():
+            u = int(part)
+            if u in MAILBOX:
+                res.append(u)
+    return sorted(set(res))
+
+def handle_imap_client(conn: socket.socket):
+    f = conn.makefile("rwb", buffering=0)
+    f.write(b"* OK Mock Aliyun IMAP ready\r\n")
+    try:
+        while True:
+            raw_line = f.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("latin-1").rstrip("\r\n")
+            if not line:
+                continue
+            parts = line.split(" ", 2)
+            tag = parts[0]
+            cmd = parts[1].upper() if len(parts) > 1 else ""
+            rest = parts[2] if len(parts) > 2 else ""
+
+            if cmd == "CAPABILITY":
+                f.write(b"* CAPABILITY IMAP4rev1 UIDPLUS ID\r\n")
+                f.write(f"{tag} OK CAPABILITY completed\r\n".encode())
+            elif cmd == "ID":
+                f.write(b'* ID ("name" "mock-aliyun")\r\n')
+                f.write(f"{tag} OK ID completed\r\n".encode())
+            elif cmd == "LOGIN":
+                f.write(f"{tag} OK LOGIN completed\r\n".encode())
+            elif cmd == "LIST":
+                f.write(b'* LIST (\\HasNoChildren) "/" "INBOX"\r\n')
+                f.write(b'* LIST (\\Sent) "/" "&XfJT0ZAB-"\r\n')
+                f.write(b'* LIST (\\Trash) "/" "&XfJSIJZk-"\r\n')
+                f.write(f"{tag} OK LIST completed\r\n".encode())
+            elif cmd in ("SELECT", "EXAMINE"):
+                fld = rest.strip().strip('"')
+                imap_state["selected"].append(fld)
+                live = [u for u, m in MAILBOX.items() if "\\Deleted" not in m["flags"]]
+                nxt = (max(MAILBOX.keys()) + 1) if MAILBOX else 1
+                f.write(f"* {len(live)} EXISTS\r\n".encode())
+                f.write(b"* OK [UIDVALIDITY 42] UIDs valid\r\n")
+                f.write(f"* OK [UIDNEXT {nxt}] Predicted next UID\r\n".encode())
+                f.write(f"{tag} OK [READ-WRITE] SELECT completed\r\n".encode())
+            elif cmd == "UID":
+                uparts = rest.split(" ", 1)
+                sub = uparts[0].upper()
+                urest = uparts[1] if len(uparts) > 1 else ""
+                if sub == "SEARCH":
+                    imap_state["search_cmds"].append(urest)
+                    # Honor NOT FROM "<pat>" and optional UID range
+                    pats = [m.lower() for m in re.findall(r'NOT\s+FROM\s+"([^"]+)"', urest, re.I)]
+                    rng_m = re.search(r'UID\s+(\S+)', urest, re.I)
+                    cand = parse_uid_set(rng_m.group(1)) if rng_m else sorted(MAILBOX.keys())
+                    matched = []
+                    for u in cand:
+                        m = MAILBOX[u]
+                        if "\\Deleted" in m["flags"]:
+                            continue
+                        if any(p in m["from"].lower() for p in pats):
+                            continue
+                        matched.append(str(u))
+                    f.write(f"* SEARCH {' '.join(matched)}\r\n".encode())
+                    f.write(f"{tag} OK UID SEARCH completed\r\n".encode())
+                elif sub == "FETCH":
+                    uid_spec, what = urest.split(" ", 1)
+                    uids = parse_uid_set(uid_spec)
+                    for idx, u in enumerate(uids, 1):
+                        imap_state["fetched_uids"].append(u)
+                        m = MAILBOX[u]
+                        fl = " ".join(sorted(m["flags"]))
+                        raw = m["raw"]
+                        if "BODY.PEEK[]" in what.upper() or "RFC822" in what.upper() and "SIZE" not in what.upper():
+                            f.write(f"* {idx} FETCH (UID {u} FLAGS ({fl}) RFC822.SIZE {len(raw)} BODY[] {{{len(raw)}}}\r\n".encode())
+                            f.write(raw)
+                            f.write(b")\r\n")
+                        elif "HEADER.FIELDS" in what.upper():
+                            fm = re.search(r"HEADER\.FIELDS\s+\(([^)]+)\)", what, re.I)
+                            fields = fm.group(1).split() if fm else ["FROM", "SUBJECT"]
+                            hdr = extract_hdr_fields(raw, fields)
+                            f.write(f"* {idx} FETCH (UID {u} FLAGS ({fl}) RFC822.SIZE {len(raw)} BODY[HEADER.FIELDS ({' '.join(fields)})] {{{len(hdr)}}}\r\n".encode())
+                            f.write(hdr)
+                            f.write(b")\r\n")
+                        else:
+                            f.write(f"* {idx} FETCH (UID {u} FLAGS ({fl}))\r\n".encode())
+                    f.write(f"{tag} OK UID FETCH completed\r\n".encode())
+                elif sub == "STORE":
+                    sp = urest.split(" ", 2)
+                    uids = parse_uid_set(sp[0])
+                    op = sp[1]
+                    fls = sp[2].strip("()").split()
+                    for u in uids:
+                        for fl in fls:
+                            if op.startswith("+"):
+                                MAILBOX[u]["flags"].add(fl)
+                            elif op.startswith("-"):
+                                MAILBOX[u]["flags"].discard(fl)
+                    f.write(f"{tag} OK UID STORE completed\r\n".encode())
+                elif sub == "COPY":
+                    sp = urest.split(" ", 1)
+                    imap_state["copied"].append((sp[0], sp[1].strip('"')))
+                    f.write(f"{tag} OK UID COPY completed\r\n".encode())
+            elif cmd == "EXPUNGE":
+                for u in list(MAILBOX.keys()):
+                    if "\\Deleted" in MAILBOX[u]["flags"]:
+                        del MAILBOX[u]
+                f.write(f"{tag} OK EXPUNGE completed\r\n".encode())
+            elif cmd == "APPEND":
+                m_lit = re.search(r"\{(\d+)\}$", rest)
+                nbytes = int(m_lit.group(1)) if m_lit else 0
+                f.write(b"+ Ready for literal data\r\n")
+                data = f.read(nbytes)
+                f.readline()  # trailing CRLF
+                imap_state["appended"].append(data)
+                f.write(f"{tag} OK APPEND completed\r\n".encode())
+            elif cmd == "LOGOUT":
+                f.write(b"* BYE logging out\r\n")
+                f.write(f"{tag} OK LOGOUT completed\r\n".encode())
+                break
+            else:
+                f.write(f"{tag} OK\r\n".encode())
+    finally:
+        conn.close()
+
+smtp_received = []
+
+def handle_smtp_client(conn: socket.socket):
+    f = conn.makefile("rwb", buffering=0)
+    f.write(b"220 mock-smtp ready\r\n")
+    in_data = False
+    buf = []
+    try:
+        while True:
+            raw_line = f.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("latin-1").rstrip("\r\n")
+            if in_data:
+                if line == ".":
+                    smtp_received.append("\n".join(buf))
+                    buf = []
+                    in_data = False
+                    f.write(b"250 OK queued\r\n")
+                else:
+                    buf.append(line)
+                continue
+            up = line.upper()
+            if up.startswith(("EHLO", "HELO")):
+                f.write(b"250-mock-smtp\r\n250 AUTH PLAIN LOGIN\r\n")
+            elif up.startswith("AUTH"):
+                f.write(b"235 Authentication successful\r\n")
+            elif up.startswith(("MAIL FROM", "RCPT TO")):
+                f.write(b"250 OK\r\n")
+            elif up == "DATA":
+                in_data = True
+                f.write(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+            elif up == "QUIT":
+                f.write(b"221 Bye\r\n")
+                break
+            else:
+                f.write(b"250 OK\r\n")
+    finally:
+        conn.close()
+
+def start_server(handler):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(16)
+    port = srv.getsockname()[1]
+    def loop():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                break
+            threading.Thread(target=handler, args=(c,), daemon=True).start()
+    threading.Thread(target=loop, daemon=True).start()
+    return srv, port
+
+imap_srv, imap_port = start_server(handle_imap_client)
+smtp_srv, smtp_port = start_server(handle_smtp_client)
+
+def run_cli(*args, stdin_text=None):
+    res = subprocess.run(
+        ["python3", cli, *args],
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        raise AssertionError(f"CLI {args} failed ({res.returncode}): stdout={res.stdout!r} stderr={res.stderr!r}")
+    return json.loads(res.stdout)
+
+try:
+    # Configure mock local IMAP/SMTP (non-SSL for local mock)
+    patch = {
+        "email": "zeyi2@nekoarch.cc",
+        "imap_host": "127.0.0.1",
+        "imap_port": imap_port,
+        "imap_ssl": False,
+        "smtp_host": "127.0.0.1",
+        "smtp_port": smtp_port,
+        "smtp_ssl": False,
+        "password": "secret-app-password",
+        "exclude_from": ["github.com"],
+    }
+    cfg_res = run_cli("config", "--set-json", json.dumps(patch))
+    assert cfg_res["ok"] and cfg_res["config"]["configured"]
+    assert cfg_res["config"]["password"] == ""  # Never leaked to stdout!
+    assert (home / ".xzile.d" / "mail.json").stat().st_mode & 0o777 == 0o600
+
+    # Sync INBOX
+    sync_res = run_cli("sync")
+    assert sync_res["ok"], sync_res
+    assert sync_res["new_count"] == 3, sync_res
+    assert imap_state["selected"] == ["INBOX"], imap_state["selected"]
+    assert any('NOT FROM "github.com"' in s for s in imap_state["search_cmds"]), imap_state["search_cmds"]
+    # CRITICAL: Verify ZERO GitHub UIDs (1, 3, 5) were EVER fetched!
+    for gh_uid in (1, 3, 5):
+        assert gh_uid not in imap_state["fetched_uids"], f"GitHub UID {gh_uid} was fetched!"
+
+    # Verify list contents & GB18030 decoding
+    lst = run_cli("list")
+    assert lst["ok"] and len(lst["messages"]) == 3, lst
+    by_uid = {m["uid"]: m for m in lst["messages"]}
+    assert by_uid[2]["from_name"] == "张伟", by_uid[2]
+    assert by_uid[2]["subject"] == "关于下周LLVM会议安排", by_uid[2]
+    assert by_uid[4]["body_fetched"] == 0  # Lazy body fetch!
+    assert by_uid[6]["flagged"] == 1
+
+    # Verify threading groups UID 2 and UID 6
+    tlst = run_cli("list", "--threaded")
+    t_uids = [m["uid"] for m in tlst["messages"]]
+    assert t_uids == [2, 6, 4], t_uids
+
+    # Fetch HTML message UID 4 -> verifies HTML-to-text + marks \Seen
+    f4 = run_cli("fetch", "--uid", "4")
+    assert f4["ok"] and f4["message"]["has_html"] is True
+    assert "Hello Zeyi" in f4["message"]["text_body"]
+    assert "https://llvm.org" in f4["message"]["text_body"]
+    assert "color:red" not in f4["message"]["text_body"]
+    assert "\\Seen" in MAILBOX[4]["flags"]
+
+    # Fetch UID 6 -> verifies attachment extraction & save
+    f6 = run_cli("fetch", "--uid", "6")
+    assert f6["ok"] and len(f6["message"]["attachments"]) == 1
+    assert f6["message"]["attachments"][0]["filename"] == "patch.diff"
+    att_dest = work / "saved-patch.diff"
+    run_cli("save-attachment", "--uid", "6", "--index", "0", "--dest", str(att_dest))
+    assert "+int ok = 1;" in att_dest.read_text(encoding="utf-8")
+
+    # Verify HTML export
+    html_dest = work / "preview.html"
+    run_cli("export-html", "--uid", "4", "--dest", str(html_dest))
+    assert "<h1>Hello Zeyi</h1>" in html_dest.read_text(encoding="utf-8")
+
+    # Verify Chinese modified UTF-7 folder decoding
+    flds = run_cli("folders")
+    names = [f["name"] for f in flds["folders"]]
+    assert "INBOX" in names and "已发送" in names and "已删除" in names, names
+
+    # Verify batch flag toggle (--uids)
+    run_cli("flag", "--uids", "2,6", "--name", "flagged", "--state", "set")
+    assert "\\Flagged" in MAILBOX[2]["flags"] and "\\Flagged" in MAILBOX[6]["flags"]
+
+    # Verify batch delete moves to Trash & expunges
+    run_cli("delete", "--uids", "4")
+    assert 4 not in MAILBOX
+    assert any(dst == "&XfJSIJZk-" for _, dst in imap_state["copied"]), imap_state["copied"]
+
+    # Verify SMTP send + IMAP Sent append + \Answered on replied message
+    send_payload = {
+        "to": "bob@example.com",
+        "cc": "",
+        "subject": "Re: 关于下周LLVM会议安排",
+        "body": "Looks good to me!",
+        "in_reply_to": "<msg-6@example.com>",
+        "reply_folder": "INBOX",
+        "reply_uid": 6,
+        "attachments": [str(att_dest)],
+    }
+    pf = work / "send.json"
+    pf.write_text(json.dumps(send_payload), encoding="utf-8")
+    sres = run_cli("send", "--payload-file", str(pf), "--unlink")
+    assert sres["ok"] and not pf.exists()
+    assert len(smtp_received) == 1 and "Looks good to me!" in smtp_received[0]
+    assert len(imap_state["appended"]) == 1
+    assert "\\Answered" in MAILBOX[6]["flags"]
+finally:
+    imap_srv.close()
+    smtp_srv.close()
+PYEOF
+[ $? -eq 0 ] || exit 1
+
+# 3. Verify XZile interactive *Mail* Dired workflows:
+#    - n/p/SPC navigation, m/d/u/BACKSPACE/t/U marks, k kill-lines, w copy-as-kill,
+#      s sort toggle, + compose & C-c C-k cancel, q quit-window (bury).
+cat > "$work/ui.el" <<'EOF'
+(execute-kbd-macro "\C-xmnp mdu\BACKSPACEtUkw s21+\C-c\C-kq\C-x\C-c")
+EOF
+errors=$(HOME="$home" "$XZILE" -q --load "$work/ui.el" </dev/null 2>&1 >/dev/null)
+[ $? -eq 0 ] && [ -z "$errors" ] || { echo "XZile *Mail* Dired interactive test failed: $errors"; exit 1; }
+
+# 4. Verify session persistence of *Mail* buffer.
+cat > "$work/sess.el" <<'EOF'
+(execute-kbd-macro "\C-xm\C-x\C-c")
+EOF
+errors=$(HOME="$home" "$XZILE" -q --session mail-sess --load "$work/sess.el" </dev/null 2>&1 >/dev/null)
+[ $? -eq 0 ] && [ -z "$errors" ] || { echo "mail session save failed: $errors"; exit 1; }
+grep -q '	mail	' "$home/.xzile.d/sessions/mail-sess/state" || { echo "mail missing in session state"; exit 1; }
+
+exit 0

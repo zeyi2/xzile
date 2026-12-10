@@ -823,6 +823,7 @@ buffer_free (Buffer *bp)
 	archive_free (bp);
 	amp_free (bp);
 	todo_free (bp);
+	mail_free (bp);
 	free (bp->dr_session);
 	free (bp->mode_label);
 	undo_free_all (bp);
