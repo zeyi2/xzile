@@ -289,7 +289,15 @@ src/vterm-test: $(VTERM_TEST_OBJS)
 modes/amp-test: $(AMP_TEST_OBJS)
 	$(CC) $(LDFLAGS) -o $@ $(AMP_TEST_OBJS) $(LIBS)
 
-check: src/xzile src/xzile-orb-tunnel src/estr-test src/layout-test src/tui-test modes/preview-test modes/archive-test src/lsp-test src/vterm-test modes/amp-test
+UNIT_TESTS = src/estr-test src/layout-test src/tui-test modes/preview-test \
+	modes/archive-test src/lsp-test src/vterm-test modes/amp-test
+# Parallel jobs for tests/run-tests.sh (empty = auto, 1 = serial).
+TEST_JOBS =
+# Extra flags for tests/run-tests.sh (e.g. TEST_FLAGS=-v).
+TEST_FLAGS =
+
+# Fast C unit tests (~0.6s).
+check-unit: $(UNIT_TESTS)
 	src/estr-test
 	src/layout-test
 	src/tui-test
@@ -298,10 +306,50 @@ check: src/xzile src/xzile-orb-tunnel src/estr-test src/layout-test src/tui-test
 	src/lsp-test
 	src/vterm-test
 	modes/amp-test
-	XZILE=src/xzile sh tests/run-tests.sh
+
+# Core Lisp (.el) tests (~8s in parallel).
+check-el: src/xzile
+	XZILE=src/xzile JOBS="$(TEST_JOBS)" sh tests/run-tests.sh --suite el $(TEST_FLAGS)
+
+# Fast core PTY and feature shell tests (~8.5s in parallel).
+check-pty: src/xzile
+	XZILE=src/xzile JOBS="$(TEST_JOBS)" sh tests/run-tests.sh --suite pty $(TEST_FLAGS)
+
+# Fast suite for everyday core changes: C unit tests + core .el + core PTY (~9s).
+check-fast: check-unit src/xzile
+	XZILE=src/xzile JOBS="$(TEST_JOBS)" sh tests/run-tests.sh --suite fast $(TEST_FLAGS)
+
+# Heavy / module-specific suites (excluded from check-fast, included in check).
+check-terminal: src/xzile src/vterm-test
+	src/vterm-test
+	XZILE=src/xzile JOBS="$(TEST_JOBS)" sh tests/run-tests.sh --suite terminal $(TEST_FLAGS)
+
+check-lsp: src/xzile src/lsp-test
+	src/lsp-test
+	XZILE=src/xzile JOBS="$(TEST_JOBS)" sh tests/run-tests.sh --suite lsp $(TEST_FLAGS)
+
+check-amp: src/xzile modes/amp-test
+	modes/amp-test
+	XZILE=src/xzile JOBS="$(TEST_JOBS)" sh tests/run-tests.sh --suite amp $(TEST_FLAGS)
+
+# Speech input UI/protocol tests with a fake helper (no whisper.cpp build needed).
+check-speech-input: src/xzile
+	XZILE=src/xzile JOBS="$(TEST_JOBS)" sh tests/run-tests.sh --suite speech-input $(TEST_FLAGS)
+
+check-remote: src/xzile src/xzile-orb-tunnel
+	XZILE=src/xzile JOBS="$(TEST_JOBS)" sh tests/run-tests.sh --suite remote $(TEST_FLAGS)
+
+# All heavy suites (terminal, lsp, amp, speech-input, remote) in parallel.
+check-slow: src/xzile src/xzile-orb-tunnel
+	XZILE=src/xzile JOBS="$(TEST_JOBS)" sh tests/run-tests.sh --suite slow $(TEST_FLAGS)
+
+# Full terminal test suite: C unit tests + fast + slow suites (in parallel).
+check: check-unit src/xzile src/xzile-orb-tunnel
+	XZILE=src/xzile JOBS="$(TEST_JOBS)" sh tests/run-tests.sh $(TEST_FLAGS)
 
 # Real speech recognition with xzile-speech and the downloaded model
 # (which it does not download), on whisper.cpp's sample recording.
+# For the editor's speech-input UI tests with a fake helper, see check-speech-input.
 check-speech: speech
 	XZILE_SPEECH=src/xzile-speech WHISPER_SAMPLES=$(WHISPER_SRC)/samples sh tests/speech/real-inference.sh
 
@@ -367,5 +415,7 @@ clean:
 clean-speech:
 	rm -rf $(SPEECH_BUILD)
 
-.PHONY: all gui speech check check-gui check-speech install install-gui install-speech app uninstall \
-	clean clean-speech
+.PHONY: all gui speech check check-unit check-el check-pty check-fast \
+	check-terminal check-lsp check-amp check-speech-input check-remote \
+	check-slow check-gui check-speech install install-gui install-speech \
+	app uninstall clean clean-speech
