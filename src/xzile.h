@@ -920,6 +920,7 @@ struct Window {
 	WinPlaces fwd;		/* Buffers left by previous-buffer, for next-buffer. */
 	Buffer *bp;		/* The buffer displayed in window. */
 	size_t topdelta;	/* The top line delta from point. */
+	Marker *top;		/* Buffer offset of the row at the top of the window. */
 	size_t start_column;	/* The start column of the window (>0 if scrolled
 				   sideways). */
 	Marker *saved_pt;	/* The point (used to hold the point in non-current
@@ -1045,6 +1046,11 @@ size_t window_point_rows_above (Window *wp, size_t limit);
 bool window_move_rows (Window *wp, long n);
 /* Show point `topdelta' rows from the top of `wp', or as far as it can. */
 void window_set_top (Window *wp, size_t topdelta);
+/* Line offset and display row at the top of `wp'. */
+void window_top_pos (Window *wp, size_t *out_lo, size_t *out_row);
+/* Recompute `topdelta' from `top' after geometry or wrap changes. */
+void window_sync_topdelta (Window *wp);
+void windows_sync_topdelta (void);
 bool window_scroll_position (Window *wp, double *total, double *top);
 /* The width of character `ch' at column `col' of a line, as shown. */
 size_t display_char_width (uint32_t ch, size_t col, size_t tab_width);

@@ -40,7 +40,12 @@ resize_windows (void)
 			break;
 		wm_delete (to_delete);
 	}
-	funcall ("recenter");
+	windows_sync_topdelta ();
+	if (cur_wp->topdelta >= cur_wp->eheight)
+		recenter (cur_wp);
+	term_clear ();
+	term_redisplay ();
+	term_refresh ();
 	/* Repaint minibuffer content after terminal resize. */
 	minibuf_refresh ();
 }

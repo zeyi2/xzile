@@ -314,7 +314,7 @@ window_moves_visually (Window *wp)
 }
 
 /*--------------------------------------------------------------------------
- * Keeping point in view.
+ * Top-of-window anchor and keeping point in view.
  *--------------------------------------------------------------------------*/
 
 /* Rows from the row showing point at line `lo', row `k', down to row
@@ -328,11 +328,141 @@ rows_between (Window *wp, size_t lo, size_t k, size_t lo2, size_t k2, size_t lim
 	bool forward = lo2 > lo;
 	size_t a = forward ? lo : lo2, ka = forward ? k : k2;
 	size_t b = forward ? lo2 : lo, kb = forward ? k2 : k;
-	long rows = -(long) ka;
-	for (size_t l = a; l != NOPOS && l < b && (size_t) labs (rows) <= limit; l = buffer_next_line (wp->bp, l))
-		rows += (long) window_line_nrows (wp, l);
-	rows += (long) kb;
-	return forward ? rows : -rows;
+	size_t na = window_line_nrows (wp, a);
+	size_t rows = na > ka ? na - ka : 0;
+	for (size_t l = buffer_next_line (wp->bp, a); l != NOPOS && l < b && rows <= limit; l = buffer_next_line (wp->bp, l))
+		rows += window_line_nrows (wp, l);
+	rows += kb;
+	return forward ? (long) rows : -(long) rows;
+}
+
+/* Buffer offset representing the start of display row `k' of line `lo'. */
+static size_t
+row_offset_of (Window *wp, size_t lo, size_t k)
+{
+	if (k == 0 || !window_wraps (wp))
+		return lo;
+	DisplayRow *rows;
+	size_t n = window_line_rows (wp, lo, &rows);
+	size_t idx = MIN (k, n - 1);
+	size_t o;
+	bool on_text;
+	if (markdown_cell_offset (wp, lo, rows[idx].col, &o, &on_text)) {
+		free (rows);
+		return o;
+	}
+	o = lo + rows[idx].start;
+	free (rows);
+	return o;
+}
+
+/* Display row index within line `lo' containing buffer offset `off'. */
+static size_t
+offset_to_row (Window *wp, size_t lo, size_t off)
+{
+	if (off <= lo || !window_wraps (wp))
+		return 0;
+	DisplayRow *rows;
+	size_t n = window_line_rows (wp, lo, &rows);
+	size_t o;
+	bool on_text;
+	if (markdown_cell_offset (wp, lo, rows[0].col, &o, &on_text)) {
+		size_t k = 0;
+		for (size_t i = 1; i < n; i++) {
+			size_t ro;
+			if (markdown_cell_offset (wp, lo, rows[i].col, &ro, &on_text) && ro <= off)
+				k = i;
+			else
+				break;
+		}
+		free (rows);
+		return k;
+	}
+	size_t k = display_row_of (rows, n, off - lo);
+	free (rows);
+	return k;
+}
+
+/* Walk backwards `delta' screen rows from point's row to find the top row. */
+static void
+top_from_delta (Window *wp, size_t delta, size_t *out_lo, size_t *out_row)
+{
+	Buffer *bp = wp->bp;
+	size_t o = buffer_start_of_line (bp, window_o (wp));
+	size_t need = delta, top_row = window_point_row (wp, NULL);
+	if (need <= top_row)
+		top_row -= need;
+	else {
+		need -= top_row;
+		top_row = 0;
+		while (need > 0 && o > 0) {
+			o = buffer_prev_line (bp, o);
+			size_t n = window_line_nrows (wp, o);
+			top_row = n - MIN (n, need);
+			need -= MIN (n, need);
+		}
+	}
+	*out_lo = o;
+	*out_row = top_row;
+}
+
+static void
+set_top_marker (Window *wp, size_t o)
+{
+	if (wp->top == NULL)
+		wp->top = xzalloc (sizeof (Marker));
+	marker_move (wp->top, wp->bp, MIN (o, buffer_length (wp->bp)));
+}
+
+static void
+window_anchor_top (Window *wp)
+{
+	size_t top_lo, top_row;
+	top_from_delta (wp, wp->topdelta, &top_lo, &top_row);
+	set_top_marker (wp, row_offset_of (wp, top_lo, top_row));
+}
+
+void
+window_top_pos (Window *wp, size_t *out_lo, size_t *out_row)
+{
+	Buffer *bp = wp->bp;
+	if (wp->top != NULL && wp->top->bp == bp) {
+		size_t top_o = MIN (wp->top->o, buffer_length (bp));
+		size_t top_lo = buffer_start_of_line (bp, top_o);
+		*out_lo = top_lo;
+		*out_row = offset_to_row (wp, top_lo, top_o);
+		return;
+	}
+	top_from_delta (wp, wp->topdelta, out_lo, out_row);
+	set_top_marker (wp, row_offset_of (wp, *out_lo, *out_row));
+}
+
+void
+window_sync_topdelta (Window *wp)
+{
+	Buffer *bp = wp->bp;
+	if (wp->top == NULL || wp->top->bp != bp ||
+	    shell_char_mode (bp) || preview_showing (bp))
+		return;
+	size_t top_lo, top_row;
+	window_top_pos (wp, &top_lo, &top_row);
+	size_t o = window_o (wp);
+	size_t pt_lo = buffer_start_of_line (bp, o);
+	size_t k = window_point_row (wp, NULL);
+	if (pt_lo < top_lo || (pt_lo == top_lo && k < top_row))
+		wp->topdelta = wp->eheight;
+	else {
+		long d = rows_between (wp, top_lo, top_row, pt_lo, k, wp->eheight);
+		wp->topdelta = d >= 0 && (size_t) d < wp->eheight ? (size_t) d : wp->eheight;
+	}
+	wp->lastpointrow = k;
+}
+
+void
+windows_sync_topdelta (void)
+{
+	for (Window *wp = head_wp; wp != NULL; wp = wp->next)
+		window_sync_topdelta (wp);
 }
 
 void
@@ -340,39 +470,77 @@ window_resync (Window *wp)
 {
 	Buffer *bp = wp->bp;
 	size_t o = window_o (wp), n = buffer_offset_to_line (bp, o);
-	size_t nrows, k = window_point_row (wp, &nrows);
-	if (n == wp->lastpointn && k == wp->lastpointrow)
-		return;
+	size_t k = window_point_row (wp, NULL);
 
-	/* How far point moved on the screen, when it stayed near. */
-	long delta;
-	long lines = (long) n - (long) wp->lastpointn;
-	size_t span = MAX (wp->eheight, wp->topdelta + 1);
-	if (labs (lines) > (long) span * 2 + 2 || wp->lastpointn > buffer_offset_to_line (bp, buffer_length (bp)))
-		delta = LONG_MAX;
-	else {
-		size_t lo = buffer_start_of_line (bp, o), old = lo;
-		for (long i = lines; i > 0 && old != NOPOS; i--)
-			old = buffer_prev_line (bp, old);
-		for (long i = lines; i < 0 && old != NOPOS; i++)
-			old = buffer_next_line (bp, old);
-		if (old == NOPOS)
-			delta = LONG_MAX;
-		else {
-			size_t old_k = MIN (wp->lastpointrow, window_line_nrows (wp, old) - 1);
-			delta = rows_between (wp, old, old_k, lo, k, span * 2);
+	if (wp->top == NULL || wp->top->bp != bp) {
+		/* No top anchor for this buffer yet (new window, buffer switch,
+		   or restored state). Preserve topdelta when point stayed near,
+		   otherwise recenter, and anchor `wp->top'. */
+		if (wp->topdelta >= wp->eheight || wp->lastpointn == NOPOS) {
+			recenter (wp);
+			return;
 		}
+		if (n != wp->lastpointn || k != wp->lastpointrow) {
+			long delta;
+			long lines = (long) n - (long) wp->lastpointn;
+			size_t span = MAX (wp->eheight, wp->topdelta + 1);
+			if (labs (lines) > (long) span * 2 + 2 ||
+			    wp->lastpointn > buffer_offset_to_line (bp, buffer_length (bp)))
+				delta = LONG_MAX;
+			else {
+				size_t lo = buffer_start_of_line (bp, o), old = lo;
+				for (long i = lines; i > 0 && old != NOPOS; i--)
+					old = buffer_prev_line (bp, old);
+				for (long i = lines; i < 0 && old != NOPOS; i++)
+					old = buffer_next_line (bp, old);
+				if (old == NOPOS)
+					delta = LONG_MAX;
+				else {
+					size_t old_k = MIN (wp->lastpointrow, window_line_nrows (wp, old) - 1);
+					delta = rows_between (wp, old, old_k, lo, k, span * 2);
+				}
+			}
+			if (delta != LONG_MAX && delta != 0 &&
+			    ((delta > 0 && wp->topdelta + (size_t) delta < wp->eheight) ||
+			     (delta < 0 && wp->topdelta >= (size_t) (-delta) &&
+			      wp->topdelta - (size_t) (-delta) < wp->eheight)))
+				wp->topdelta += (size_t) delta;
+			else if (delta != 0) {
+				recenter (wp);
+				return;
+			}
+		}
+		wp->lastpointn = n;
+		wp->lastpointrow = k;
+		window_anchor_top (wp);
+		return;
 	}
 
-	if (delta != LONG_MAX && delta != 0 &&
-	    ((delta > 0 && wp->topdelta + (size_t) delta < wp->eheight) ||
-	     (delta < 0 && wp->topdelta >= (size_t) (-delta) &&
-	      wp->topdelta - (size_t) (-delta) < wp->eheight)))
-		wp->topdelta += (size_t) delta;
-	else if (delta != 0)
+	size_t top_lo, top_row;
+	window_top_pos (wp, &top_lo, &top_row);
+	size_t pt_lo = buffer_start_of_line (bp, o);
+
+	if (pt_lo < top_lo || (pt_lo == top_lo && k < top_row)) {
 		recenter (wp);
-	wp->lastpointn = n;
-	wp->lastpointrow = k;
+		return;
+	}
+
+	long d = rows_between (wp, top_lo, top_row, pt_lo, k, wp->eheight);
+	if (d >= 0 && (size_t) d < wp->eheight) {
+		wp->topdelta = (size_t) d;
+		wp->lastpointn = n;
+		wp->lastpointrow = k;
+		return;
+	}
+
+	/* Point is below the bottom of the window. Leave the top anchored when
+	   point did not change (e.g. during a divider drag or resize). */
+	if (n == wp->lastpointn && k == wp->lastpointrow) {
+		wp->topdelta = wp->eheight;
+		return;
+	}
+
+	recenter (wp);
 }
 
 void
@@ -381,6 +549,7 @@ recenter (Window *wp)
 	wp->topdelta = window_point_rows_above (wp, wp->eheight / 2);
 	wp->lastpointn = buffer_offset_to_line (wp->bp, window_o (wp));
 	wp->lastpointrow = window_point_row (wp, NULL);
+	window_anchor_top (wp);
 }
 
 void
@@ -389,12 +558,94 @@ window_set_top (Window *wp, size_t topdelta)
 	wp->topdelta = MIN (window_point_rows_above (wp, topdelta), wp->eheight > 0 ? wp->eheight - 1 : 0);
 	wp->lastpointn = buffer_offset_to_line (wp->bp, window_o (wp));
 	wp->lastpointrow = window_point_row (wp, NULL);
+	window_anchor_top (wp);
 }
 
 bool
 window_top_visible (Window *wp)
 {
-	return window_point_rows_above (wp, wp->topdelta + 1) == wp->topdelta;
+	size_t top_lo, top_row;
+	window_top_pos (wp, &top_lo, &top_row);
+	return top_lo == 0 && top_row == 0;
+}
+
+/* Advance (lo, row) forward by `steps' display rows, stopping at the last row. */
+static void
+advance_rows (Window *wp, size_t *lo, size_t *row, size_t steps)
+{
+	Buffer *bp = wp->bp;
+	while (steps > 0) {
+		size_t nr = window_line_nrows (wp, *lo);
+		if (*row + steps < nr) {
+			*row += steps;
+			return;
+		}
+		size_t next = buffer_next_line (bp, *lo);
+		if (next == NOPOS) {
+			*row = nr - 1;
+			return;
+		}
+		steps -= nr - *row;
+		*lo = next;
+		*row = 0;
+	}
+}
+
+/* Retreat (lo, row) backward by `steps' display rows, stopping at (0, 0). */
+static void
+retreat_rows (Window *wp, size_t *lo, size_t *row, size_t steps)
+{
+	Buffer *bp = wp->bp;
+	while (steps > 0) {
+		if (steps <= *row) {
+			*row -= steps;
+			return;
+		}
+		steps -= *row;
+		if (*lo == 0) {
+			*row = 0;
+			return;
+		}
+		*lo = buffer_prev_line (bp, *lo);
+		size_t nr = window_line_nrows (wp, *lo);
+		*row = nr - MIN (nr, steps);
+		steps -= MIN (nr, steps);
+	}
+}
+
+/* Move point onto display row `(lo, row)' of `wp', keeping visual column. */
+static void
+move_point_to_row (Window *wp, size_t lo, size_t row)
+{
+	Buffer *bp = wp->bp;
+	size_t o = buffer_pt (bp);
+	if (window_wraps (wp)) {
+		size_t pt_lo = buffer_start_of_line (bp, o);
+		DisplayRow *pt_rows;
+		size_t pt_nr = window_line_rows (wp, pt_lo, &pt_rows);
+		size_t pt_k = display_row_of (pt_rows, pt_nr, o - pt_lo);
+		if (goal_bp != bp || goal_pt != o) {
+			size_t gc = buffer_calculate_goalc (bp, o);
+			goal_x = gc - MIN (pt_rows[pt_k].col, gc);
+		}
+		free (pt_rows);
+
+		DisplayRow *rows;
+		size_t nr = window_line_rows (wp, lo, &rows);
+		size_t k = MIN (row, nr - 1);
+		size_t goal = goal_x;
+		goto_row_x (bp, lo, &rows[k], k + 1 == nr, goal);
+		free (rows);
+		goal_bp = bp;
+		goal_pt = buffer_pt (bp);
+		goal_x = goal;
+		thisflag |= FLAG_NEED_RESYNC;
+	} else {
+		size_t cur_line = buffer_offset_to_line (bp, o);
+		size_t dst_line = buffer_offset_to_line (bp, lo);
+		if (dst_line != cur_line)
+			buffer_move_line (bp, (long) dst_line - (long) cur_line);
+	}
 }
 
 /* Scroll `wp' by `n' rows, forward if positive, moving point only to
@@ -413,36 +664,29 @@ window_scroll (Window *wp, long n)
 		window_set_current (wp);
 
 	if (n != 0) {
-		size_t o = buffer_pt (cur_bp), lo = buffer_start_of_line (cur_bp, o);
-		size_t nrows, k = window_point_row (wp, &nrows);
-		if (n > 0) {
-			/* No further than the last row at the top. */
-			size_t ahead = nrows - 1 - k;
-			for (size_t l = buffer_next_line (cur_bp, lo); l != NOPOS && ahead < (size_t) n + wp->topdelta;
-			     l = buffer_next_line (cur_bp, l))
-				ahead += window_line_nrows (wp, l);
-			size_t can = MIN ((size_t) n, wp->topdelta + ahead);
-			if (wp->topdelta >= can)
-				wp->topdelta -= can;
-			else {
-				size_t move = can - wp->topdelta;
-				if (window_wraps (wp))
-					window_move_rows (wp, (long) move);
-				else
-					buffer_move_line (cur_bp, (long) move);
-				wp->topdelta = 0;
-			}
+		size_t top_lo, top_row;
+		window_top_pos (wp, &top_lo, &top_row);
+		if (n > 0)
+			advance_rows (wp, &top_lo, &top_row, (size_t) n);
+		else
+			retreat_rows (wp, &top_lo, &top_row, (size_t) (-n));
+		set_top_marker (wp, row_offset_of (wp, top_lo, top_row));
+
+		size_t o = buffer_pt (cur_bp), pt_lo = buffer_start_of_line (cur_bp, o);
+		size_t pt_k = window_point_row (wp, NULL);
+		if (pt_lo < top_lo || (pt_lo == top_lo && pt_k < top_row)) {
+			move_point_to_row (wp, top_lo, top_row);
+			wp->topdelta = 0;
 		} else {
-			size_t above = window_rows_above (wp, lo, k, wp->topdelta + (size_t) -n) - wp->topdelta;
-			wp->topdelta += MIN ((size_t) -n, above);
-			if (wp->eheight > 0 && wp->topdelta >= wp->eheight) {
-				size_t move = wp->topdelta - (wp->eheight - 1);
-				if (window_wraps (wp))
-					window_move_rows (wp, -(long) move);
-				else
-					buffer_move_line (cur_bp, -(long) move);
-				wp->topdelta = wp->eheight - 1;
-			}
+			long d = rows_between (wp, top_lo, top_row, pt_lo, pt_k, wp->eheight);
+			if (wp->eheight > 0 && (d < 0 || (size_t) d >= wp->eheight)) {
+				size_t bot_lo = top_lo, bot_row = top_row;
+				advance_rows (wp, &bot_lo, &bot_row, wp->eheight - 1);
+				move_point_to_row (wp, bot_lo, bot_row);
+				long bd = rows_between (wp, top_lo, top_row, bot_lo, bot_row, wp->eheight);
+				wp->topdelta = bd >= 0 ? (size_t) bd : 0;
+			} else
+				wp->topdelta = (size_t) d;
 		}
 		wp->lastpointn = buffer_offset_to_line (cur_bp, buffer_pt (cur_bp));
 		wp->lastpointrow = window_point_row (wp, NULL);
@@ -506,19 +750,19 @@ window_scroll_position (Window *wp, double *total, double *top)
 		return true;
 	}
 	Buffer *bp = wp->bp;
-	size_t o = window_o (wp), line = buffer_offset_to_line (bp, o);
 	size_t nlines = buffer_offset_to_line (bp, buffer_length (bp)) + 1;
-	size_t above = window_point_rows_above (wp, wp->topdelta);
+	size_t top_lo, top_row;
+	window_top_pos (wp, &top_lo, &top_row);
+	size_t top_line = buffer_offset_to_line (bp, top_lo);
 	if (!window_wraps (wp) || nlines > MAX_COUNTED_LINES || bp->markdown != NULL) {
 		/* Lines stand for rows. */
 		*total = (double) nlines;
-		*top = (double) (line - MIN (line, wp->topdelta));
+		*top = (double) top_line;
 		return !window_wraps (wp);
 	}
 	RowCount *c = row_count (wp, nlines);
-	size_t point_row = c->before[line] + window_point_row (wp, NULL);
 	*total = (double) c->before[nlines];
-	*top = (double) (point_row - MIN (point_row, above));
+	*top = (double) (c->before[top_line] + top_row);
 	return true;
 }
 

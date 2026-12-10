@@ -409,8 +409,10 @@ chrome_event (const TuiEvent *ev, void *data)
 			ev->state[3] = (long) (rows ? split->left_or_top->height : split->left_or_top->width);
 			if (ev->clicks == 2 && ev->b == ACT_NONE) {
 				size_t total = rows ? split->height : split->width;
-				if (layout_resize_split (split, total / 2))
+				if (layout_resize_split (split, total / 2)) {
 					update_windows_geometry (0, 0, term_width (), get_main_window_height ());
+					windows_sync_topdelta ();
+				}
 			}
 		}
 		return true;
@@ -420,10 +422,12 @@ chrome_event (const TuiEvent *ev, void *data)
 		if (split == NULL || (unsigned long) ev->state[1] != layout_generation ())
 			return true;
 		long size = ev->state[3] - ev->state[2] + (split->kind == SPLIT_ROWS ? y : x);
-		/* Keep each window's topdelta unchanged so the top line of the
-		   lower window moves with the divider rather than being covered. */
-		if (layout_resize_split (split, (size_t) MAX (size, 0)))
+		/* Keep each window's top anchor unchanged so the top line stays
+		   pinned to the divider and wrapped lines only expand downward. */
+		if (layout_resize_split (split, (size_t) MAX (size, 0))) {
 			update_windows_geometry (0, 0, term_width (), get_main_window_height ());
+			windows_sync_topdelta ();
+		}
 		return true;
 	}
 	case TUI_RELEASE:
@@ -638,23 +642,11 @@ draw_text (Window *wp, size_t topline, size_t leftcol, const Region *r)
 	Buffer *bp = wp->bp;
 	bool truncate = !window_wraps (wp);
 
-	/* The row at the top: `topdelta' rows above point's. */
-	size_t o = buffer_start_of_line (bp, window_o (wp));
-	size_t current_line = buffer_offset_to_line (bp, window_o (wp)), line_idx = current_line;
-	size_t need = wp->topdelta, top_row = window_point_row (wp, NULL);
-	if (need <= top_row)
-		top_row -= need;
-	else {
-		need -= top_row;
-		top_row = 0;
-		while (need > 0 && o > 0) {
-			o = buffer_prev_line (bp, o);
-			line_idx--;
-			size_t n = window_line_nrows (wp, o);
-			top_row = n - MIN (n, need);
-			need -= MIN (n, need);
-		}
-	}
+	/* The row at the top: anchored at `wp->top' when set. */
+	size_t current_line = buffer_offset_to_line (bp, window_o (wp));
+	size_t o, top_row;
+	window_top_pos (wp, &o, &top_row);
+	size_t line_idx = buffer_offset_to_line (bp, o);
 
 	wp->screen_rows = xrealloc (wp->screen_rows, MAX (wp->eheight, 1) * sizeof (ScreenRow));
 	wp->nscreen_rows = wp->eheight;
@@ -767,6 +759,7 @@ term_redisplay (void)
 
 	/* Update gutter width for each window from its buffer's line-number settings. */
 	winnode_each_leaf (root_node, update_gutter_width, NULL);
+	windows_sync_topdelta ();
 	amp_redisplay ();
 	todo_redisplay ();
 	mail_redisplay ();

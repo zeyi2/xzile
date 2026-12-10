@@ -100,6 +100,7 @@ window_delete (Window *wp)
 		window_set_current (prev);
 
 	marker_free (wp->saved_pt);
+	marker_free (wp->top);
 	winhist_free (wp);
 	free (wp->screen_rows);
 	free (wp);
@@ -108,6 +109,10 @@ window_delete (Window *wp)
 static void
 wm_split (Window *wp, enum SplitKind kind)
 {
+	/* Anchor `wp->top' before splitting so both halves start at the same line. */
+	size_t top_lo, top_row;
+	window_top_pos (wp, &top_lo, &top_row);
+
 	/* Copy wp. */
 	Window *newwp = xzalloc (sizeof (Window));
 	newwp->id = ++last_window_id;
@@ -115,6 +120,7 @@ wm_split (Window *wp, enum SplitKind kind)
 	newwp->next = wp->next;
 	newwp->bp = wp->bp;
 	newwp->topdelta = wp->topdelta;
+	newwp->top = marker_copy (wp->top);
 	newwp->start_column = wp->start_column;
 	newwp->fwidth = wp->fwidth;
 	newwp->fheight = wp->fheight;
@@ -147,6 +153,7 @@ wm_split_rows (Window *wp)
 {
 	wm_split (wp, SPLIT_ROWS);
 	update_windows_geometry (0, 0, term_width (), get_main_window_height ());
+	windows_sync_topdelta ();
 	if (wp->topdelta >= wp->eheight)
 		recenter (wp);
 	if (wp->next != NULL && wp->next->topdelta >= wp->next->eheight)
@@ -158,6 +165,11 @@ wm_split_cols (Window *wp)
 {
 	wm_split (wp, SPLIT_COLS);
 	update_windows_geometry (0, 0, term_width (), get_main_window_height ());
+	windows_sync_topdelta ();
+	if (wp->topdelta >= wp->eheight)
+		recenter (wp);
+	if (wp->next != NULL && wp->next->topdelta >= wp->next->eheight)
+		recenter (wp->next);
 }
 
 void
@@ -336,6 +348,7 @@ resize_current_window (int delta, bool vertical)
 	if (!resize_window_layout (cur_wp, delta, vertical))
 		return false;
 	update_windows_geometry (0, 0, term_width (), get_main_window_height ());
+	windows_sync_topdelta ();
 	return true;
 }
 

@@ -600,6 +600,8 @@ restore_window (SwitchState *st)
 		cur_wp->topdelta = st->orig_topdelta;
 		cur_wp->lastpointn = st->orig_lastpointn;
 		cur_wp->lastpointrow = st->orig_lastpointrow;
+		marker_free (cur_wp->top);
+		cur_wp->top = NULL;
 	}
 }
 

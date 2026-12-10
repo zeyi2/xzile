@@ -175,4 +175,193 @@ for args in "s.txt" "s.txt --load truncate.el"; do
 	errors=$(cd "$work" && HOME=$work/home TERM=xterm-256color python3 drive.py "$XZILE" $args 2>&1)
 	[ $? -eq 0 ] || { printf '%s\n' "$errors"; exit 1; }
 done
+
+cat > "$work/anchor.py" <<'PY'
+import fcntl, os, pty, re, select, signal, struct, sys, termios, time
+
+editor = sys.argv[1]
+work = sys.argv[2]
+
+class Screen:
+    def __init__(self, rows, cols):
+        self.rows, self.cols = rows, cols
+        self.cells = [[' '] * cols for _ in range(rows)]
+        self.y = self.x = 0
+        self.cursor_vis = True
+        self.pending = ''
+
+    def resize(self, rows, cols):
+        self.rows, self.cols = rows, cols
+        self.cells = [[' '] * cols for _ in range(rows)]
+        self.y = self.x = 0
+
+    def feed(self, text):
+        text = self.pending + text
+        self.pending = ''
+        i = 0
+        while i < len(text):
+            c = text[i]
+            if c == '\x1b':
+                m = re.compile(r'\x1b\[([?0-9;]*)([A-Za-z])').match(text, i)
+                if not m:
+                    if len(text) - i < 16:
+                        self.pending = text[i:]
+                        return
+                    i += 1
+                    continue
+                p, f = m.group(1), m.group(2)
+                if f == 'H':
+                    a = (p.split(';') + ['1', '1'])[:2] if p else ['1', '1']
+                    self.y, self.x = int(a[0] or 1) - 1, int(a[1] or 1) - 1
+                elif f == 'J':
+                    for r in range(self.rows):
+                        self.cells[r] = [' '] * self.cols
+                elif f == 'K':
+                    for col in range(self.x, self.cols):
+                        if 0 <= self.y < self.rows:
+                            self.cells[self.y][col] = ' '
+                elif f == 'h' and '25' in p:
+                    self.cursor_vis = True
+                elif f == 'l' and '25' in p:
+                    self.cursor_vis = False
+                i = m.end()
+                continue
+            i += 1
+            if c >= ' ' and 0 <= self.y < self.rows and 0 <= self.x < self.cols:
+                self.cells[self.y][self.x] = c
+                self.x += 1
+
+    def row(self, r):
+        return ''.join(self.cells[r]).rstrip()
+
+failed = []
+
+def run(name, content, rows, cols, fn):
+    fp = os.path.join(work, name + '.txt')
+    with open(fp, 'w') as f:
+        f.write(content)
+    scr = Screen(rows, cols)
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execv(editor, [editor, '--no-init-file', fp])
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
+
+    def pump(secs=0.25):
+        end = time.time() + secs
+        while True:
+            left = end - time.time()
+            if left <= 0:
+                return
+            if select.select([fd], [], [], left)[0]:
+                try:
+                    d = os.read(fd, 65536)
+                except OSError:
+                    return
+                if not d:
+                    return
+                scr.feed(d.decode('utf-8', 'replace'))
+
+    def keys(s, wait=0.2):
+        os.write(fd, s.encode())
+        pump(wait)
+
+    def mouse(b, c, r, release=False, wait=0.2):
+        ch = 'm' if release else 'M'
+        os.write(fd, ('\x1b[<%d;%d;%d%s' % (b, c + 1, r + 1, ch)).encode())
+        pump(wait)
+
+    def winsz(r, c, wait=0.35):
+        scr.resize(r, c)
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', r, c, 0, 0))
+        os.kill(pid, signal.SIGWINCH)
+        pump(wait)
+
+    pump(0.6)
+    fn(scr, keys, mouse, winsz)
+    keys('\x18\x03', 0.15)
+    keys('nyes\r', 0.15)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        os.waitpid(pid, 0)
+    except ChildProcessError:
+        pass
+
+def check(cond, msg):
+    if not cond:
+        failed.append(msg)
+
+# 1. Dragging a vertical divider narrows a non-current window whose line at
+#    point wraps: the top stays anchored and the wrapped line expands downward only.
+t1 = '\n'.join(
+    'L17: AAA BBB CCC DDD EEE FFF GGG HHH III JJJ KKK LLL MMM NNN OOO' if i == 17
+    else 'L%02d: short' % i
+    for i in range(1, 35)
+) + '\n'
+def test_noncurrent_drag(scr, keys, mouse, winsz):
+    keys('\x1bgg17\r\x0c\x1536\x06\x183')
+    div = scr.row(0).find('\u2502')
+    check(div > 0, 'divider not found: %r' % scr.row(0))
+    if div <= 0:
+        return
+    mouse(0, div, 2)
+    mouse(32, div + 25, 2)
+    mouse(0, div + 25, 2, release=True)
+    r0 = scr.row(0)[div + 25:]
+    r6 = scr.row(6)[div + 25:]
+    check('L11:' in r0, 'non-current drag shifted top off L11: %r' % r0)
+    check('L17:' in r6, 'non-current drag shifted L17 upward from row 6: %r' % r6)
+run('t1', t1, 14, 100, test_noncurrent_drag)
+
+# 2. Dragging a vertical divider narrows the current window past point: top stays
+#    anchored, cursor hides while off-screen, and typing brings point back into view.
+t2 = '\n'.join('L%02d: ' % i + ' '.join('w%d' % j for j in range(20)) for i in range(1, 35)) + '\n'
+def test_current_drag(scr, keys, mouse, winsz):
+    keys('\x1bgg17\r\x0c\x183')
+    div = scr.row(0).find('\u2502')
+    top = scr.row(0)[:4]
+    mouse(0, div, 2)
+    mouse(32, div - 30, 2)
+    mouse(0, div - 30, 2, release=True)
+    check(scr.row(0).startswith(top), 'current drag shifted top from %r to %r' % (top, scr.row(0)))
+    check(not scr.cursor_vis, 'cursor stayed visible while pushed off-screen by wrap')
+    keys('X')
+    check(scr.cursor_vis, 'cursor did not return after editing off-screen point')
+    check(any('XL17:' in scr.row(r) for r in range(12)), 'edited line not brought into view')
+run('t2', t2, 14, 100, test_current_drag)
+
+# 3. Backspace merging two lines in wrapped mode keeps the top anchored.
+t3 = '\n'.join('L%02d: ' % i + 'x' * 28 for i in range(1, 30)) + '\n'
+def test_backspace_merge(scr, keys, mouse, winsz):
+    keys('\x1bgg15\r\x0c')
+    top = scr.row(0)[:4]
+    l14_row = [r for r in range(12) if scr.row(r).startswith('L14:')][0]
+    keys('\x7f')
+    check(scr.row(0).startswith(top), 'backspace merge shifted top from %r to %r' % (top, scr.row(0)))
+    check(scr.row(l14_row).startswith('L14:'), 'backspace merge shifted L14 from row %d' % l14_row)
+run('t3', t3, 14, 42, test_backspace_merge)
+
+# 4. Wrapping a line above point in another window keeps the first window's top anchored.
+t4 = '\n'.join('L%02d: short' % i for i in range(1, 30)) + '\n'
+def test_other_window_wrap(scr, keys, mouse, winsz):
+    keys('\x1bgg7\r\x183\x18o\x1bgg3\r\x05 ' + 'Z' * 80)
+    check(scr.row(0).startswith('L01:'), 'other-window edit shifted left top off L01: %r' % scr.row(0))
+run('t4', t4, 14, 80, test_other_window_wrap)
+
+# 5. Horizontal terminal resize (SIGWINCH) keeps the top anchored when point stays visible.
+t5 = '\n'.join('L%02d: ' % i + ' '.join('w%d' % j for j in range(12)) for i in range(1, 30)) + '\n'
+def test_sigwinch_wrap(scr, keys, mouse, winsz):
+    keys('\x1bgg5\r')
+    winsz(14, 35)
+    check(scr.row(0).startswith('L01:'), 'SIGWINCH shifted top off L01: %r' % scr.row(0))
+run('t5', t5, 14, 80, test_sigwinch_wrap)
+
+if failed:
+    print('\n'.join(failed))
+    sys.exit(1)
+PY
+errors=$(cd "$work" && HOME=$work/home TERM=xterm-256color python3 anchor.py "$XZILE" "$work" 2>&1)
+[ $? -eq 0 ] || { printf '%s\n' "$errors"; exit 1; }
 exit 0

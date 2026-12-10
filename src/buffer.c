@@ -424,7 +424,7 @@ buffer_replace_estr (Buffer *bp, size_t del, EstrView es)
 	/* Adjust markers. */
 	for (Marker *m = bp->markers; m != NULL; m = m->next)
 		if (m->o > pt)
-			m->o = MAX (pt, m->o + newlen - del);
+			m->o = m->o + newlen >= pt + del ? m->o + newlen - del : pt;
 
 	bp->modified = true;
 	if (ev_next_line (es, 0) != NOPOS)
