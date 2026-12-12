@@ -19,6 +19,7 @@
    along with this program; if not, see <https://www.gnu.org/licenses/>.  */
 
 #include "xzile.h"
+#include "speech_client.h"
 
 #include <ctype.h>
 #include <locale.h>
@@ -359,6 +360,8 @@ static const char splash_str[] =
 int
 main (int argc, char **argv)
 {
+	if (argc == 3 && strcmp (argv[1], "--speech-connect") == 0)
+		return speech_connect (argv[2]);
 	program_name = path_basename (argv[0]);
 	debug_init_from_env ();
 

@@ -923,6 +923,19 @@ F_speech_input (long uniarg, Args *args)
 		minibuf_error ("Speech input cannot go into this buffer");
 		return false;
 	}
+	/* A forwarded socket is authoritative, even if SSH has gone away.
+	   Never open the wrong microphone or download a model here. */
+	const char *socket = getenv ("XZILE_SPEECH_SOCKET");
+	if (socket != NULL && *socket != '\0') {
+		char *self = process_self_path ();
+		if (self == NULL) {
+			minibuf_error ("Cannot locate the speech client");
+			return false;
+		}
+		bool ok = start_helper (self, "--speech-connect", socket);
+		free (self);
+		return ok;
+	}
 	char *helper = process_find_helper ("speech-program");
 	if (helper == NULL) {
 		const char *name = get_variable ("speech-program");
@@ -977,7 +990,8 @@ speech_init (void)
 		       "If the session has ended or been restarted, or the terminal is in\n"
 		       "line mode or gone, nothing is sent and the text is put in the kill ring.\n"
 		       "Chinese, English and a mix of them are understood.\n"
-		       "This runs `speech-program' (xzile-speech, built with `make speech'),\n"
+		       "With XZILE_SPEECH_SOCKET set, use that speech service instead of\n"
+		       "the local microphone. Otherwise run `speech-program' (xzile-speech),\n"
 		       "with the speech model in ~/.xzile.d/speech, which the first use offers\n"
 		       "to download (" MODEL_ABOUT ").");
 	lisp_func_new ("speech-cancel", F_speech_cancel, true,

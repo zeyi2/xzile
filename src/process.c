@@ -740,8 +740,8 @@ is_executable (const char *path)
 }
 
 /* The file of this program, with symbolic links resolved, or NULL. */
-static char *
-self_path (void)
+char *
+process_self_path (void)
 {
 #ifdef __APPLE__
 	char small[1024];
@@ -785,7 +785,7 @@ process_find_helper (const char *variable)
 		return NULL;
 	}
 
-	char *self = self_path ();
+	char *self = process_self_path ();
 	if (self != NULL) {
 		char *dir = path_dirname (self);
 		char *path = path_join (dir, name);

@@ -106,6 +106,50 @@ said "$work/silence.out" | grep -q '^empty$' || fail "silence was not taken for 
 said "$work/silence.out" | grep -q '^silent$' || fail "an all-zero microphone was not reported"
 said "$work/silence.out" | grep -q '^text ' && fail "text from silence: $(said "$work/silence.out" | grep '^text ')"
 
+if command -v python3 >/dev/null 2>&1; then
+	echo "Sharing the microphone, cancelling and recording again"
+	XZILE_SPEECH_FILE=$silence python3 - "$helper" "$model" <<'PY' || fail 'shared speech service'
+import os, socket, subprocess, sys, tempfile, time
+
+def connect():
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(30)
+    s.connect(path)
+    return s
+
+with tempfile.TemporaryDirectory(dir='/tmp') as home:
+    path = home + '/.xzile.d/speech/service.sock'
+    os.makedirs(os.path.dirname(path), mode=0o700)
+    server = subprocess.Popen([sys.argv[1], 'serve', sys.argv[2]], env=dict(os.environ, HOME=home))
+    try:
+        deadline = time.monotonic() + 5
+        while not os.path.exists(path):
+            assert server.poll() is None and time.monotonic() < deadline
+            time.sleep(.01)
+        with connect() as owner:
+            assert owner.recv(1) == b'?'
+            owner.sendall(b'R')
+            with owner.makefile('rb') as stream:
+                assert stream.readline() == b'@xzs state recording\n'
+                with connect() as other:
+                    with other.makefile('rb') as reply:
+                        assert reply.read() == b'@xzs error Speech service busy\n\1'
+                assert stream.readline().startswith(b'@xzs level ')
+        # Closing the owner cancels it; allow one level tick to notice.
+        time.sleep(.2)
+        with connect() as owner:
+            assert owner.recv(1) == b'?'
+            owner.sendall(b'R')
+            with owner.makefile('rb') as stream:
+                assert stream.readline() == b'@xzs state recording\n'
+                owner.sendall(b'S')
+                assert stream.read().endswith(b'@xzs empty\n\0')
+    finally:
+        server.terminate()
+        server.wait()
+PY
+fi
+
 # A legitimate short phrase, a second long.
 short=$work/thanks.wav
 if [ "$(uname -s)" = Darwin ] && command -v say >/dev/null 2>&1; then

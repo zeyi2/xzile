@@ -96,6 +96,7 @@ CORE_OBJS = \
 	src/session.o \
 	src/shell.o \
 	src/speech.o \
+	src/speech_client.o \
 	src/syntax.o \
 	src/term_minibuf.o \
 	src/term_redisplay.o \
@@ -246,11 +247,12 @@ speech:
 $(SPEECH_BUILD)/whisper-libs: src/build-whisper.sh
 	CMAKE="$(CMAKE)" CC="$(CC)" CXX="$(CXX)" sh src/build-whisper.sh $(SPEECH_BUILD) $(WHISPER_VERSION) $(WHISPER_SHA256)
 
-src/xzile-speech: src/speech_helper.c $(SPEECH_BUILD)/whisper-libs
+src/main.o src/speech_client.o: src/speech_client.h
+src/xzile-speech: src/speech_helper.c src/speech_client.h src/speech_client.o $(SPEECH_BUILD)/whisper-libs
 	$(CC) $(ZILE_CPPFLAGS) -DWHISPER_CPP_VERSION=\"$(WHISPER_VERSION)\" -I$(WHISPER_SRC)/include \
 		-I$(WHISPER_SRC)/ggml/include $(CPPFLAGS) $(SPEECH_CFLAGS) $(PTHREAD_FLAGS) $(CFLAGS) \
 		-c -o src/speech_helper.o src/speech_helper.c
-	$(CXX) $(PTHREAD_FLAGS) $(LDFLAGS) -o $@ src/speech_helper.o `cat $(SPEECH_BUILD)/whisper-libs` \
+	$(CXX) $(PTHREAD_FLAGS) $(LDFLAGS) -o $@ src/speech_helper.o src/speech_client.o `cat $(SPEECH_BUILD)/whisper-libs` \
 		$(SPEECH_LIBS) $(LIBS)
 
 src/variables.o src/mkdotzile: src/tbl_vars.h

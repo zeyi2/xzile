@@ -24,6 +24,8 @@
    on macOS and with SDL on Linux.
 
      xzile-speech record MODEL       Record until SIGUSR1, then transcribe.
+     xzile-speech start              Start the shared microphone service.
+     xzile-speech serve MODEL        Run the service in the foreground.
      xzile-speech transcribe MODEL WAV
      xzile-speech download MODEL     Fetch the model, verified, to MODEL.
 
@@ -66,6 +68,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -77,10 +80,15 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/file.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 
+#include "speech_client.h"
 #include "whisper.h"
 
 #ifdef __APPLE__
@@ -142,17 +150,48 @@ sleep_ms (int ms)
 	nanosleep (&ts, NULL);
 }
 
+/* The main thread reports at least every 100 ms during a session.
+   Check for control input and competing clients at the same time. */
+static int listener = -1;
+static FILE *client;
+
+static bool
+check_client (void)
+{
+	struct pollfd fds[] = { { listener, POLLIN, 0 }, { fileno (client), POLLIN, 0 } };
+	if (poll (fds, 2, 0) < 0)
+		return errno == EINTR;
+	if (fds[0].revents & POLLIN) {
+		int fd = accept (listener, NULL, NULL);
+		if (fd >= 0) {
+			static const char busy[] = "@xzs error Speech service busy\n\1";
+			write (fd, busy, sizeof busy - 1);
+			close (fd);
+		}
+	}
+	if (fds[1].revents) {
+		char cmd;
+		if (read (fds[1].fd, &cmd, 1) != 1 || cmd != 'S')
+			return false;
+		stop_requested = 1;
+	}
+	return true;
+}
+
 /* A line for the editor. Returns false if it can no longer be told. */
 static bool
 say (const char *fmt, ...)
 {
+	if (client != NULL && !check_client ())
+		return false;
+	FILE *out = client != NULL ? client : stdout;
 	va_list ap;
 	va_start (ap, fmt);
-	fputs ("@xzs ", stdout);
-	vfprintf (stdout, fmt, ap);
-	fputc ('\n', stdout);
+	fputs ("@xzs ", out);
+	vfprintf (out, fmt, ap);
+	fputc ('\n', out);
 	va_end (ap);
-	return fflush (stdout) == 0 && !ferror (stdout);
+	return fflush (out) == 0 && !ferror (out);
 }
 
 static int
@@ -464,7 +503,7 @@ capture_stop (void)
    has been seen under it. */
 static pthread_mutex_t model_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t model_cond = PTHREAD_COND_INITIALIZER;
-static bool model_done;
+static bool model_done, model_started;
 static struct whisper_context *ctx;
 static char model_error[1024];
 static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -650,10 +689,20 @@ typedef struct {
 	pthread_mutex_t lock;	/* For progress and done. */
 	pthread_cond_t cond;
 	int progress;
-	bool done;
+	bool done, cancelled;
 	char *text;		/* Set before done; read after the join. */
 	char error[512];
 } Job;
+
+static bool
+cancelled (void *data)
+{
+	Job *job = data;
+	pthread_mutex_lock (&job->lock);
+	bool stop = job->cancelled;
+	pthread_mutex_unlock (&job->lock);
+	return stop;
+}
 
 static void
 on_progress (struct whisper_context *c, struct whisper_state *st, int progress, void *data)
@@ -750,6 +799,8 @@ transcribe_job (void *arg)
 		p.initial_prompt = "以下是普通话的句子，可能夹杂 English 单词。";
 	p.progress_callback = on_progress;
 	p.progress_callback_user_data = job;
+	p.abort_callback = cancelled;
+	p.abort_callback_user_data = job;
 	/* whisper_full gives no segment for audio it takes for no speech,
 	   by its no-speech probability and the confidence of its text
 	   (no_speech_thold, logprob_thold); whatever text it gives is kept,
@@ -789,7 +840,8 @@ finish (void)
 	if (!model_loaded ()) {
 		say ("state loading");
 		while (!wait_model (TICK_MS))
-			say ("progress 0");
+			if (!say ("progress 0"))
+				return 1;
 	}
 	if (ctx == NULL)
 		return fail ("%s", model_error);
@@ -814,7 +866,10 @@ finish (void)
 	for (size_t i = 0; i < len; i++)
 		pcm[i] = samples[from + i] * gain;
 
-	say ("state transcribing");
+	if (!say ("state transcribing")) {
+		free (pcm);
+		return 1;
+	}
 	Job job;
 	memset (&job, 0, sizeof job);
 	job.pcm = pcm;
@@ -831,7 +886,11 @@ finish (void)
 	}
 	int progress;
 	while (!job_wait (&job, TICK_MS, &progress))
-		say ("progress %d", progress);
+		if (!say ("progress %d", progress)) {
+			pthread_mutex_lock (&job.lock);
+			job.cancelled = true;
+			pthread_mutex_unlock (&job.lock);
+		}
 	pthread_join (th, NULL);
 	pthread_cond_destroy (&job.cond);
 	pthread_mutex_destroy (&job.lock);
@@ -849,6 +908,7 @@ cmd_record (const char *model)
 	char err[512];
 	if (!check_model (model, err, sizeof err))
 		return fail ("%s", err);
+	nsamples = 0;
 	samples = malloc (MAX_SAMPLES * sizeof (float));
 	if (samples == NULL)
 		return fail ("Out of memory");
@@ -870,22 +930,25 @@ cmd_record (const char *model)
 	} else if (!capture_start (err, sizeof err))
 		return fail ("%s", err);
 
-	pthread_t loader;
-	int rc = pthread_create (&loader, NULL, load_model, (void *) model);
-	if (rc != 0) {
-		if (replay == NULL)
-			capture_stop ();
-		free (replay);
-		return fail ("Cannot start loading the speech model: %s", strerror (rc));
+	if (!model_started) {
+		pthread_t loader;
+		int rc = pthread_create (&loader, NULL, load_model, (void *) model);
+		if (rc != 0) {
+			if (replay == NULL)
+				capture_stop ();
+			free (replay);
+			return fail ("Cannot start loading the speech model: %s", strerror (rc));
+		}
+		pthread_detach (loader);
+		model_started = true;
 	}
-	pthread_detach (loader);
 	pthread_sigmask (SIG_UNBLOCK, &usr1, NULL);
 
-	say ("state recording");
+	bool connected = say ("state recording");
 	int64_t start = now_ms ();
 	size_t seen = 0;
 	bool told_ready = false, told_silent = false, nonzero = false;
-	for (int tick = 1; !stop_requested; tick++) {
+	for (int tick = 1; connected && !stop_requested; tick++) {
 		int64_t wait = start + (int64_t) tick * LEVEL_MS - now_ms ();
 		if (wait > 0)
 			sleep_ms ((int) wait);
@@ -902,8 +965,7 @@ cmd_record (const char *model)
 			nonzero = samples[i] != 0;
 		/* The last 50 ms, whatever the capture delivered meanwhile. */
 		size_t window = RATE * LEVEL_MS / 1000, from = n > window ? n - window : 0;
-		if (!say ("level %d %ld", level_of (samples + from, n - from), (long) (n / (RATE / 1000))))
-			return 1;
+		connected = say ("level %d %ld", level_of (samples + from, n - from), (long) (n / (RATE / 1000)));
 		seen = n;
 		if (!told_ready && model_loaded ()) {
 			told_ready = true;
@@ -925,8 +987,9 @@ cmd_record (const char *model)
 	if (replay == NULL)
 		capture_stop ();
 	free (replay);
-	int status = finish ();
-	whisper_free (ctx);
+	int status = connected ? finish () : 1;
+	if (model_loaded () && ctx == NULL)
+		model_started = model_done = false;
 	return status;
 }
 
@@ -1244,10 +1307,118 @@ cmd_download (const char *model)
 	return 0;
 }
 
+/* The socket stays available to SSH even after the model is evicted.
+   A disconnected session may leave its loader running for the next. */
+static int
+serve (const char *model)
+{
+	signal (SIGPIPE, SIG_IGN);
+	for (;;) {
+		struct pollfd p = { listener, POLLIN, 0 };
+		int rc = poll (&p, 1, model_started ? 600000 : -1);
+		if (rc < 0) {
+			if (errno == EINTR)
+				continue;
+			return fail ("Speech service: %s", strerror (errno));
+		}
+		if (rc == 0) {
+			if (model_loaded ()) {
+				if (ctx != NULL)
+					whisper_free (ctx);
+				ctx = NULL;
+				model_started = model_done = false;
+			}
+			continue;
+		}
+		int fd = accept (listener, NULL, NULL);
+		if (fd < 0)
+			return fail ("Cannot accept speech client: %s", strerror (errno));
+		struct timeval timeout = { 5, 0 };
+		setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+		setsockopt (fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+		char cmd;
+		if (write (fd, "?", 1) != 1 || read (fd, &cmd, 1) != 1 || cmd != 'R' ||
+		    (client = fdopen (fd, "w")) == NULL) {
+			close (fd);
+			continue;
+		}
+		stop_requested = 0;
+		int status = cmd_record (model);
+		free (samples);
+		samples = NULL;
+		fputc (status, client);
+		fclose (client);
+		client = NULL;
+	}
+}
+
+/* Only the lock owner may remove a stale socket. Bind before detaching
+   so that `start' returning means SSH can already connect. */
+static int
+service (const char *program, const char *model, bool foreground, bool record)
+{
+	const char *home = getenv ("HOME");
+	if (home == NULL || *home != '/')
+		return fail ("Speech service needs an absolute HOME");
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	char dir[sizeof addr.sun_path], lock[sizeof addr.sun_path], path[sizeof addr.sun_path + 64];
+	if (snprintf (addr.sun_path, sizeof addr.sun_path, "%s/.xzile.d/speech/service.sock", home) >= (int) sizeof addr.sun_path)
+		return fail ("Speech socket path too long");
+	snprintf (dir, sizeof dir, "%s/.xzile.d/speech", home);
+	snprintf (path, sizeof path, "%s/" MODEL_NAME, dir);
+	if (model == NULL)
+		model = path;
+	char err[512];
+	if (!check_model (model, err, sizeof err))
+		return fail ("%s", err);
+	struct stat st;
+	if (stat (dir, &st) != 0 || st.st_uid != getuid () || (st.st_mode & 0077) != 0)
+		return fail ("Speech service needs a private directory (chmod 700 %s)", dir);
+	snprintf (lock, sizeof lock, "%s/.xzile.d/speech/service.lock", home);
+	int token = open (lock, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
+	if (token < 0)
+		return fail ("Cannot open speech lock: %s", strerror (errno));
+	if (flock (token, LOCK_EX | LOCK_NB) != 0) {
+		if (errno != EWOULDBLOCK || foreground)
+			return fail ("Cannot lock speech service: %s", strerror (errno));
+		/* Another starter may not have bound yet. */
+		for (int i = 0; i < 100 && lstat (addr.sun_path, &st) != 0; i++)
+			sleep_ms (10);
+	} else {
+		umask (0077);
+		if (lstat (addr.sun_path, &st) == 0 && S_ISSOCK (st.st_mode))
+			unlink (addr.sun_path);
+		listener = socket (AF_UNIX, SOCK_STREAM, 0);
+		if (listener < 0 || bind (listener, (struct sockaddr *) &addr, sizeof addr) != 0 || listen (listener, 8) != 0)
+			return fail ("Cannot listen for speech clients: %s", strerror (errno));
+		if (foreground)
+			return serve (model);
+		/* Re-exec before using AudioQueue or Metal in the child. The
+		   lock survives exec, and stdin carries the listening socket. */
+		pid_t pid = fork ();
+		if (pid < 0)
+			return fail ("Cannot start speech service: %s", strerror (errno));
+		if (pid == 0) {
+			int null = open ("/dev/null", O_RDWR);
+			if (setsid () < 0 || dup2 (listener, 0) < 0 || dup2 (null, 1) < 0 || dup2 (null, 2) < 0)
+				_exit (1);
+			close (null);
+			close (listener);
+			execlp (program, program, "--serve-stdin", model, (char *) NULL);
+			_exit (1);
+		}
+		close (listener);
+	}
+	close (token);
+	return record ? speech_connect (addr.sun_path) : 0;
+}
+
 static int
 usage (void)
 {
 	fprintf (stderr, "Usage: xzile-speech record MODEL\n"
+		 "       xzile-speech start\n"
+		 "       xzile-speech serve MODEL\n"
 		 "       xzile-speech transcribe MODEL FILE.wav\n"
 		 "       xzile-speech download MODEL\n"
 		 "       xzile-speech --version\n");
@@ -1261,12 +1432,29 @@ main (int argc, char **argv)
 		printf ("xzile-speech %s, whisper.cpp %s, %s\n", VERSION, WHISPER_CPP_VERSION, MODEL_NAME);
 		return 0;
 	}
-	if (argc < 3)
-		return usage ();
 	whisper_log_set (on_log, NULL);
 	signal (SIGUSR1, on_stop);
-	if (strcmp (argv[1], "record") == 0 && argc == 3)
-		return cmd_record (argv[2]);
+	if (argc == 2 && strcmp (argv[1], "start") == 0)
+		return service (argv[0], NULL, false, false);
+	if (argc < 3)
+		return usage ();
+	if (strcmp (argv[1], "serve") == 0 && argc == 3)
+		return service (argv[0], argv[2], true, false);
+	if (strcmp (argv[1], "--serve-stdin") == 0 && argc == 3) {
+		listener = STDIN_FILENO;
+		return serve (argv[2]);
+	}
+	if (strcmp (argv[1], "record") == 0 && argc == 3) {
+#ifdef __APPLE__
+		if (getenv ("XZILE_SPEECH_FILE") == NULL)
+			return service (argv[0], argv[2], false, true);
+#endif
+		int status = cmd_record (argv[2]);
+		if (model_loaded () && ctx != NULL)
+			whisper_free (ctx);
+		free (samples);
+		return status;
+	}
 	if (strcmp (argv[1], "transcribe") == 0 && argc == 4)
 		return cmd_transcribe (argv[2], argv[3]);
 	if (strcmp (argv[1], "download") == 0 && argc == 3)

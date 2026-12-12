@@ -89,6 +89,30 @@ It runs
 (\fBspeech-program\fR, built by \fImake speech\fR) with whisper.cpp and
 the whisper large-v3-turbo model, which the first use offers to
 download.
+On macOS the first microphone request starts a shared service.
+Only one editor at a time may record or transcribe; others report
+that the service is busy. The microphone closes when recording stops.
+The model is unloaded after ten idle minutes.
+.PP
+To dictate over SSH, use speech input once on the Mac to install the
+model and allow microphone access. Run the following on the Mac,
+replacing the host and remote home directory with your own:
+.PP
+.nf
+xzile-speech start
+sock=/home/me/.ssh/xzile-$(uuidgen).sock
+ssh -t -o ExitOnForwardFailure=yes \e
+  -R "$sock:$HOME/.xzile.d/speech/service.sock" thinkpad \e
+  "export XZILE_SPEECH_SOCKET=$sock; exec \e$SHELL -l"
+.fi
+.PP
+Run xzile in that shell. The remote editor needs neither a model nor
+xzile-speech. Starting the service again reuses it. Use a private
+directory on each end and forward only to trusted hosts: anyone who
+can connect to the socket can start recording and receive transcripts.
+Audio stays on the Mac. Closing the connection cancels its recording.
+OpenSSH may leave a socket file after logout; the example uses a new
+name for each session.
 .PP
 C, C++, Objective-C and Python files get completion, definitions,
 references and renames from
@@ -191,6 +215,10 @@ Debug categories and log file, as for the debug options.
 .TP
 .B XZILE_SPEECH_FILE
 A WAV file that \fBspeech-input\fR hears instead of the microphone.
+.TP
+.B XZILE_SPEECH_SOCKET
+Connect to this Unix socket for speech input. If the service is
+unavailable, report an error without opening the local microphone.
 .SH FILES
 ~/.xzile \(em user's XZile init file
 .PP

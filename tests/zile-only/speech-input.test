@@ -143,7 +143,7 @@ chmod +x "$work/bin/fixture"
 
 cat > "$work/drive.py" <<'PY'
 import fcntl, os, pty, re, select, shutil, signal, struct, sys, termios, time
-import unicodedata
+import socket, unicodedata
 
 work = sys.argv[1]
 editor = work + '/bin/xzile'
@@ -206,6 +206,7 @@ class Editor:
         e = dict(os.environ, HOME=work + '/home', TERM='xterm-256color', FAKE_LOG=log,
                  FAKE_MODE=mode, FAKE_SAID=said, LANG='C.UTF-8', LC_ALL='C.UTF-8',
                  SHELL=work + '/bin/fixture', FIXTURE_DIR=fixture_dir)
+        e.pop('XZILE_SPEECH_SOCKET', None)
         e.update(env or {})
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
@@ -304,6 +305,41 @@ BLOCKS = set('▁▂▃▄▅▆▇█')
 
 def wave_cells(ed):
     return sum(1 for r in ed.scr.cells for c in r if c in BLOCKS)
+
+# No helper or model is needed at the far end of a forwarded socket.
+reset()
+path = work + '/speech.sock'
+ed = Editor('forwarded', env={'XZILE_SPEECH_SOCKET': path})
+ed.keys('\x18\x04')
+ed.expect('Cannot connect to speech service')
+with socket.socket(socket.AF_UNIX) as service:
+    service.bind(path)
+    service.listen()
+    service.settimeout(3)
+    for outcome in ('cancel', 'disconnect', 'success'):
+        ed.keys('\x18\x04', 0.1)
+        with service.accept()[0] as peer:
+            peer.settimeout(3)
+            peer.sendall(b'?')
+            ed.check(peer.recv(1) == b'R', 'no record request')
+            peer.sendall(b'@xzs state recording\n@xzs level 45 100\n')
+            ed.expect('Listening')
+            if outcome == 'cancel':
+                ed.keys('\x07')
+                ed.check(peer.recv(1) == b'', 'cancel did not disconnect')
+                continue
+            ed.keys('\x18\x04')
+            ed.check(peer.recv(1) == b'S', 'no stop request')
+            peer.sendall(b'@xzs text forwarded\n')
+            if outcome == 'success':
+                peer.sendall(b'\0')
+        if outcome == 'disconnect':
+            ed.expect('Speech service disconnected')
+            ed.absent('forwarded')
+        else:
+            ed.expect('forwarded')
+ed.check(not os.path.exists(log), 'forwarding ran a local helper')
+ed.quit()
 
 have_model(True)
 
