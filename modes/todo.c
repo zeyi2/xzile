@@ -3474,6 +3474,51 @@ F_todo_schedule (long uniarg, Args *args)
 }
 
 static bool
+pull_overdue_to_today (Todo *tv, const char *only_date)
+{
+	char today[12];
+	date_today (today);
+	long now = (long) time (NULL);
+	size_t moved = 0;
+
+	for (size_t i = 0; i < store.nitems; i++) {
+		TodoItem *it = &store.items[i];
+		if (it->status == TODO_DONE || it->status == TODO_POSTPONED)
+			continue;
+		if (it->date == NULL || it->date[0] == '\0' || strcmp (it->date, today) >= 0)
+			continue;
+		if (only_date != NULL && only_date[0] != '\0' && strcmp (it->date, only_date) != 0)
+			continue;
+		if (!item_matches_view (tv, it))
+			continue;
+		free (it->date);
+		it->date = xstrdup (today);
+		it->updated = now;
+		moved++;
+	}
+	if (moved == 0) {
+		minibuf_write ("No overdue TODOs to pull to Today");
+		return false;
+	}
+	store_save ();
+	todo_render (tv, false);
+	minibuf_write ("Pulled %zu overdue TODO%s to Today (%s)",
+		       moved, moved == 1 ? "" : "s", today);
+	return true;
+}
+
+static bool
+F_todo_pull_overdue (long uniarg, Args *args)
+{
+	(void) uniarg;
+	(void) args;
+	Todo *tv = cur_bp->todo;
+	if (tv == NULL)
+		return false;
+	return pull_overdue_to_today (tv, NULL);
+}
+
+static bool
 F_todo_move_today (long uniarg, Args *args)
 {
 	(void) uniarg;
@@ -3481,6 +3526,16 @@ F_todo_move_today (long uniarg, Args *args)
 	Todo *tv = cur_bp->todo;
 	if (tv == NULL)
 		return false;
+	if (lastflag & FLAG_SET_UNIARG)
+		return pull_overdue_to_today (tv, NULL);
+	if (tv->nlines > 0) {
+		size_t idx = line_index_at (tv, buffer_pt (cur_bp));
+		const TodoLine *ln = &tv->lines[idx];
+		if (ln->kind == TL_SECTION && strcmp (ln->section_date, "overdue") == 0)
+			return pull_overdue_to_today (tv, NULL);
+		if (ln->kind == TL_SECTION && ln->is_overdue && ln->section_date[0] != '\0')
+			return pull_overdue_to_today (tv, ln->section_date);
+	}
 	TodoItem *it = store_find (current_todo_id (tv));
 	if (it == NULL) {
 		minibuf_error ("No TODO on this line");
@@ -3672,7 +3727,9 @@ todo_mode_init (void)
 	lisp_func_new ("todo-schedule", F_todo_schedule, true,
 		       "Reschedule the TODO at point to a date (or backlog).");
 	lisp_func_new ("todo-move-today", F_todo_move_today, true,
-		       "Move the TODO at point to Today.");
+		       "Move the TODO at point to Today (or pull all overdue TODOs on the Overdue header or with C-u).");
+	lisp_func_new ("todo-pull-overdue", F_todo_pull_overdue, true,
+		       "Pull all visible overdue unfinished TODOs to Today.");
 	lisp_func_new ("todo-move-earlier", F_todo_move_earlier, true,
 		       "Move the TODO at point earlier by one day (or C-u N days).");
 	lisp_func_new ("todo-postpone", F_todo_postpone, true,
@@ -3713,6 +3770,7 @@ todo_mode_init (void)
 	keymap_bind (todo_map, ".", "todo-today");
 	keymap_bind (todo_map, "v", "todo-toggle-view");
 	keymap_bind (todo_map, "s", "todo-schedule");
+	keymap_bind (todo_map, "t", "todo-move-today");
 	keymap_bind (todo_map, "T", "todo-move-today");
 	keymap_bind (todo_map, "<", "todo-move-earlier");
 	keymap_bind (todo_map, ">", "todo-postpone");

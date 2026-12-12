@@ -125,4 +125,41 @@ st4=$(HOME="$home" python3 "$cli" show 4 --json | python3 -c "import sys,json; p
 HOME="$home" python3 "$cli" list --status blocked | grep -q "Fix RVV crash" || { echo "CLI blocked filter failed"; exit 1; }
 HOME="$home" python3 "$cli" list --status postponed | grep -q "Deferred refactor" || { echo "CLI postponed filter failed"; exit 1; }
 
+# 6. Verify lowercase `t`, Overdue header `T` (bulk pull), and `C-u T` (bulk pull):
+#    - Add #5 (yesterday, open), #6 (yesterday, in_progress), #7 (yesterday, done).
+#    - Move up to Overdue header (`C-p`) and press `T` -> pulls #5 and #6 to today, leaves #7 (done) and #4 (postponed) on yesterday!
+HOME="$home" python3 "$cli" add "Overdue bulk A" --date yesterday --dir "$work" >/dev/null || exit 1
+HOME="$home" python3 "$cli" add "Overdue bulk B" --date yesterday --status in_progress --dir "$work" >/dev/null || exit 1
+HOME="$home" python3 "$cli" add "Old done item" --date yesterday --status done --dir "$work" >/dev/null || exit 1
+
+cat > "$work/overdue-hdr.el" <<'EOF'
+(execute-kbd-macro "\C-xt\C-pT\C-x\C-c")
+EOF
+errors=$(HOME="$home" "$XZILE" -q --load "$work/overdue-hdr.el" </dev/null 2>&1 >/dev/null)
+[ $? -eq 0 ] && [ -z "$errors" ] || { echo "overdue header T failed: $errors"; exit 1; }
+
+d5=$(HOME="$home" python3 "$cli" show 5 --json | python3 -c "import sys,json; print(json.load(sys.stdin)['date'])")
+d6=$(HOME="$home" python3 "$cli" show 6 --json | python3 -c "import sys,json; print(json.load(sys.stdin)['date'])")
+d7=$(HOME="$home" python3 "$cli" show 7 --json | python3 -c "import sys,json; print(json.load(sys.stdin)['date'])")
+d4=$(HOME="$home" python3 "$cli" show 4 --json | python3 -c "import sys,json; print(json.load(sys.stdin)['date'])")
+[ "$d5" = "$today" ] || { echo "expected #5 pulled to $today, got: $d5"; exit 1; }
+[ "$d6" = "$today" ] || { echo "expected #6 pulled to $today, got: $d6"; exit 1; }
+[ "$d7" = "$yesterday" ] || { echo "expected done #7 to stay on $yesterday, got: $d7"; exit 1; }
+[ "$d4" = "$yesterday" ] || { echo "expected postponed #4 to stay on $yesterday, got: $d4"; exit 1; }
+
+#    - Add #8 (yesterday) and #9 (yesterday): lowercase `t` pulls #9 (newest first), then `C-u T` pulls #8.
+HOME="$home" python3 "$cli" add "Overdue lower t" --date yesterday --dir "$work" >/dev/null || exit 1
+HOME="$home" python3 "$cli" add "Overdue uniarg" --date yesterday --dir "$work" >/dev/null || exit 1
+
+cat > "$work/lower-t.el" <<'EOF'
+(execute-kbd-macro "\C-xtt\C-uT\C-x\C-c")
+EOF
+errors=$(HOME="$home" "$XZILE" -q --load "$work/lower-t.el" </dev/null 2>&1 >/dev/null)
+[ $? -eq 0 ] && [ -z "$errors" ] || { echo "lower-t / C-u T failed: $errors"; exit 1; }
+
+d8=$(HOME="$home" python3 "$cli" show 8 --json | python3 -c "import sys,json; print(json.load(sys.stdin)['date'])")
+d9=$(HOME="$home" python3 "$cli" show 9 --json | python3 -c "import sys,json; print(json.load(sys.stdin)['date'])")
+[ "$d8" = "$today" ] || { echo "expected #8 pulled to $today, got: $d8"; exit 1; }
+[ "$d9" = "$today" ] || { echo "expected #9 pulled to $today, got: $d9"; exit 1; }
+
 exit 0
