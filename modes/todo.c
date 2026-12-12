@@ -546,7 +546,7 @@ note_store_stat (const char *path)
 {
 	struct stat st;
 	if (stat (path, &st) == 0) {
-		store.mtime = st.st_mtim;
+		store.mtime = ST_MTIM (st);
 		store.size = st.st_size;
 		store.ino = st.st_ino;
 	} else {
@@ -570,7 +570,7 @@ store_changed_on_disk (void)
 	bool changed = false;
 	if (stat (path, &st) == 0) {
 		if (!store.loaded || st.st_ino != store.ino || st.st_size != store.size ||
-		    st.st_mtim.tv_sec != store.mtime.tv_sec || st.st_mtim.tv_nsec != store.mtime.tv_nsec)
+		    ST_MTIM (st).tv_sec != store.mtime.tv_sec || ST_MTIM (st).tv_nsec != store.mtime.tv_nsec)
 			changed = true;
 	} else if (store.loaded && store.ino != 0)
 		changed = true;

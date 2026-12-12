@@ -140,12 +140,6 @@ check_writable (const char *filename)
 	return faccessat (AT_FDCWD, filename, W_OK, AT_EACCESS) == 0;
 }
 
-#ifdef __APPLE__
-#define ST_MTIM(st) ((st).st_mtimespec)
-#else
-#define ST_MTIM(st) ((st).st_mtim)
-#endif
-
 static FileStamp
 file_stamp (const char *filename)
 {

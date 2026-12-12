@@ -42,6 +42,12 @@
 #include <sys/types.h>
 #include <time.h>
 
+#ifdef __APPLE__
+#define ST_MTIM(st) ((st).st_mtimespec)
+#else
+#define ST_MTIM(st) ((st).st_mtim)
+#endif
+
 #ifndef PACKAGE
 #define PACKAGE "xzile"
 #endif
@@ -587,6 +593,7 @@ char *process_find_program (const char *name);
    from the build directory, and in XZile.app), or on PATH. NULL if the
    variable is nil or empty, or the program is not found. */
 char *process_find_helper (const char *variable);
+char *process_self_path (void);
 
 /* Redisplay (term_redisplay.c). */
 void term_redisplay (void);
