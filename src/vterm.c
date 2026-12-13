@@ -628,7 +628,7 @@ vterm_mouse (VTerm *t, int button, enum VMouseAction action, int y, int x)
 	y = MIN (MAX (y, 0), t->rows - 1) + 1;
 	int cb = button + (action == VMOUSE_DRAG ? 32 : 0);
 
-	char buf[32];
+	char buf[48];
 	if (t->mouse_enc == 1006)
 		snprintf (buf, sizeof buf, "\033[<%d;%d;%d%c", cb, x, y, action == VMOUSE_RELEASE ? 'm' : 'M');
 	else {
