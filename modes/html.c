@@ -27,7 +27,6 @@
 
 #include "../src/xzile.h"
 
-#include <ctype.h>
 #include <signal.h>
 #include <unistd.h>
 #include <sys/wait.h>
@@ -78,24 +77,12 @@ enter_html_mode (Buffer *bp)
 	bp->mode_label = xstrdup ("HTML");
 }
 
-static bool
-has_suffix_nocase (const char *s, const char *suffix)
-{
-	size_t n = strlen (s), m = strlen (suffix);
-	if (n < m)
-		return false;
-	for (size_t i = 0; i < m; i++)
-		if (tolower ((unsigned char) s[n - m + i]) != suffix[i])
-			return false;
-	return true;
-}
-
 void
 html_after_visit (Buffer *bp)
 {
 	if (bp->filename != NULL && bp->keymap == NULL &&
-	    (has_suffix_nocase (bp->filename, ".html") || has_suffix_nocase (bp->filename, ".htm") ||
-	     has_suffix_nocase (bp->filename, ".xhtml")))
+	    (str_has_suffix_nocase (bp->filename, ".html") || str_has_suffix_nocase (bp->filename, ".htm") ||
+	     str_has_suffix_nocase (bp->filename, ".xhtml")))
 		enter_html_mode (bp);
 }
 

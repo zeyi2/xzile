@@ -1354,25 +1354,13 @@ enter_markdown_mode (Buffer *bp)
 	buffer_set_highlighter (bp, &markdown_syntax);
 }
 
-static bool
-has_suffix_nocase (const char *s, const char *suffix)
-{
-	size_t n = strlen (s), m = strlen (suffix);
-	if (n < m)
-		return false;
-	for (size_t i = 0; i < m; i++)
-		if (tolower ((unsigned char) s[n - m + i]) != suffix[i])
-			return false;
-	return true;
-}
-
 void
 markdown_after_visit (Buffer *bp)
 {
 	const char *name = bp->filename != NULL ? bp->filename : bp->remote_path;
 	if (name != NULL && bp->keymap == NULL && bp->preview == NULL &&
-	    (has_suffix_nocase (name, ".md") || has_suffix_nocase (name, ".markdown") ||
-	     has_suffix_nocase (name, ".mdown")))
+	    (str_has_suffix_nocase (name, ".md") || str_has_suffix_nocase (name, ".markdown") ||
+	     str_has_suffix_nocase (name, ".mdown")))
 		enter_markdown_mode (bp);
 }
 

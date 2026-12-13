@@ -92,6 +92,7 @@ char *xstrcat3 (const char *a, const char *b, const char *c);
 const char *xmemmem (const char *hay, size_t hlen, const char *needle, size_t nlen);
 bool str_has_prefix (const char *s, const char *prefix);
 bool str_has_suffix (const char *s, const char *suffix);
+bool str_has_suffix_nocase (const char *s, const char *suffix);
 bool str_eq (const char *a, const char *b);
 bool parse_long (const char *s, long *out);
 char *path_basename (const char *path);

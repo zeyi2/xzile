@@ -19,6 +19,7 @@
 
 #include "xzile.h"
 
+#include <strings.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pwd.h>
@@ -145,6 +146,13 @@ str_has_suffix (const char *s, const char *suffix)
 {
 	size_t ls = strlen (s), lx = strlen (suffix);
 	return ls >= lx && memcmp (s + ls - lx, suffix, lx) == 0;
+}
+
+bool
+str_has_suffix_nocase (const char *s, const char *suffix)
+{
+	size_t ls = strlen (s), lx = strlen (suffix);
+	return ls >= lx && strcasecmp (s + ls - lx, suffix) == 0;
 }
 
 bool
