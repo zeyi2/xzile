@@ -22,7 +22,6 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -88,11 +87,9 @@ session_dir (void)
 {
 	if (session_name == NULL)
 		return NULL;
-	char *home = get_home_dir ();
-	char *d1 = path_join (home, "." PACKAGE ".d");
+	char *d1 = state_dir ();
 	char *d2 = path_join (d1, "sessions");
 	char *d3 = path_join (d2, session_name);
-	free (home);
 	free (d1);
 	free (d2);
 	return d3;
@@ -103,11 +100,9 @@ ensure_session_dir (char **out_dir)
 {
 	if (session_name == NULL)
 		return false;
-	char *home = get_home_dir ();
-	char *d1 = path_join (home, "." PACKAGE ".d");
+	char *d1 = state_dir ();
 	char *d2 = path_join (d1, "sessions");
 	char *d3 = path_join (d2, session_name);
-	free (home);
 	bool ok = (mkdir (d1, 0700) == 0 || errno == EEXIST) &&
 		  (mkdir (d2, 0700) == 0 || errno == EEXIST) &&
 		  (mkdir (d3, 0700) == 0 || errno == EEXIST);
@@ -119,22 +114,6 @@ ensure_session_dir (char **out_dir)
 	}
 	*out_dir = d3;
 	return true;
-}
-
-static void
-sb_add_escaped (StrBuf *sb, const char *s)
-{
-	if (s == NULL)
-		return;
-	for (const char *p = s; *p != '\0'; p++) {
-		switch (*p) {
-		case '\\': sb_add (sb, "\\\\"); break;
-		case '\t': sb_add (sb, "\\t"); break;
-		case '\n': sb_add (sb, "\\n"); break;
-		case '\r': sb_add (sb, "\\r"); break;
-		default:   sb_addc (sb, *p); break;
-		}
-	}
 }
 
 static char *
@@ -175,70 +154,6 @@ eol_from_tag (const char *tag)
 	if (strcmp (tag, "cr") == 0)
 		return eol_cr;
 	return eol_lf;
-}
-
-static bool
-write_all (int fd, const char *data, size_t len)
-{
-	size_t off = 0;
-	while (off < len) {
-		ssize_t n = write (fd, data + off, len - off);
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
-			return false;
-		}
-		off += (size_t) n;
-	}
-	return true;
-}
-
-static bool
-write_atomic_file (const char *path, const char *data, size_t len)
-{
-	char *tmp = xstrcat3 (path, ".tmp", "");
-	int fd = open (tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-	if (fd < 0) {
-		free (tmp);
-		return false;
-	}
-	bool ok = write_all (fd, data, len);
-	if (close (fd) != 0)
-		ok = false;
-	if (ok) {
-		if (rename (tmp, path) != 0) {
-			unlink (tmp);
-			ok = false;
-		}
-	} else
-		unlink (tmp);
-	free (tmp);
-	return ok;
-}
-
-static bool
-write_buffer_draft (const char *path, const Buffer *bp)
-{
-	char *tmp = xstrcat3 (path, ".tmp", "");
-	int fd = open (tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-	if (fd < 0) {
-		free (tmp);
-		return false;
-	}
-	EstrView pre = buffer_pre_point (bp);
-	EstrView post = buffer_post_point (bp);
-	bool ok = write_all (fd, pre.text, pre.len) && write_all (fd, post.text, post.len);
-	if (close (fd) != 0)
-		ok = false;
-	if (ok) {
-		if (rename (tmp, path) != 0) {
-			unlink (tmp);
-			ok = false;
-		}
-	} else
-		unlink (tmp);
-	free (tmp);
-	return ok;
 }
 
 /* Classify a buffer for session persistence. Returns NULL if the buffer
@@ -447,7 +362,7 @@ session_save (void)
 		if (buffer_needs_draft (bp, kind)) {
 			char *dname = xasprintf ("draft-%zu", i);
 			char *dpath = path_join (dir, dname);
-			has_draft = write_buffer_draft (dpath, bp);
+			has_draft = write_atomic_file (dpath, buffer_pre_point (bp), buffer_post_point (bp));
 			free (dpath);
 			free (dname);
 			keep_draft[i] = has_draft;
@@ -456,11 +371,11 @@ session_save (void)
 		sb_addf (&manifest, "B\t%zu\t%s\t%d\t%d\t%d\t%zu\t%s\t",
 			 i, kind, bp->modified ? 1 : 0, bp->readonly ? 1 : 0,
 			 has_draft ? 1 : 0, buffer_pt (bp), eol_tag (buffer_eol (bp)));
-		sb_add_escaped (&manifest, bp->name);
+		state_add_field (&manifest, bp->name);
 		sb_addc (&manifest, '\t');
-		sb_add_escaped (&manifest, arg1);
+		state_add_field (&manifest, arg1);
 		sb_addc (&manifest, '\t');
-		sb_add_escaped (&manifest, arg2);
+		state_add_field (&manifest, arg2);
 		sb_addc (&manifest, '\n');
 	}
 
@@ -468,7 +383,7 @@ session_save (void)
 	serialize_winnode (&manifest, root_node, &bt);
 
 	char *state_path = path_join (dir, "state");
-	bool ok = write_atomic_file (state_path, manifest.s, manifest.len);
+	bool ok = write_atomic_file (state_path, ev_of (manifest.s, manifest.len, eol_lf), ev_empty ());
 	free (state_path);
 	sb_free (&manifest);
 

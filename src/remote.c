@@ -2024,14 +2024,9 @@ remote_shutdown (void)
  * nor see a partial file.
  *--------------------------------------------------------------------------*/
 
-#define STATE_DIR "." PACKAGE ".d"
 #define STATE_FILE "locations"
 #define STATE_HEADER PACKAGE "-locations 1"
 #define MAX_SAVED_CONNECTIONS 32
-#define MAX_STATE_SIZE (256u * 1024)
-#define MAX_STATE_FIELD 4096
-/* How long to wait for another session to finish saving, in ms. */
-#define STATE_LOCK_WAIT 2000
 
 typedef struct {
 	char *host;		/* NULL for this machine. */
@@ -2119,208 +2114,29 @@ saved_touch (SavedList *l, const char *host, const char *user, const char *port,
 		}
 }
 
-static void
-escape_field (StrBuf *sb, const char *s)
-{
-	for (; s != NULL && *s != '\0'; s++)
-		switch (*s) {
-		case '\\': sb_add (sb, "\\\\"); break;
-		case '\t': sb_add (sb, "\\t"); break;
-		case '\n': sb_add (sb, "\\n"); break;
-		case '\r': sb_add (sb, "\\r"); break;
-		default: sb_addc (sb, *s);
-		}
-}
-
-/* Decode the field [s, end); NULL if it is malformed. An empty field
-   gives "". */
-static char *
-unescape_field (const char *s, const char *end)
-{
-	if (end - s > MAX_STATE_FIELD * 2)
-		return NULL;
-	StrBuf sb;
-	sb_init (&sb);
-	for (; s < end; s++) {
-		char c = *s;
-		if (c == '\0' || c == '\r') {
-			sb_free (&sb);
-			return NULL;
-		}
-		if (c == '\\') {
-			if (++s == end) {
-				sb_free (&sb);
-				return NULL;
-			}
-			c = *s == '\\' ? '\\' : *s == 't' ? '\t' : *s == 'n' ? '\n' : *s == 'r' ? '\r' : '\0';
-			if (c == '\0') {
-				sb_free (&sb);
-				return NULL;
-			}
-		}
-		sb_addc (&sb, c);
-	}
-	if (sb.len > MAX_STATE_FIELD) {
-		sb_free (&sb);
-		return NULL;
-	}
-	return sb_take (&sb);
-}
-
-/* The record `line' [line, end) added to `l'; false if malformed. */
 static bool
-parse_record (SavedList *l, const char *line, const char *end)
+parse_record (void *list, char **f, size_t n)
 {
-	char *f[6];
-	size_t n = 0;
-	bool ok = true;
-	for (const char *p = line; ok;) {
-		const char *tab = memchr (p, '\t', (size_t) (end - p));
-		const char *fe = tab != NULL ? tab : end;
-		if (n == 6 || (f[n] = unescape_field (p, fe)) == NULL)
-			ok = false;
-		else
-			n++;
-		if (tab == NULL)
-			break;
-		p = tab + 1;
+	SavedList *l = list;
+	if (n == 2 && strcmp (f[0], "local") == 0 && f[1][0] == '/') {
+		if (saved_find (l, NULL, NULL, NULL) < 0)
+			saved_append (l, NULL, NULL, NULL, f[1]);
+		return true;
+	} else if (n == 5 && strcmp (f[0], "ssh") == 0 && valid_host (f[1]) &&
+		   (f[2][0] == '\0' || valid_user (f[2])) && (f[3][0] == '\0' || valid_port (f[3])) &&
+		   (f[4][0] == '\0' || f[4][0] == '/')) {
+		const char *user = f[2][0] != '\0' ? f[2] : NULL, *port = f[3][0] != '\0' ? f[3] : NULL;
+		size_t nssh = 0;
+		for (size_t k = 0; k < l->n; k++)
+			nssh += l->v[k].host != NULL;
+		if (saved_find (l, f[1], user, port) < 0 && nssh < MAX_SAVED_CONNECTIONS)
+			saved_append (l, f[1], user, port, f[4][0] != '\0' ? f[4] : NULL);
+		return true;
 	}
-
-	if (ok) {
-		ok = false;
-		if (n == 2 && strcmp (f[0], "local") == 0 && f[1][0] == '/') {
-			if (saved_find (l, NULL, NULL, NULL) < 0)
-				saved_append (l, NULL, NULL, NULL, f[1]);
-			ok = true;
-		} else if (n == 5 && strcmp (f[0], "ssh") == 0 && valid_host (f[1]) &&
-			   (f[2][0] == '\0' || valid_user (f[2])) && (f[3][0] == '\0' || valid_port (f[3])) &&
-			   (f[4][0] == '\0' || f[4][0] == '/')) {
-			const char *user = f[2][0] != '\0' ? f[2] : NULL, *port = f[3][0] != '\0' ? f[3] : NULL;
-			size_t nssh = 0;
-			for (size_t k = 0; k < l->n; k++)
-				nssh += l->v[k].host != NULL;
-			if (saved_find (l, f[1], user, port) < 0 && nssh < MAX_SAVED_CONNECTIONS)
-				saved_append (l, f[1], user, port, f[4][0] != '\0' ? f[4] : NULL);
-			ok = true;
-		}
-	}
-	for (size_t i = 0; i < n; i++)
-		free (f[i]);
-	return ok;
+	return false;
 }
 
-static char *
-state_dir (void)
-{
-	char *home = get_home_dir ();
-	char *dir = path_join (home, STATE_DIR);
-	free (home);
-	return dir;
-}
-
-/* The state directory, created if need be; NULL, with `*why' set,
-   if it cannot be, or is not private: a symbolic link, someone
-   else's, or writable by others. */
-static char *
-private_state_dir (char **why)
-{
-	char *dir = state_dir ();
-	struct stat st;
-	if (mkdir (dir, 0700) != 0 && errno != EEXIST)
-		*why = xasprintf ("cannot create ~/" STATE_DIR ": %s", strerror (errno));
-	else if (lstat (dir, &st) != 0 || !S_ISDIR (st.st_mode) || st.st_uid != geteuid () ||
-		 (st.st_mode & (S_IWGRP | S_IWOTH)) != 0)
-		*why = xstrdup ("~/" STATE_DIR " is not a private directory");
-	else
-		return dir;
-	free (dir);
-	return NULL;
-}
-
-/* Lock the state in `dir' for writing, waiting at most
-   STATE_LOCK_WAIT ms. The lock is on a file of its own, as the state
-   file is replaced, never written in place. Returns the descriptor
-   to close to unlock, or -1 with `*why' set. */
-static int
-lock_state (const char *dir, char **why)
-{
-	char *path = path_join (dir, STATE_FILE ".lock");
-	int fd = open (path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR);
-	free (path);
-	if (fd < 0) {
-		*why = xasprintf ("cannot open ~/" STATE_DIR "/" STATE_FILE ".lock: %s", strerror (errno));
-		return -1;
-	}
-	struct flock fl;
-	memset (&fl, 0, sizeof fl);
-	fl.l_type = F_WRLCK;
-	fl.l_whence = SEEK_SET;
-	int64_t until = monotonic_ms () + STATE_LOCK_WAIT;
-	while (fcntl (fd, F_SETLK, &fl) != 0) {
-		int e = errno;
-		bool busy = e == EACCES || e == EAGAIN || e == EINTR;
-		if (!busy || monotonic_ms () >= until) {
-			*why = busy ? xstrdup ("another session kept ~/" STATE_DIR "/" STATE_FILE " locked")
-				: xasprintf ("cannot lock ~/" STATE_DIR "/" STATE_FILE ".lock: %s", strerror (e));
-			close (fd);
-			return -1;
-		}
-		struct timespec ts = { 0, 20L * 1000 * 1000 };
-		nanosleep (&ts, NULL);
-	}
-	return fd;
-}
-
-/* Read the state file into `l' (empty if there is none), with
-   `*text' its contents. Returns false, with `*why' set if not NULL,
-   if the file is there but must not be replaced: unreadable, too
-   large, not a regular file, or of another version. */
-static bool
-read_state (SavedList *l, char **text, char **why)
-{
-	*text = NULL;
-	char *dir = state_dir ();
-	char *file = path_join (dir, STATE_FILE);
-	free (dir);
-	const char *reason = NULL;
-	struct stat st;
-	char *s = NULL;
-	size_t len = 0;
-	if (lstat (file, &st) != 0) {
-		if (errno != ENOENT)
-			reason = "not accessible";
-	} else if (!S_ISREG (st.st_mode))
-		reason = "not a regular file";
-	else if (st.st_size > (off_t) MAX_STATE_SIZE)
-		reason = "too large";
-	else if (!read_file (file, &s, &len))
-		reason = "unreadable";
-	else if (len > 0) {
-		const char *end = s + len, *nl = memchr (s, '\n', len);
-		size_t hlen = nl != NULL ? (size_t) (nl - s) : len;
-		if (hlen != strlen (STATE_HEADER) || memcmp (s, STATE_HEADER, hlen) != 0)
-			reason = "of another version of the format";
-		else {
-			size_t lineno = 1;
-			for (const char *p = nl != NULL ? nl + 1 : end; p < end; lineno++) {
-				const char *e = memchr (p, '\n', (size_t) (end - p));
-				if (e == NULL)
-					e = end;
-				if (e > p && !parse_record (l, p, e))
-					debug_log ("remote", "saved locations: ignored line %zu of %s", lineno + 1, file);
-				p = e + 1;
-			}
-		}
-	}
-	if (reason != NULL) {
-		debug_log ("remote", "saved locations: not replacing %s: it is %s", file, reason);
-		if (why != NULL)
-			*why = xasprintf ("~/" STATE_DIR "/" STATE_FILE " is %s", reason);
-	}
-	*text = s;
-	free (file);
-	return reason == NULL;
-}
+static const StateFile locations = { STATE_FILE, STATE_HEADER, "remote", 256u * 1024, parse_record };
 
 static char *
 state_text (const SavedList *l)
@@ -2336,54 +2152,17 @@ state_text (const SavedList *l)
 			sb_add (&sb, "local\t");
 		} else {
 			sb_add (&sb, "ssh\t");
-			escape_field (&sb, loc->host);
+			state_add_field (&sb, loc->host);
 			sb_addc (&sb, '\t');
-			escape_field (&sb, loc->user);
+			state_add_field (&sb, loc->user);
 			sb_addc (&sb, '\t');
-			escape_field (&sb, loc->port);
+			state_add_field (&sb, loc->port);
 			sb_addc (&sb, '\t');
 		}
-		escape_field (&sb, loc->dir);
+		state_add_field (&sb, loc->dir);
 		sb_addc (&sb, '\n');
 	}
 	return sb_take (&sb);
-}
-
-/* Replace the state file in `dir' with `text', through a private
-   temporary file renamed over it; false, with `*why' set, if that
-   fails. */
-static bool
-write_state (const char *dir, const char *text, char **why)
-{
-	char *file = path_join (dir, STATE_FILE);
-	char *tmp = path_join (dir, STATE_FILE ".XXXXXX");
-	bool ok = false;
-	int fd = mkstemp (tmp);
-	if (fd >= 0) {
-		size_t len = strlen (text), done = 0;
-		bool wrote = fchmod (fd, S_IRUSR | S_IWUSR) == 0;
-		while (wrote && done < len) {
-			ssize_t w = write (fd, text + done, len - done);
-			if (w < 0 && errno == EINTR)
-				continue;
-			wrote = w > 0;
-			if (wrote)
-				done += (size_t) w;
-		}
-		wrote = wrote && fsync (fd) == 0;
-		if (close (fd) == 0 && wrote && rename (tmp, file) == 0)
-			ok = true;
-		else {
-			int e = errno;
-			unlink (tmp);
-			errno = e;
-		}
-	}
-	if (!ok)
-		*why = xasprintf ("cannot write ~/" STATE_DIR "/" STATE_FILE ": %s", strerror (errno));
-	free (tmp);
-	free (file);
-	return ok;
 }
 
 /* Remember locations across sessions, as `-q' does not. */
@@ -2393,7 +2172,7 @@ locations_load (void)
 	state_enabled = true;
 	char *text;
 	saved_clear (&saved);
-	read_state (&saved, &text, NULL);
+	state_read (&locations, &saved, &text, NULL);
 	free (text);
 	debug_log ("remote", "saved locations: %zu loaded", saved.n);
 }
@@ -2446,16 +2225,15 @@ location_note (Remote *r, const char *dir)
 		return;
 
 	char *why = NULL;
-	char *sdir = private_state_dir (&why);
-	int lock = sdir != NULL ? lock_state (sdir, &why) : -1;
+	int lock = state_lock (&locations, &why);
 	if (lock >= 0) {
 		SavedList cur = { NULL, 0 };
 		char *old;
-		if (read_state (&cur, &old, &why)) {
+		if (state_read (&locations, &cur, &old, &why)) {
 			saved_touch (&cur, host, user, port, dir);
 			char *text = state_text (&cur);
 			bool same = old != NULL && strcmp (old, text) == 0;
-			if (same || write_state (sdir, text, &why)) {
+			if (same || state_write (&locations, text, &why)) {
 				if (!same)
 					debug_log ("remote", "saved location %s %s", r != NULL ? r->label : "local",
 						   dir != NULL ? dir : "(connection)");
@@ -2475,7 +2253,6 @@ location_note (Remote *r, const char *dir)
 	else
 		state_warned = false;
 	free (why);
-	free (sdir);
 }
 
 /* The directory last browsed on `r' (NULL for here), or NULL. */

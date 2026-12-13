@@ -42,23 +42,15 @@
 
 #include "xzile.h"
 
-#include <errno.h>
 #include <stdarg.h>
-#include <fcntl.h>
 #include <unistd.h>
-#include <sys/stat.h>
 
-#define STATE_DIR "." PACKAGE ".d"
 #define STATE_FILE "bookmarks"
 #define STATE_PATH "~/" STATE_DIR "/" STATE_FILE
 #define STATE_HEADER PACKAGE "-bookmarks 1"
-#define MAX_STATE_SIZE (4u * 1024 * 1024)
-#define MAX_STATE_FIELD 4096
 #define MAX_NAME 512
 /* Larger points are not believed. */
 #define MAX_POINT_DIGITS 15
-/* How long to wait for another session to finish saving, in ms. */
-#define STATE_LOCK_WAIT 2000
 
 #define LIST_NAME "*Bookmark List*"
 #define LIST_HEADER_LINES 3
@@ -251,54 +243,6 @@ apply_op (BookmarkList *l, const Op *op, char **err, bool *replaced)
  * The bookmarks file.
  *--------------------------------------------------------------------------*/
 
-static void
-escape_field (StrBuf *sb, const char *s)
-{
-	for (; *s != '\0'; s++)
-		switch (*s) {
-		case '\\': sb_add (sb, "\\\\"); break;
-		case '\t': sb_add (sb, "\\t"); break;
-		case '\n': sb_add (sb, "\\n"); break;
-		case '\r': sb_add (sb, "\\r"); break;
-		default: sb_addc (sb, *s);
-		}
-}
-
-/* Decode the field [s, end); NULL if it is malformed. */
-static char *
-unescape_field (const char *s, const char *end)
-{
-	if (end - s > MAX_STATE_FIELD * 2)
-		return NULL;
-	StrBuf sb;
-	sb_init (&sb);
-	sb_add (&sb, "");
-	for (; s < end; s++) {
-		char c = *s;
-		if (c == '\0' || c == '\r') {
-			sb_free (&sb);
-			return NULL;
-		}
-		if (c == '\\') {
-			if (++s == end) {
-				sb_free (&sb);
-				return NULL;
-			}
-			c = *s == '\\' ? '\\' : *s == 't' ? '\t' : *s == 'n' ? '\n' : *s == 'r' ? '\r' : '\0';
-			if (c == '\0') {
-				sb_free (&sb);
-				return NULL;
-			}
-		}
-		sb_addc (&sb, c);
-	}
-	if (sb.len > MAX_STATE_FIELD) {
-		sb_free (&sb);
-		return NULL;
-	}
-	return sb_take (&sb);
-}
-
 static bool
 parse_point (const char *s, size_t *pt)
 {
@@ -327,154 +271,25 @@ parse_location (const char *s, Remote **r)
 	return *r != NULL && strcmp (remote_label (*r), s + 4) == 0;
 }
 
-/* The record [line, end) added to `l'; false if it is malformed. The
-   first of two records of the same name is kept. */
+/* Keep the first record of each name. */
 static bool
-parse_record (BookmarkList *l, const char *line, const char *end)
+parse_record (void *list, char **f, size_t n)
 {
-	char *f[5];
-	size_t n = 0;
-	bool ok = true;
-	for (const char *p = line; ok;) {
-		const char *tab = memchr (p, '\t', (size_t) (end - p));
-		const char *fe = tab != NULL ? tab : end;
-		if (n == 5 || (f[n] = unescape_field (p, fe)) == NULL)
-			ok = false;
-		else
-			n++;
-		if (tab == NULL)
-			break;
-		p = tab + 1;
-	}
-
+	BookmarkList *l = list;
 	Bookmark b;
-	ok = ok && n == 5 && (strcmp (f[0], "file") == 0 || strcmp (f[0], "dir") == 0) &&
+	bool ok = n == 5 && (strcmp (f[0], "file") == 0 || strcmp (f[0], "dir") == 0) &&
 		name_problem (f[1]) == NULL && parse_location (f[2], &b.remote) && f[3][0] == '/' &&
 		parse_point (f[4], &b.pt);
 	if (ok && list_find (l, f[1]) < 0) {
 		b.dir = strcmp (f[0], "dir") == 0;
-		b.name = f[1];
-		b.path = f[3];
-		f[1] = f[3] = NULL;
+		b.name = xstrdup (f[1]);
+		b.path = xstrdup (f[3]);
 		list_put (l, b);
 	}
-	for (size_t i = 0; i < n; i++)
-		free (f[i]);
 	return ok;
 }
 
-static char *
-state_dir (void)
-{
-	char *home = get_home_dir ();
-	char *dir = path_join (home, STATE_DIR);
-	free (home);
-	return dir;
-}
-
-/* The state directory, created if need be; NULL, with `*why' set,
-   if it cannot be, or is not private: a symbolic link, someone
-   else's, or writable by others. */
-static char *
-private_state_dir (char **why)
-{
-	char *dir = state_dir ();
-	struct stat st;
-	if (mkdir (dir, 0700) != 0 && errno != EEXIST)
-		*why = xasprintf ("cannot create ~/" STATE_DIR ": %s", strerror (errno));
-	else if (lstat (dir, &st) != 0 || !S_ISDIR (st.st_mode) || st.st_uid != geteuid () ||
-		 (st.st_mode & (S_IWGRP | S_IWOTH)) != 0)
-		*why = xstrdup ("~/" STATE_DIR " is not a private directory");
-	else
-		return dir;
-	free (dir);
-	return NULL;
-}
-
-/* Lock the bookmarks in `dir' for writing, waiting at most
-   STATE_LOCK_WAIT ms. The lock is on a file of its own, as the
-   bookmarks file is replaced, never written in place. Returns the
-   descriptor to close to unlock, or -1 with `*why' set. */
-static int
-lock_state (const char *dir, char **why)
-{
-	char *path = path_join (dir, STATE_FILE ".lock");
-	int fd = open (path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR);
-	free (path);
-	if (fd < 0) {
-		*why = xasprintf ("cannot open " STATE_PATH ".lock: %s", strerror (errno));
-		return -1;
-	}
-	struct flock fl;
-	memset (&fl, 0, sizeof fl);
-	fl.l_type = F_WRLCK;
-	fl.l_whence = SEEK_SET;
-	int64_t until = monotonic_ms () + STATE_LOCK_WAIT;
-	while (fcntl (fd, F_SETLK, &fl) != 0) {
-		int e = errno;
-		bool busy = e == EACCES || e == EAGAIN || e == EINTR;
-		if (!busy || monotonic_ms () >= until) {
-			*why = busy ? xstrdup ("another session kept " STATE_PATH " locked")
-				: xasprintf ("cannot lock " STATE_PATH ".lock: %s", strerror (e));
-			close (fd);
-			return -1;
-		}
-		struct timespec ts = { 0, 20L * 1000 * 1000 };
-		nanosleep (&ts, NULL);
-	}
-	return fd;
-}
-
-/* Read the bookmarks file into `l' (empty if there is none), with
-   `*text' its contents. Returns false, with `*why' set, if the file
-   is there but must not be replaced: not accessible, not a regular
-   file, too large, unreadable, or of another version. */
-static bool
-read_state (BookmarkList *l, char **text, char **why)
-{
-	*text = NULL;
-	char *dir = state_dir ();
-	char *file = path_join (dir, STATE_FILE);
-	free (dir);
-	const char *reason = NULL;
-	struct stat st;
-	char *s = NULL;
-	size_t len = 0;
-	if (lstat (file, &st) != 0) {
-		if (errno != ENOENT)
-			reason = "not accessible";
-	} else if (!S_ISREG (st.st_mode))
-		reason = "not a regular file";
-	else if (st.st_size > (off_t) MAX_STATE_SIZE)
-		reason = "too large";
-	else if (!read_file (file, &s, &len))
-		reason = "unreadable";
-	else if (len > 0) {
-		const char *end = s + len, *nl = memchr (s, '\n', len);
-		size_t hlen = nl != NULL ? (size_t) (nl - s) : len;
-		if (hlen != strlen (STATE_HEADER) || memcmp (s, STATE_HEADER, hlen) != 0)
-			reason = "of another version of the format";
-		else {
-			size_t lineno = 1;
-			for (const char *p = nl != NULL ? nl + 1 : end; p < end; lineno++) {
-				const char *e = memchr (p, '\n', (size_t) (end - p));
-				if (e == NULL)
-					e = end;
-				if (e > p && !parse_record (l, p, e))
-					debug_log ("bookmark", "ignored line %zu of %s", lineno + 1, file);
-				p = e + 1;
-			}
-		}
-	}
-	if (reason != NULL) {
-		debug_log ("bookmark", "not replacing %s: it is %s", file, reason);
-		free (*why);
-		*why = xasprintf (STATE_PATH " is %s", reason);
-	}
-	*text = s;
-	free (file);
-	return reason == NULL;
-}
+static const StateFile bookmarks = { STATE_FILE, STATE_HEADER, "bookmark", 4u * 1024 * 1024, parse_record };
 
 static char *
 state_text (const BookmarkList *l)
@@ -485,52 +300,15 @@ state_text (const BookmarkList *l)
 	for (size_t i = 0; i < l->n; i++) {
 		const Bookmark *b = &l->v[i];
 		sb_add (&sb, b->dir ? "dir\t" : "file\t");
-		escape_field (&sb, b->name);
+		state_add_field (&sb, b->name);
 		sb_add (&sb, b->remote != NULL ? "\tssh:" : "\tlocal");
 		if (b->remote != NULL)
-			escape_field (&sb, remote_label (b->remote));
+			state_add_field (&sb, remote_label (b->remote));
 		sb_addc (&sb, '\t');
-		escape_field (&sb, b->path);
+		state_add_field (&sb, b->path);
 		sb_addf (&sb, "\t%zu\n", b->pt);
 	}
 	return sb_take (&sb);
-}
-
-/* Replace the bookmarks file in `dir' with `text', through a private
-   temporary file renamed over it; false, with `*why' set, if that
-   fails. */
-static bool
-write_state (const char *dir, const char *text, char **why)
-{
-	char *file = path_join (dir, STATE_FILE);
-	char *tmp = path_join (dir, STATE_FILE ".XXXXXX");
-	bool ok = false;
-	int fd = mkstemp (tmp);
-	if (fd >= 0) {
-		size_t len = strlen (text), done = 0;
-		bool wrote = fchmod (fd, S_IRUSR | S_IWUSR) == 0;
-		while (wrote && done < len) {
-			ssize_t w = write (fd, text + done, len - done);
-			if (w < 0 && errno == EINTR)
-				continue;
-			wrote = w > 0;
-			if (wrote)
-				done += (size_t) w;
-		}
-		wrote = wrote && fsync (fd) == 0;
-		if (close (fd) == 0 && wrote && rename (tmp, file) == 0)
-			ok = true;
-		else {
-			int e = errno;
-			unlink (tmp);
-			errno = e;
-		}
-	}
-	if (!ok)
-		*why = xasprintf ("cannot write " STATE_PATH ": %s", strerror (errno));
-	free (tmp);
-	free (file);
-	return ok;
 }
 
 /* Make the changes not yet saved in `l', which holds what the file
@@ -585,20 +363,19 @@ commit (const Op *op, char **err, char **unsaved, bool *replaced)
 		*replaced = false;
 	if (state_enabled) {
 		char *why = NULL;
-		char *dir = private_state_dir (&why);
-		int lock = dir != NULL ? lock_state (dir, &why) : -1;
+		int lock = state_lock (&bookmarks, &why);
 		bool done = false, refused = false;
 		if (lock >= 0) {
 			BookmarkList cur = { NULL, 0 };
 			char *old;
-			if (read_state (&cur, &old, &why)) {
+			if (state_read (&bookmarks, &cur, &old, &why)) {
 				replay_pending (&cur);
 				if (!apply_op (&cur, op, err, replaced))
 					refused = true;
 				else {
 					char *text = state_text (&cur);
 					bool same = old != NULL && strcmp (old, text) == 0;
-					if (same || write_state (dir, text, &why)) {
+					if (same || state_write (&bookmarks, text, &why)) {
 						list_clear (&marks);
 						marks = cur;
 						cur.v = NULL;
@@ -613,7 +390,6 @@ commit (const Op *op, char **err, char **unsaved, bool *replaced)
 			list_clear (&cur);
 			close (lock);
 		}
-		free (dir);
 		if (done || refused) {
 			free (why);
 			return done;
@@ -638,7 +414,7 @@ bookmarks_load (void)
 	state_enabled = true;
 	BookmarkList l = { NULL, 0 };
 	char *text, *why = NULL;
-	if (read_state (&l, &text, &why)) {
+	if (state_read (&bookmarks, &l, &text, &why)) {
 		list_clear (&marks);
 		marks = l;
 	} else {
@@ -1442,7 +1218,7 @@ F_bookmark_bmenu_revert (long uniarg, Args *args)
 	if (state_enabled) {
 		BookmarkList l = { NULL, 0 };
 		char *text, *why = NULL;
-		if (read_state (&l, &text, &why)) {
+		if (state_read (&bookmarks, &l, &text, &why)) {
 			replay_pending (&l);
 			list_clear (&marks);
 			marks = l;

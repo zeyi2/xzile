@@ -105,6 +105,8 @@ bool file_is_regular (const char *path);
 bool file_is_dir (const char *path);
 void set_nonblock_cloexec (int fd);
 bool cloexec_pipe (int fds[2], bool nonblocking);
+/* Return 0 on success, -1 on error, 1 if write made no progress. */
+int write_all (int fd, const char *data, size_t length);
 bool read_file (const char *path, char **out, size_t *len);
 /* `n' bytes as ls -h shows them, such as "980", "1.5K" or "12M". */
 void format_size (unsigned long long n, char *buf, size_t size);
@@ -122,6 +124,21 @@ void sb_addc (StrBuf *sb, char c);
 void sb_addf (StrBuf *sb, const char *fmt, ...) PRINTF_LIKE (2, 3);
 char *sb_take (StrBuf *sb);
 void sb_free (StrBuf *sb);
+
+/* Versioned, tab-separated files in the user's state directory (state.c). */
+#define STATE_DIR "." PACKAGE ".d"
+typedef struct {
+	const char *name, *header, *log_category;
+	size_t max_size;
+	/* Fields are valid only during the call. */
+	bool (*record) (void *list, char **fields, size_t count);
+} StateFile;
+
+char *state_dir (void);
+void state_add_field (StrBuf *sb, const char *s);
+int state_lock (const StateFile *state, char **why);
+bool state_read (const StateFile *state, void *list, char **text, char **why);
+bool state_write (const StateFile *state, const char *text, char **why);
 /* Base64 (RFC 4648), appended to `sb'; and decoded, ignoring white
    space and missing padding, as `*len' bytes to free, or NULL if `s'
    is not base64. */
@@ -173,6 +190,9 @@ typedef struct {
 	size_t len;
 	const char *eol;
 } EstrView;
+
+/* Two spans let session drafts stream both sides of the gap without copying. */
+bool write_atomic_file (const char *path, EstrView pre, EstrView post);
 
 /* An owned, growable string with an EOL type. Always NUL-terminated. */
 typedef struct {

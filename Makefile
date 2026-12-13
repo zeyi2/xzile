@@ -97,6 +97,7 @@ CORE_OBJS = \
 	src/shell.o \
 	src/speech.o \
 	src/speech_client.o \
+	src/state.o \
 	src/syntax.o \
 	src/term_minibuf.o \
 	src/term_redisplay.o \

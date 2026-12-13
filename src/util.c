@@ -291,6 +291,39 @@ cloexec_pipe (int fds[2], bool nonblocking)
 	return true;
 }
 
+int
+write_all (int fd, const char *data, size_t length)
+{
+	for (size_t tot_written = 0; tot_written < length;) {
+		ssize_t written = write (fd, data + tot_written, length - tot_written);
+		if (written < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (written == 0)
+			return 1;
+		tot_written += (size_t) written;
+	}
+	return 0;
+}
+
+bool
+write_atomic_file (const char *path, EstrView pre, EstrView post)
+{
+	char *tmp = xasprintf ("%s.tmp", path);
+	int fd = open (tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	bool ok = false;
+	if (fd >= 0) {
+		bool wrote = write_all (fd, pre.text, pre.len) == 0 && write_all (fd, post.text, post.len) == 0;
+		ok = close (fd) == 0 && wrote && rename (tmp, path) == 0;
+		if (!ok)
+			unlink (tmp);
+	}
+	free (tmp);
+	return ok;
+}
+
 /* Read a whole file. The result is NUL-terminated. Sets errno on failure. */
 bool
 read_file (const char *path, char **out, size_t *len)

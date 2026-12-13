@@ -692,23 +692,6 @@ find_file_for_link (Window *from, Remote *r, const char *path, bool *is_dir)
 	return r != NULL ? find_file_remote (r, path) : find_file (path);
 }
 
-static int
-write_all (int fd, const char *data, size_t length)
-{
-	for (size_t tot_written = 0; tot_written < length;) {
-		ssize_t written = write (fd, data + tot_written, length - tot_written);
-		if (written < 0) {
-			if (errno == EINTR)
-				continue;
-			return -1;
-		}
-		if (written == 0)
-			return 1;
-		tot_written += (size_t) written;
-	}
-	return 0;
-}
-
 static bool
 buffer_has_final_eol (Buffer *bp)
 {
