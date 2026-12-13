@@ -34,7 +34,6 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <strings.h>
 #include <sys/stat.h>
@@ -133,9 +132,6 @@ typedef struct {
 	bool is_overdue;	/* For TL_SECTION / TL_ISSUE styling. */
 	size_t link_start;	/* Clickable span within line (bytes). */
 	size_t link_end;
-	/* Clickable chip spans on TL_DAYNAV (5 chips) and TL_FILTER (FILTER_COUNT filters). */
-	size_t chip_start[FILTER_COUNT];
-	size_t chip_end[FILTER_COUNT];
 	/* Issue badge spans on TL_ISSUE line. */
 	size_t icon_start, icon_end;
 	size_t id_start, id_end;
@@ -153,19 +149,17 @@ struct Todo {
 	Map *expanded;		/* Keyed by decimal id string -> (void *) 1. */
 	size_t width;
 	TodoLine *lines;
-	size_t nlines;
-	size_t *starts;		/* Byte offset of each line + end. */
+	ListingLinks nav, filters;
+	OffsetIndex rows;
 };
 
 /* Background Amp thread creation job (`amp threads new` or `amp -x -ox ...`). */
-typedef struct AmpJob {
-	struct AmpJob *next;
+typedef struct {
 	long todo_id;
 	bool orb;
 	char *title;
 	char *dir;
 	char *prompt;
-	Process *proc;
 	StrBuf out;
 } AmpJob;
 
@@ -184,7 +178,6 @@ typedef struct DrWatch {
 static TodoStore store = { 1, NULL, 0, false, { 0, 0 }, 0, 0, 0 };
 static Todo *todo_view = NULL;
 static Binding *todo_map = NULL;
-static AmpJob *amp_jobs = NULL;
 static DrWatch *dr_watches = NULL;
 
 static void todo_render (Todo *tv, bool keep_id);
@@ -479,10 +472,8 @@ store_clear (void)
 static char *
 store_path (void)
 {
-	char *home = get_home_dir ();
-	char *d = path_join (home, "." PACKAGE ".d");
+	char *d = state_dir ();
 	char *p = path_join (d, "todos.json");
-	free (home);
 	free (d);
 	return p;
 }
@@ -490,9 +481,7 @@ store_path (void)
 static bool
 ensure_store_dir (void)
 {
-	char *home = get_home_dir ();
-	char *d = path_join (home, "." PACKAGE ".d");
-	free (home);
+	char *d = state_dir ();
 	bool ok = mkdir (d, 0700) == 0 || errno == EEXIST;
 	free (d);
 	return ok;
@@ -686,22 +675,6 @@ store_load (void)
 	return true;
 }
 
-static bool
-write_all_fd (int fd, const char *s, size_t len)
-{
-	size_t off = 0;
-	while (off < len) {
-		ssize_t n = write (fd, s + off, len - off);
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
-			return false;
-		}
-		off += (size_t) n;
-	}
-	return true;
-}
-
 static void
 sb_add_json_str (StrBuf *sb, const char *s)
 {
@@ -762,24 +735,9 @@ store_save (void)
 	sb_add (&sb, "  ]\n}\n");
 
 	char *path = store_path ();
-	char *tmp = xstrcat3 (path, ".tmp", "");
-	int fd = open (tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-	bool ok = false;
-	if (fd >= 0) {
-		ok = write_all_fd (fd, sb.s, sb.len);
-		if (close (fd) != 0)
-			ok = false;
-		if (ok) {
-			if (rename (tmp, path) != 0) {
-				unlink (tmp);
-				ok = false;
-			}
-		} else
-			unlink (tmp);
-	}
+	bool ok = write_atomic_file (path, ev_of (sb.s, sb.len, eol_lf), ev_empty ());
 	if (ok)
 		note_store_stat (path);
-	free (tmp);
 	free (path);
 	sb_free (&sb);
 	return ok;
@@ -1077,23 +1035,8 @@ open_amp_session (long todo_id, const char *thread_id, const char *title, const 
 }
 
 static void
-amp_job_output (Process *p, const char *data, size_t len, void *owner)
+amp_job_free (AmpJob *j)
 {
-	(void) p;
-	AmpJob *j = owner;
-	if (j->out.len < MAX_CMD_OUTPUT)
-		sb_addn (&j->out, data, MIN (len, MAX_CMD_OUTPUT - j->out.len));
-}
-
-static void
-amp_job_unlink_free (AmpJob *j)
-{
-	for (AmpJob **pp = &amp_jobs; *pp != NULL; pp = &(*pp)->next)
-		if (*pp == j) {
-			*pp = j->next;
-			break;
-		}
-	process_free (j->proc);
 	sb_free (&j->out);
 	free (j->title);
 	free (j->dir);
@@ -1104,7 +1047,7 @@ amp_job_unlink_free (AmpJob *j)
 static void
 amp_job_exit (Process *p, int status, void *owner)
 {
-	(void) p;
+	process_free (p);
 	AmpJob *j = owner;
 	char *tid = amp_thread_in_output (j->out.s != NULL ? j->out.s : "", j->out.len);
 	if (status != 0 || tid == NULL) {
@@ -1114,7 +1057,7 @@ amp_job_exit (Process *p, int status, void *owner)
 		minibuf_error ("Amp failed for TODO #%ld: %s", j->todo_id, why);
 		free (why);
 		free (tid);
-		amp_job_unlink_free (j);
+		amp_job_free (j);
 		return;
 	}
 
@@ -1140,9 +1083,7 @@ amp_job_exit (Process *p, int status, void *owner)
 		if (amp != NULL) {
 			char *tname = xasprintf ("#%ld: %s", j->todo_id, j->title);
 			const char *rargv[] = { amp, "threads", "rename", tid, tname, NULL };
-			Process *rp = process_start (rargv, NULL, j->dir, false, 0, 0, NULL, NULL, NULL, NULL);
-			if (rp != NULL)
-				process_set_background (rp);
+			process_launch (rargv, j->dir);
 			free (tname);
 			free (amp);
 		}
@@ -1155,7 +1096,7 @@ amp_job_exit (Process *p, int status, void *owner)
 	}
 
 	free (tid);
-	amp_job_unlink_free (j);
+	amp_job_free (j);
 }
 
 static bool
@@ -1178,33 +1119,21 @@ todo_dispatch_amp (long todo_id, bool orb)
 	j->prompt = prompt;
 	sb_init (&j->out);
 
-	Process *proc = NULL;
-	if (orb) {
-		char *tname = xasprintf ("#%ld: %s", it->id, it->title);
-		const char *argv[] = {
-			amp, "-x", "-ox", "--no-archive-after-execute",
-			"--title", tname, prompt, NULL
-		};
-		proc = process_start (argv, NULL, dir, false, 0, 0, NULL, amp_job_output, amp_job_exit, j);
-		free (tname);
-	} else {
-		const char *argv[] = { amp, "threads", "new", NULL };
-		proc = process_start (argv, NULL, dir, false, 0, 0, NULL, amp_job_output, amp_job_exit, j);
-	}
+	char *tname = orb ? xasprintf ("#%ld: %s", it->id, it->title) : NULL;
+	const char *local[] = { amp, "threads", "new", NULL };
+	const char *remote[] = {
+		amp, "-x", "-ox", "--no-archive-after-execute", "--title", tname, prompt, NULL
+	};
+	Process *proc = process_capture (orb ? remote : local, dir, NULL, &j->out, MAX_CMD_OUTPUT,
+					 false, amp_job_exit, j);
+	free (tname);
 	free (amp);
 
 	if (proc == NULL) {
-		sb_free (&j->out);
-		free (j->title);
-		free (j->dir);
-		free (j->prompt);
-		free (j);
+		amp_job_free (j);
 		minibuf_error ("Failed to run amp");
 		return false;
 	}
-	j->proc = proc;
-	j->next = amp_jobs;
-	amp_jobs = j;
 	minibuf_write ("Starting Amp%s thread for TODO #%ld...", orb ? " Orb" : "", it->id);
 	return true;
 }
@@ -1294,9 +1223,7 @@ open_ref (const TodoRef *ref, const char *base_dir)
 			return true;
 		}
 		const char *argv[] = { opener, ref->value, NULL };
-		Process *p = process_start (argv, NULL, NULL, false, 0, 0, NULL, NULL, NULL, NULL);
-		if (p != NULL)
-			process_set_background (p);
+		process_launch (argv, NULL);
 		free ((char *) opener);
 		minibuf_write ("Opening %s", ref->value);
 		return true;
@@ -1412,38 +1339,16 @@ item_matches_view (const Todo *tv, const TodoItem *it)
 static void
 push_line (Todo *tv, StrBuf *sb, const char *text, const TodoLine *meta)
 {
-	tv->lines = xrealloc (tv->lines, (tv->nlines + 1) * sizeof *tv->lines);
-	tv->starts = xrealloc (tv->starts, (tv->nlines + 2) * sizeof *tv->starts);
-	tv->starts[tv->nlines] = sb->len;
-	tv->lines[tv->nlines] = *meta;
-	sb_add (sb, text);
-	sb_addc (sb, '\n');
-	tv->nlines++;
-	tv->starts[tv->nlines] = sb->len;
-}
-
-static size_t
-line_index_at (const Todo *tv, size_t offset)
-{
-	if (tv->nlines == 0)
-		return 0;
-	size_t lo = 0, hi = tv->nlines;
-	while (lo + 1 < hi) {
-		size_t mid = lo + (hi - lo) / 2;
-		if (tv->starts[mid] <= offset)
-			lo = mid;
-		else
-			hi = mid;
-	}
-	return lo;
+	tv->lines = listing_add_line (&tv->rows, sb, text, tv->lines, sizeof *tv->lines);
+	tv->lines[tv->rows.n - 1] = *meta;
 }
 
 static long
 current_todo_id (const Todo *tv)
 {
-	if (tv == NULL || tv->nlines == 0)
+	if (tv == NULL || tv->rows.n == 0)
 		return 0;
-	size_t idx = line_index_at (tv, buffer_pt (tv->bp));
+	size_t idx = offset_index_at (&tv->rows, buffer_pt (tv->bp));
 	return tv->lines[idx].todo_id;
 }
 
@@ -1484,7 +1389,7 @@ render_issue_entry (Todo *tv, StrBuf *sb, const TodoItem *it, size_t width,
 {
 	bool exp = is_expanded (tv, it->id);
 	if (it->id == prev_id && *target_line == 0)
-		*target_line = tv->nlines;
+		*target_line = tv->rows.n;
 
 	/* Issue header row */
 	{
@@ -1619,27 +1524,122 @@ render_issue_entry (Todo *tv, StrBuf *sb, const TodoItem *it, size_t width,
 		push_line (tv, sb, lb.s, &m);
 		sb_free (&lb);
 	}
-
-	/* Blank spacer line after expanded card */
-	{
-		TodoLine m;
-		memset (&m, 0, sizeof m);
-		m.kind = TL_TEXT;
-		m.todo_id = it->id;
-		push_line (tv, sb, "", &m);
-	}
+	push_line (tv, sb, "", &(TodoLine) { .kind = TL_TEXT, .todo_id = it->id });
 }
 
+typedef struct {
+	const TodoItem **items;
+	size_t n, cap;
+} TodoGroup;
+
 static int
-cmp_date_desc (const void *a, const void *b)
+timeline_order (const void *a, const void *b)
 {
-	const char *sa = *(const char *const *) a;
-	const char *sb = *(const char *const *) b;
-	/* Empty string (Backlog) goes last. */
-	if (sa[0] == '\0' && sb[0] == '\0') return 0;
-	if (sa[0] == '\0') return 1;
-	if (sb[0] == '\0') return -1;
-	return strcmp (sb, sa);
+	const TodoItem *left = *(const TodoItem *const *) a;
+	const TodoItem *right = *(const TodoItem *const *) b;
+	/* ISO dates descend, so the empty backlog date comes last. Keep
+	   equal dates in store order even when qsort is unstable. */
+	int order = strcmp (right->date, left->date);
+	return order != 0 ? order : (left > right) - (left < right);
+}
+
+enum SectionKind { DAY, OVERDUE, BACKLOG, POSTPONED };
+
+static void
+render_group (Todo *tv, StrBuf *sb, enum SectionKind kind, const char *date, const char *today,
+	      const TodoItem *const *items, size_t n, long prev_id, size_t *target)
+{
+	bool overdue = kind == OVERDUE;
+	char *title;
+	if (kind == POSTPONED)
+		title = xasprintf ("Postponed (%zu — press P or T to restore)", n);
+	else if (kind == OVERDUE)
+		title = xasprintf ("Overdue (%zu unfinished — press T to pull to Today)", n);
+	else if (kind == BACKLOG)
+		title = xasprintf ("Backlog · Unscheduled (%zu)", n);
+	else {
+		char *label = date_friendly_label (date, today);
+		title = xasprintf ("%s (%zu)", label, n);
+		free (label);
+		if (tv->all_days && date[0] && strcmp (date, today) < 0)
+			for (size_t i = 0; i < n && !overdue; i++)
+				overdue = items[i]->status != TODO_DONE;
+	}
+	render_section_header (tv, sb, title, date, overdue, tv->width);
+	free (title);
+	for (size_t i = 0; i < n; i++)
+		render_issue_entry (tv, sb, items[i], tv->width, kind == POSTPONED || kind == OVERDUE,
+				    overdue && items[i]->status != TODO_DONE, prev_id, target);
+}
+
+static size_t
+render_sections (Todo *tv, StrBuf *sb, const char *today, long prev_id)
+{
+	bool postponed = tv->filter == FILTER_POSTPONED;
+	bool timeline = !postponed && tv->all_days;
+	bool agenda_today = strcmp (tv->day, today) == 0;
+	TodoGroup late = { 0 }, main = { 0 }, backlog = { 0 };
+	for (size_t i = 0; i < store.nitems; i++) {
+		const TodoItem *it = &store.items[i];
+		TodoGroup *group = &main;
+		if (!timeline && !postponed && strcmp (it->date, tv->day) != 0) {
+			if (!agenda_today)
+				continue;
+			if (!it->date[0])
+				group = &backlog;
+			else if (it->status != TODO_DONE && strcmp (it->date, today) < 0)
+				group = &late;
+			else
+				continue;
+		}
+		if (!item_matches_view (tv, it))
+			continue;
+		if (group->n == group->cap) {
+			group->cap = group->cap ? 2 * group->cap : 16;
+			group->items = xrealloc (group->items, group->cap * sizeof *group->items);
+		}
+		group->items[group->n++] = it;
+	}
+	if (timeline && main.n > 1)
+		qsort (main.items, main.n, sizeof *main.items, timeline_order);
+
+	size_t target = 0;
+	const TodoLine text = { .kind = TL_TEXT };
+	if (timeline) {
+		for (size_t first = 0, end; first < main.n; first = end) {
+			const char *date = main.items[first]->date;
+			end = first + 1;
+			while (end < main.n && strcmp (main.items[end]->date, date) == 0)
+				end++;
+			render_group (tv, sb, DAY, date, today, main.items + first, end - first, prev_id, &target);
+			push_line (tv, sb, "", &text);
+		}
+		if (main.n == 0)
+			push_line (tv, sb, "   No TODO items match this filter. Press `c' to create one (C-x C-d for voice).", &text);
+	} else if (postponed) {
+		render_group (tv, sb, POSTPONED, "postponed", today, main.items, main.n, prev_id, &target);
+		if (main.n == 0)
+			push_line (tv, sb, "   No postponed TODOs. Press `P' on any TODO to postpone it here.", &text);
+	} else {
+		if (late.n) {
+			render_group (tv, sb, OVERDUE, "overdue", today, late.items, late.n, prev_id, &target);
+			push_line (tv, sb, "", &text);
+		}
+		render_group (tv, sb, DAY, tv->day, today, main.items, main.n, prev_id, &target);
+		if (main.n == 0) {
+			char *empty = xasprintf ("   Nothing scheduled for %s. Press `c' to add one, or `v' for All Days.", tv->day);
+			push_line (tv, sb, empty, &text);
+			free (empty);
+		}
+		if (backlog.n) {
+			push_line (tv, sb, "", &text);
+			render_group (tv, sb, BACKLOG, "", today, backlog.items, backlog.n, prev_id, &target);
+		}
+	}
+	free (late.items);
+	free (main.items);
+	free (backlog.items);
+	return target;
 }
 
 static void
@@ -1649,22 +1649,18 @@ todo_render (Todo *tv, bool keep_id)
 		return;
 
 	long prev_id = keep_id ? current_todo_id (tv) : 0;
-	size_t prev_line = keep_id ? line_index_at (tv, buffer_pt (tv->bp)) : 0;
+	size_t prev_line = keep_id ? offset_index_at (&tv->rows, buffer_pt (tv->bp)) : 0;
 
 	Window *wp = window_showing (tv->bp);
-	size_t width = wp != NULL && wp->ewidth >= MIN_WIDTH ? wp->ewidth : 80;
-	tv->width = width;
+	tv->width = wp != NULL && wp->ewidth >= MIN_WIDTH ? wp->ewidth : 80;
 
 	char today[12];
 	date_today (today);
 	if (tv->day[0] == '\0')
 		strcpy (tv->day, today);
 
-	free (tv->lines);
-	free (tv->starts);
-	tv->lines = NULL;
-	tv->starts = NULL;
-	tv->nlines = 0;
+	tv->rows.n = 0;
+	tv->nav.n = tv->filters.n = 0;
 
 	StrBuf sb;
 	sb_init (&sb);
@@ -1677,29 +1673,24 @@ todo_render (Todo *tv, bool keep_id)
 		StrBuf lb;
 		sb_init (&lb);
 		sb_add (&lb, " ");
-		m.chip_start[0] = lb.len;
-		sb_add (&lb, tui_unicode () ? "[\xe2\x97\x80 Prev]" : "[< Prev]");
-		m.chip_end[0] = lb.len;
+		listing_button (&tv->nav, &lb, tui_unicode () ? "[◀ Prev]" : "[< Prev]",
+				FACE_LINK, "todo-prev-day", "Previous day ([)");
 		sb_add (&lb, "  ");
-		m.chip_start[1] = lb.len;
 		char *dlabel = tv->filter == FILTER_POSTPONED ? xstrdup ("Postponed")
 			: tv->all_days ? xstrdup ("All Days Timeline")
 			: date_friendly_label (tv->day, today);
-		sb_add (&lb, dlabel);
+		listing_button (&tv->nav, &lb, dlabel, FACE_TUI_TITLE, "todo-today", "Jump to Today (.)");
 		free (dlabel);
-		m.chip_end[1] = lb.len;
 		sb_add (&lb, "  ");
-		m.chip_start[2] = lb.len;
-		sb_add (&lb, tui_unicode () ? "[Next \xe2\x96\xb6]" : "[Next >]");
-		m.chip_end[2] = lb.len;
+		listing_button (&tv->nav, &lb, tui_unicode () ? "[Next ▶]" : "[Next >]",
+				FACE_LINK, "todo-next-day", "Next day (])");
 		sb_add (&lb, "   ");
-		m.chip_start[3] = lb.len;
-		sb_add (&lb, (tv->filter != FILTER_POSTPONED && tv->all_days) ? "[Day View (v)]" : "[All Days (v)]");
-		m.chip_end[3] = lb.len;
+		bool timeline = tv->filter != FILTER_POSTPONED && tv->all_days;
+		listing_button (&tv->nav, &lb, timeline ? "[Day View (v)]" : "[All Days (v)]",
+				FACE_TUI_KEY, "todo-toggle-view", timeline ? "Switch to single-day agenda (v)"
+				: "Switch to All-Days timeline (v)");
 		sb_add (&lb, "  ");
-		m.chip_start[4] = lb.len;
-		sb_add (&lb, "[+ New (c)]");
-		m.chip_end[4] = lb.len;
+		listing_button (&tv->nav, &lb, "[+ New (c)]", FACE_SUCCESS, NULL, "Create new TODO (c)");
 		push_line (tv, &sb, lb.s, &m);
 		sb_free (&lb);
 	}
@@ -1726,18 +1717,16 @@ todo_render (Todo *tv, bool keep_id)
 		m.kind = TL_FILTER;
 		StrBuf lb;
 		sb_init (&lb);
-		const char *labels[FILTER_COUNT] = { "All", "Open", "In Progress", "Done", "Blocked", "Postponed" };
-		sb_add (&lb, " ");
-		for (int f = 0; f < FILTER_COUNT; f++) {
-			m.chip_start[f] = lb.len;
-			if ((int) tv->filter == f)
-				sb_addf (&lb, "[%s]", labels[f]);
-			else
-				sb_addf (&lb, " %s ", labels[f]);
-			m.chip_end[f] = lb.len;
-			sb_add (&lb, " ");
-		}
-		sb_addf (&lb, "  (%zu open · %zu wip · %zu blk · %zu done | %zu postponed)",
+		static const ListingFilter filters[FILTER_COUNT] = {
+			{ "All", "todo-filter-all", "Show active TODOs (0)", 0 },
+			{ "Open", "todo-filter-open", "Show open TODOs (1)", 0 },
+			{ "In Progress", "todo-filter-wip", "Show in-progress TODOs (2)", 0 },
+			{ "Done", "todo-filter-done", "Show done TODOs (3)", 0 },
+			{ "Blocked", "todo-filter-blocked", "Show blocked TODOs (4)", 0 },
+			{ "Postponed", "todo-filter-postponed", "Show postponed TODOs page (5)", 0 },
+		};
+		listing_filters (&tv->filters, &lb, filters, FILTER_COUNT, tv->filter);
+		sb_addf (&lb, "   (%zu open · %zu wip · %zu blk · %zu done | %zu postponed)",
 			 n_open, n_wip, n_blocked, n_done, n_postponed);
 		if (tv->search != NULL && tv->search[0] != '\0')
 			sb_addf (&lb, "   search: %s", tv->search);
@@ -1745,229 +1734,30 @@ todo_render (Todo *tv, bool keep_id)
 		sb_free (&lb);
 	}
 
-	/* Line 2: Key hints */
-	{
-		TodoLine m;
-		memset (&m, 0, sizeof m);
-		m.kind = TL_TEXT;
-		push_line (tv, &sb,
-			   " [ ] day  . today  v all-days  s sched  T->today  < -1d  > +1d  c new  e edit  x status  b block  P postpone  f ref  a amp  d dr",
-			   &m);
-	}
-
-	/* Line 3: Blank separator */
-	{
-		TodoLine m;
-		memset (&m, 0, sizeof m);
-		m.kind = TL_TEXT;
-		push_line (tv, &sb, "", &m);
-	}
-
-	size_t shown_count = 0;
-	size_t target_line = 0;
-
-	if (tv->filter == FILTER_POSTPONED) {
-		/* Dedicated Postponed Page: all postponed items across all dates */
-		size_t n_post = 0;
-		for (size_t i = 0; i < store.nitems; i++)
-			if (item_matches_view (tv, &store.items[i]))
-				n_post++;
-		char *hdr = xasprintf ("Postponed (%zu — press P or T to restore)", n_post);
-		render_section_header (tv, &sb, hdr, "postponed", false, width);
-		free (hdr);
-		for (size_t i = 0; i < store.nitems; i++) {
-			const TodoItem *it = &store.items[i];
-			if (item_matches_view (tv, it)) {
-				render_issue_entry (tv, &sb, it, width, true, false, prev_id, &target_line);
-				shown_count++;
-			}
-		}
-		if (n_post == 0) {
-			TodoLine m;
-			memset (&m, 0, sizeof m);
-			m.kind = TL_TEXT;
-			push_line (tv, &sb,
-				   "   No postponed TODOs. Press `P' on any TODO to postpone it here.", &m);
-		}
-	} else if (!tv->all_days) {
-		/* Single-Day Agenda View */
-		bool viewing_today_or_future = strcmp (tv->day, today) >= 0;
-
-		/* 1. Overdue unfinished items (only shown when viewing Today) */
-		if (strcmp (tv->day, today) == 0 && tv->filter != FILTER_DONE) {
-			size_t n_overdue = 0;
-			for (size_t i = 0; i < store.nitems; i++) {
-				const TodoItem *it = &store.items[i];
-				if (it->status != TODO_DONE && it->status != TODO_POSTPONED &&
-				    it->date[0] != '\0' && strcmp (it->date, today) < 0 &&
-				    item_matches_view (tv, it))
-					n_overdue++;
-			}
-			if (n_overdue > 0) {
-				char *hdr = xasprintf ("Overdue (%zu unfinished — press T to pull to Today)", n_overdue);
-				render_section_header (tv, &sb, hdr, "overdue", true, width);
-				free (hdr);
-				for (size_t i = 0; i < store.nitems; i++) {
-					const TodoItem *it = &store.items[i];
-					if (it->status != TODO_DONE && it->status != TODO_POSTPONED &&
-					    it->date[0] != '\0' && strcmp (it->date, today) < 0 &&
-					    item_matches_view (tv, it)) {
-						render_issue_entry (tv, &sb, it, width, true, true, prev_id, &target_line);
-						shown_count++;
-					}
-				}
-				TodoLine blank;
-				memset (&blank, 0, sizeof blank);
-				blank.kind = TL_TEXT;
-				push_line (tv, &sb, "", &blank);
-			}
-		}
-
-		/* 2. Selected Day Section */
-		size_t n_day = 0;
-		for (size_t i = 0; i < store.nitems; i++) {
-			const TodoItem *it = &store.items[i];
-			if (strcmp (it->date, tv->day) == 0 && item_matches_view (tv, it))
-				n_day++;
-		}
-		char *flabel = date_friendly_label (tv->day, today);
-		char *dhdr = xasprintf ("%s (%zu)", flabel, n_day);
-		render_section_header (tv, &sb, dhdr, tv->day, false, width);
-		free (dhdr);
-		free (flabel);
-
-		for (size_t i = 0; i < store.nitems; i++) {
-			const TodoItem *it = &store.items[i];
-			if (strcmp (it->date, tv->day) == 0 && item_matches_view (tv, it)) {
-				render_issue_entry (tv, &sb, it, width, false, false, prev_id, &target_line);
-				shown_count++;
-			}
-		}
-		if (n_day == 0) {
-			TodoLine m;
-			memset (&m, 0, sizeof m);
-			m.kind = TL_TEXT;
-			char *empty = xasprintf ("   Nothing scheduled for %s. Press `c' to add one, or `v' for All Days.",
-						 tv->day);
-			push_line (tv, &sb, empty, &m);
-			free (empty);
-		}
-
-		/* 3. Backlog (unscheduled) shown below Today */
-		if (viewing_today_or_future && strcmp (tv->day, today) == 0) {
-			size_t n_back = 0;
-			for (size_t i = 0; i < store.nitems; i++)
-				if (store.items[i].date[0] == '\0' && item_matches_view (tv, &store.items[i]))
-					n_back++;
-			if (n_back > 0) {
-				TodoLine blank;
-				memset (&blank, 0, sizeof blank);
-				blank.kind = TL_TEXT;
-				push_line (tv, &sb, "", &blank);
-				char *bhdr = xasprintf ("Backlog · Unscheduled (%zu)", n_back);
-				render_section_header (tv, &sb, bhdr, "", false, width);
-				free (bhdr);
-				for (size_t i = 0; i < store.nitems; i++) {
-					const TodoItem *it = &store.items[i];
-					if (it->date[0] == '\0' && item_matches_view (tv, it)) {
-						render_issue_entry (tv, &sb, it, width, false, false, prev_id, &target_line);
-						shown_count++;
-					}
-				}
-			}
-		}
-	} else {
-		/* All-Days Timeline View: group all matching items by date (newest first, backlog last) */
-		StrVec dates = { NULL, 0, 0 };
-		for (size_t i = 0; i < store.nitems; i++) {
-			const TodoItem *it = &store.items[i];
-			if (!item_matches_view (tv, it))
-				continue;
-			if (!sv_contains (&dates, it->date))
-				sv_push (&dates, it->date);
-		}
-		if (dates.n > 1)
-			qsort (dates.v, dates.n, sizeof (char *), cmp_date_desc);
-
-		for (size_t d = 0; d < dates.n; d++) {
-			const char *ymd = dates.v[d];
-			size_t cnt = 0, unfinished = 0;
-			for (size_t i = 0; i < store.nitems; i++) {
-				const TodoItem *it = &store.items[i];
-				if (strcmp (it->date, ymd) == 0 && item_matches_view (tv, it)) {
-					cnt++;
-					if (it->status != TODO_DONE && it->status != TODO_POSTPONED)
-						unfinished++;
-				}
-			}
-			bool overdue = ymd[0] != '\0' && strcmp (ymd, today) < 0 && unfinished > 0;
-			char *flabel = date_friendly_label (ymd, today);
-			char *hdr = xasprintf ("%s (%zu)", flabel, cnt);
-			render_section_header (tv, &sb, hdr, ymd, overdue, width);
-			free (hdr);
-			free (flabel);
-
-			for (size_t i = 0; i < store.nitems; i++) {
-				const TodoItem *it = &store.items[i];
-				if (strcmp (it->date, ymd) == 0 && item_matches_view (tv, it)) {
-					render_issue_entry (tv, &sb, it, width, false,
-							    overdue && it->status != TODO_DONE && it->status != TODO_POSTPONED,
-							    prev_id, &target_line);
-					shown_count++;
-				}
-			}
-			TodoLine blank;
-			memset (&blank, 0, sizeof blank);
-			blank.kind = TL_TEXT;
-			push_line (tv, &sb, "", &blank);
-		}
-		sv_clear (&dates);
-		free (dates.v);
-
-		if (shown_count == 0) {
-			TodoLine m;
-			memset (&m, 0, sizeof m);
-			m.kind = TL_TEXT;
-			push_line (tv, &sb, "   No TODO items match this filter. Press `c' to create one (C-x C-d for voice).", &m);
-		}
-	}
+	const TodoLine text = { .kind = TL_TEXT };
+	push_line (tv, &sb, " [ ] day  . today  v all-days  s sched  T->today  < -1d  > +1d  c new  e edit  x status  b block  P postpone  f ref  a amp  d dr", &text);
+	push_line (tv, &sb, "", &text);
+	size_t target_line = render_sections (tv, &sb, today, prev_id);
 
 	Buffer *bp = tv->bp;
-	bool old_ro = bp->readonly;
-	bp->readonly = false;
-	bp->noundo = true;
-	buffer_goto_offset (bp, 0);
-	buffer_replace_estr (bp, buffer_length (bp), ev_of (sb.s != NULL ? sb.s : "", sb.len, eol_lf));
-	bp->readonly = old_ro;
-	bp->modified = false;
+	buffer_replace_listing (bp, ev_of (sb.s, sb.len, eol_lf));
 	sb_free (&sb);
 
 	size_t goto_idx = 0;
-	if (keep_id && prev_line < tv->nlines && tv->lines[prev_line].todo_id == prev_id && prev_id > 0)
+	if (keep_id && prev_line < tv->rows.n && tv->lines[prev_line].todo_id == prev_id && prev_id > 0)
 		goto_idx = prev_line;
-	else if (target_line > 0 && target_line < tv->nlines)
+	else if (target_line > 0 && target_line < tv->rows.n)
 		goto_idx = target_line;
 	else {
-		for (size_t i = 0; i < tv->nlines; i++)
+		for (size_t i = 0; i < tv->rows.n; i++)
 			if (tv->lines[i].kind == TL_ISSUE) {
 				goto_idx = i;
 				break;
 			}
 	}
-	if (goto_idx < tv->nlines)
-		buffer_goto_offset (bp, tv->starts[goto_idx]);
+	if (goto_idx < tv->rows.n)
+		buffer_goto_offset (bp, tv->rows.starts[goto_idx]);
 	thisflag |= FLAG_NEED_RESYNC;
-}
-
-static void
-paint_span (const char **face_names, size_t len, size_t a, size_t b, const char *face)
-{
-	if (a >= len)
-		return;
-	if (b > len)
-		b = len;
-	for (size_t i = a; i < b; i++)
-		face_names[i] = face;
 }
 
 static int
@@ -1978,32 +1768,22 @@ todo_scan_line (const Mode *mode, Buffer *bp, size_t line_idx, size_t start_o,
 	(void) start_o;
 	(void) start_state;
 	Todo *tv = bp->todo;
-	if (tv == NULL || line_idx >= tv->nlines)
+	if (tv == NULL || line_idx >= tv->rows.n)
 		return SYNTAX_STATE_NORMAL;
 	const TodoLine *ln = &tv->lines[line_idx];
 	switch (ln->kind) {
 	case TL_DAYNAV:
-		paint_span (face_names, len, 0, len, FACE_TUI_MUTED);
-		paint_span (face_names, len, ln->chip_start[0], ln->chip_end[0], FACE_LINK);
-		paint_span (face_names, len, ln->chip_start[1], ln->chip_end[1], FACE_TUI_TITLE);
-		paint_span (face_names, len, ln->chip_start[2], ln->chip_end[2], FACE_LINK);
-		paint_span (face_names, len, ln->chip_start[3], ln->chip_end[3], FACE_TUI_KEY);
-		paint_span (face_names, len, ln->chip_start[4], ln->chip_end[4], FACE_SUCCESS);
-		break;
 	case TL_FILTER:
-		paint_span (face_names, len, 0, len, FACE_TUI_MUTED);
-		for (int f = 0; f < FILTER_COUNT; f++) {
-			const char *fc = ((int) tv->filter == f) ? FACE_TUI_KEY : FACE_LINK;
-			paint_span (face_names, len, ln->chip_start[f], ln->chip_end[f], fc);
-		}
+		syntax_paint_span (face_names, len, 0, len, FACE_TUI_MUTED);
+		listing_paint_links (ln->kind == TL_DAYNAV ? &tv->nav : &tv->filters, face_names, len);
 		break;
 	case TL_SECTION:
-		paint_span (face_names, len, 0, len, FACE_TUI_MUTED);
-		paint_span (face_names, len, ln->link_start, ln->link_end,
+		syntax_paint_span (face_names, len, 0, len, FACE_TUI_MUTED);
+		syntax_paint_span (face_names, len, ln->link_start, ln->link_end,
 			    ln->is_overdue ? FACE_WARNING : FACE_TUI_TITLE);
 		break;
 	case TL_TEXT:
-		paint_span (face_names, len, 0, len, FACE_TUI_MUTED);
+		syntax_paint_span (face_names, len, 0, len, FACE_TUI_MUTED);
 		break;
 	case TL_ISSUE: {
 		const char *st_face;
@@ -2017,27 +1797,27 @@ todo_scan_line (const Mode *mode, Buffer *bp, size_t line_idx, size_t start_o,
 			st_face = FACE_WARNING;
 		else
 			st_face = FACE_FONT_LOCK_KEYWORD;
-		paint_span (face_names, len, ln->icon_start, ln->icon_end, st_face);
-		paint_span (face_names, len, ln->id_start, ln->id_end, FACE_MAGIT_HASH);
-		paint_span (face_names, len, ln->status_start, ln->status_end, st_face);
+		syntax_paint_span (face_names, len, ln->icon_start, ln->icon_end, st_face);
+		syntax_paint_span (face_names, len, ln->id_start, ln->id_end, FACE_MAGIT_HASH);
+		syntax_paint_span (face_names, len, ln->status_start, ln->status_end, st_face);
 		if (ln->issue_status == TODO_DONE)
-			paint_span (face_names, len, ln->link_start, ln->link_end, FACE_TUI_MUTED);
+			syntax_paint_span (face_names, len, ln->link_start, ln->link_end, FACE_TUI_MUTED);
 		else
-			paint_span (face_names, len, ln->link_start, ln->link_end, FACE_MAGIT_SECTION_HEADING);
+			syntax_paint_span (face_names, len, ln->link_start, ln->link_end, FACE_MAGIT_SECTION_HEADING);
 		if (ln->meta_end > ln->meta_start)
-			paint_span (face_names, len, ln->meta_start, ln->meta_end, FACE_TUI_MUTED);
+			syntax_paint_span (face_names, len, ln->meta_start, ln->meta_end, FACE_TUI_MUTED);
 		break;
 	}
 	case TL_BODY:
-		paint_span (face_names, len, 0, len, FACE_DEFAULT);
+		syntax_paint_span (face_names, len, 0, len, FACE_DEFAULT);
 		break;
 	case TL_DIR:
 	case TL_REF:
 	case TL_SESSION:
-		paint_span (face_names, len, 0, ln->link_start, FACE_TUI_MUTED);
-		paint_span (face_names, len, ln->link_start, ln->link_end, FACE_LINK);
+		syntax_paint_span (face_names, len, 0, ln->link_start, FACE_TUI_MUTED);
+		syntax_paint_span (face_names, len, ln->link_start, ln->link_end, FACE_LINK);
 		if (ln->link_end < len)
-			paint_span (face_names, len, ln->link_end, len, FACE_TUI_MUTED);
+			syntax_paint_span (face_names, len, ln->link_end, len, FACE_TUI_MUTED);
 		break;
 	}
 	return SYNTAX_STATE_NORMAL;
@@ -2045,53 +1825,31 @@ todo_scan_line (const Mode *mode, Buffer *bp, size_t line_idx, size_t start_o,
 
 static const Mode todo_hl_mode = { "TODO", todo_scan_line, NULL, NULL, 0 };
 
+static const ListingLink *
+todo_button_at (const Todo *tv, const TodoLine *ln, size_t col)
+{
+	if (ln->kind == TL_DAYNAV)
+		return listing_link_at (&tv->nav, col);
+	return ln->kind == TL_FILTER ? listing_link_at (&tv->filters, col) : NULL;
+}
+
 bool
 todo_link_at (Buffer *bp, size_t lo, size_t i, LinkSpan *span, char **target, enum LinkKind *kind)
 {
 	Todo *tv = bp->todo;
-	if (tv == NULL || tv->nlines == 0)
+	if (tv == NULL || tv->rows.n == 0)
 		return false;
-	size_t idx = line_index_at (tv, lo);
-	if (idx >= tv->nlines)
+	size_t idx = offset_index_at (&tv->rows, lo);
+	if (idx >= tv->rows.n)
 		return false;
 	const TodoLine *ln = &tv->lines[idx];
 
-	if (ln->kind == TL_DAYNAV) {
-		const char *names[5] = {
-			"Previous day ([)",
-			"Jump to Today (.)",
-			"Next day (])",
-			tv->all_days ? "Switch to single-day agenda (v)" : "Switch to All-Days timeline (v)",
-			"Create new TODO (c)",
-		};
-		for (int c = 0; c < 5; c++)
-			if (i >= ln->chip_start[c] && i < ln->chip_end[c]) {
-				span->start = ln->chip_start[c];
-				span->end = ln->chip_end[c];
-				*target = xstrdup (names[c]);
-				*kind = LINK_FOLD;
-				return true;
-			}
-		return false;
-	}
-	if (ln->kind == TL_FILTER) {
-		const char *names[FILTER_COUNT] = {
-			"Show active TODOs (0)",
-			"Show open TODOs (1)",
-			"Show in-progress TODOs (2)",
-			"Show done TODOs (3)",
-			"Show blocked TODOs (4)",
-			"Show postponed TODOs page (5)",
-		};
-		for (int c = 0; c < FILTER_COUNT; c++)
-			if (i >= ln->chip_start[c] && i < ln->chip_end[c]) {
-				span->start = ln->chip_start[c];
-				span->end = ln->chip_end[c];
-				*target = xstrdup (names[c]);
-				*kind = LINK_FOLD;
-				return true;
-			}
-		return false;
+	const ListingLink *link = todo_button_at (tv, ln, i);
+	if (link != NULL) {
+		*span = link->span;
+		*target = xstrdup (link->hint);
+		*kind = LINK_ACTION;
+		return true;
 	}
 	if (ln->kind == TL_SECTION) {
 		if (tv->all_days && ln->section_date[0] != '\0' && strcmp (ln->section_date, "overdue") != 0 &&
@@ -2099,7 +1857,7 @@ todo_link_at (Buffer *bp, size_t lo, size_t i, LinkSpan *span, char **target, en
 			span->start = ln->link_start;
 			span->end = ln->link_end;
 			*target = xasprintf ("Focus day %s", ln->section_date);
-			*kind = LINK_FOLD;
+			*kind = LINK_ACTION;
 			return true;
 		}
 		return false;
@@ -2141,61 +1899,17 @@ bool
 todo_follow_link (size_t o)
 {
 	Todo *tv = cur_bp != NULL ? cur_bp->todo : NULL;
-	if (tv == NULL || tv->nlines == 0)
+	if (tv == NULL || tv->rows.n == 0)
 		return false;
-	size_t idx = line_index_at (tv, o);
-	if (idx >= tv->nlines)
+	size_t idx = offset_index_at (&tv->rows, o);
+	if (idx >= tv->rows.n)
 		return false;
 	const TodoLine *ln = &tv->lines[idx];
-	size_t col = o - tv->starts[idx];
+	size_t col = o - tv->rows.starts[idx];
 
-	if (ln->kind == TL_DAYNAV) {
-		if (col >= ln->chip_start[0] && col < ln->chip_end[0]) {
-			if (tv->filter == FILTER_POSTPONED)
-				tv->filter = FILTER_ALL;
-			tv->all_days = false;
-			date_shift (tv->day, -1, tv->day);
-			todo_render (tv, false);
-			return true;
-		}
-		if (col >= ln->chip_start[1] && col < ln->chip_end[1]) {
-			if (tv->filter == FILTER_POSTPONED)
-				tv->filter = FILTER_ALL;
-			tv->all_days = false;
-			date_today (tv->day);
-			todo_render (tv, false);
-			return true;
-		}
-		if (col >= ln->chip_start[2] && col < ln->chip_end[2]) {
-			if (tv->filter == FILTER_POSTPONED)
-				tv->filter = FILTER_ALL;
-			tv->all_days = false;
-			date_shift (tv->day, 1, tv->day);
-			todo_render (tv, false);
-			return true;
-		}
-		if (col >= ln->chip_start[3] && col < ln->chip_end[3]) {
-			if (tv->filter == FILTER_POSTPONED) {
-				tv->filter = FILTER_ALL;
-				tv->all_days = true;
-			} else
-				tv->all_days = !tv->all_days;
-			todo_render (tv, false);
-			return true;
-		}
-		if (col >= ln->chip_start[4] && col < ln->chip_end[4])
-			return todo_open_modal (NULL, cur_bp->dir, tv->day);
-		return false;
-	}
-	if (ln->kind == TL_FILTER) {
-		for (int c = 0; c < FILTER_COUNT; c++)
-			if (col >= ln->chip_start[c] && col < ln->chip_end[c]) {
-				tv->filter = (enum TodoFilter) c;
-				todo_render (tv, false);
-				return true;
-			}
-		return false;
-	}
+	const ListingLink *link = todo_button_at (tv, ln, col);
+	if (link != NULL)
+		return link->command != NULL ? funcall (link->command) : todo_open_modal (NULL, cur_bp->dir, tv->day);
 	if (ln->kind == TL_SECTION) {
 		if (tv->all_days && ln->section_date[0] != '\0' && strcmp (ln->section_date, "overdue") != 0) {
 			tv->all_days = false;
@@ -2258,8 +1972,10 @@ todo_free (Buffer *bp)
 	if (tv->expanded != NULL)
 		map_free (tv->expanded, NULL);
 	free (tv->search);
+	free (tv->nav.items);
+	free (tv->filters.items);
 	free (tv->lines);
-	free (tv->starts);
+	free (tv->rows.starts);
 	free (tv);
 	bp->todo = NULL;
 }
@@ -2270,7 +1986,7 @@ todo_free (Buffer *bp)
 
 enum ModalField { MF_TITLE = 0, MF_STATUS, MF_DATE, MF_DIR, MF_BODY, MF_REF, MF_COUNT };
 enum ModalAction { MA_CANCEL = 0, MA_SAVE, MA_SAVE_AMP, MA_SAVE_DR };
-enum ModalPart { MP_BACKDROP, MP_PANEL, MP_FIELD, MP_STATUS_CHIP };
+enum ModalPart { MP_BACKDROP, MP_FIELD, MP_STATUS_CHIP };
 
 typedef struct {
 	bool is_edit;
@@ -2290,13 +2006,12 @@ typedef struct {
 	StrBuf body;
 	size_t body_pos;
 	size_t body_top;
+	int body_width;
 
 	StrBuf ref;
 	size_t ref_pos;
 
-	int cursor_y, cursor_x;
-	bool cursor_on;
-	bool backdrop_clicked;
+	TuiModal modal;
 	char *notice;
 } TodoModal;
 
@@ -2349,17 +2064,6 @@ modal_speech_insert (const char *text, void *data)
 }
 
 static bool
-modal_on_backdrop (const TuiEvent *ev, void *data)
-{
-	TodoModal *m = data;
-	if (ev->kind == TUI_PRESS) {
-		m->backdrop_clicked = true;
-		return true;
-	}
-	return false;
-}
-
-static bool
 modal_on_field (const TuiEvent *ev, void *data)
 {
 	TodoModal *m = data;
@@ -2383,75 +2087,11 @@ modal_on_status (const TuiEvent *ev, void *data)
 }
 
 static void
-paint_single_input (TuiRect r, TodoModal *m, enum ModalField field, const StrBuf *sb, size_t pos,
-		    const char *placeholder)
-{
-	bool focused = (m->focus == field);
-	const char *bg = focused ? FACE_PICKER_SELECTION : FACE_TUI_PANEL;
-	tui_clear (r, bg);
-	const char *txt = sb->s != NULL ? sb->s : "";
-	size_t len = sb->len;
-	if (len == 0 && !focused && placeholder != NULL) {
-		tui_put (r.y, r.x, r.w, placeholder, FACE_TUI_MUTED, 0);
-		return;
-	}
-	/* Scroll horizontally so cursor stays inside `r.w'. */
-	int cur_col = tui_width (txt, MIN (pos, len));
-	int scroll = 0;
-	if (cur_col >= r.w)
-		scroll = cur_col - r.w + 1;
-	size_t start = 0;
-	int col = 0;
-	while (start < len && col < scroll) {
-		size_t clen = 0;
-		uint32_t cp = utf8_decode (txt, len, start, &clen);
-		int cw = utf8_char_display_width (cp);
-		col += cw > 0 ? cw : 0;
-		start += clen > 0 ? clen : 1;
-	}
-	tui_put (r.y, r.x, r.w, txt + start, focused ? FACE_DEFAULT : FACE_TUI_PANEL, 0);
-	if (focused) {
-		m->cursor_y = r.y;
-		m->cursor_x = r.x + MIN (MAX (cur_col - col, 0), MAX (r.w - 1, 0));
-		m->cursor_on = true;
-	}
-}
-
-static void
-paint_title_cb (TuiRect r, void *data)
-{
-	TodoModal *m = data;
-	paint_single_input (r, m, MF_TITLE, &m->title, m->title_pos, "Issue title (required)...");
-}
-
-static void
-paint_date_cb (TuiRect r, void *data)
-{
-	TodoModal *m = data;
-	paint_single_input (r, m, MF_DATE, &m->date, m->date_pos, "YYYY-MM-DD, today, tomorrow, +Nd, or empty (backlog)");
-}
-
-static void
-paint_dir_cb (TuiRect r, void *data)
-{
-	TodoModal *m = data;
-	paint_single_input (r, m, MF_DIR, &m->dir, m->dir_pos, "Working directory for Amp / Droid...");
-}
-
-static void
-paint_ref_cb (TuiRect r, void *data)
-{
-	TodoModal *m = data;
-	paint_single_input (r, m, MF_REF, &m->ref, m->ref_pos,
-			    m->is_edit ? "Add fix/ref (file[:line], URL, or note)..."
-				       : "Optional fix/ref (file[:line], URL, or note)...");
-}
-
-static void
 paint_body_cb (TuiRect r, void *data)
 {
 	TodoModal *m = data;
 	bool focused = (m->focus == MF_BODY);
+	m->body_width = r.w;
 	tui_clear (r, FACE_TUI_PANEL);
 	const char *txt = m->body.s != NULL ? m->body.s : "";
 	size_t len = m->body.len;
@@ -2462,7 +2102,7 @@ paint_body_cb (TuiRect r, void *data)
 	AmpMsgLine *lines = NULL;
 	size_t cur_line = 0;
 	int cur_col = 0;
-	size_t nlines = amp_wrap_message (txt, len, m->body_pos, MAX (r.w, 8), &lines, &cur_line, &cur_col);
+	size_t nlines = amp_wrap_message (txt, len, m->body_pos, m->body_width, &lines, &cur_line, &cur_col);
 	if (cur_line < m->body_top)
 		m->body_top = cur_line;
 	if (cur_line >= m->body_top + (size_t) MAX (r.h, 1))
@@ -2476,58 +2116,18 @@ paint_body_cb (TuiRect r, void *data)
 	if (focused) {
 		int ry = (int) (cur_line - m->body_top);
 		if (ry >= 0 && ry < r.h) {
-			m->cursor_y = r.y + ry;
-			m->cursor_x = r.x + MIN (cur_col, MAX (r.w - 1, 0));
-			m->cursor_on = true;
+			m->modal.cursor_y = r.y + ry;
+			m->modal.cursor_x = r.x + MIN (cur_col, MAX (r.w - 1, 0));
+			m->modal.cursor_on = true;
 		}
 	}
 	free (lines);
-}
-
-static TuiNode *
-make_field_row (TodoModal *m, const char *label, enum ModalField f, int h, TuiPaint paint)
-{
-	TuiRegionSpec spec;
-	memset (&spec, 0, sizeof spec);
-	spec.key = MODAL_KEY (MP_FIELD, (int) f);
-	spec.handler = modal_on_field;
-	spec.data = m;
-	spec.a = (long) f;
-	spec.cursor = TUI_CURSOR_POINTER;
-
-	const char *lface = (m->focus == f) ? FACE_TUI_KEY : FACE_TUI_MUTED;
-	TuiNode *lbl = tui_sized (10, 1, tui_text (label, lface));
-	TuiNode *box = tui_expanded (1, tui_clickable (&spec, tui_custom (-1, h, paint, m)));
-	return tui_gap (tui_row (lbl, box, NULL), 1);
 }
 
 static void
 modal_draw (void *data)
 {
 	TodoModal *m = data;
-	m->cursor_on = false;
-
-	int sw = (int) term_width ();
-	int sh = (int) term_height ();
-	TuiRect full = { 0, 0, sw, sh };
-	tui_dim (full);
-	TuiRegionSpec back;
-	memset (&back, 0, sizeof back);
-	back.key = MODAL_KEY (MP_BACKDROP, 0);
-	back.handler = modal_on_backdrop;
-	back.data = m;
-	back.opaque = true;
-	tui_region (full, &back);
-
-	int pw = MIN (MAX (sw - 8, 52), 86);
-	int body_h = MIN (MAX (sh - 18, 4), 10);
-	int ph = body_h + 13 + (m->notice != NULL ? 1 : 0);
-	if (ph > sh - 2) {
-		ph = MAX (sh - 2, 14);
-		body_h = MAX (ph - 13, 2);
-	}
-	TuiRect area = { MAX ((sw - pw) / 2, 0), MAX ((sh - ph) / 2, 0), pw, ph };
-
 	/* Status chips row */
 	TuiNode *chips = tui_gap (tui_row (NULL), 1);
 	const char *snames[TODO_STATUS_COUNT] = { "open", "wip", "blocked", "postponed", "done" };
@@ -2545,21 +2145,19 @@ modal_draw (void *data)
 		tui_add (chips, tui_clickable (&cs, tui_text (lbl, fc)));
 		free (lbl);
 	}
-	TuiNode *status_row = tui_gap (
-		tui_row (tui_sized (10, 1, tui_text ("Status", m->focus == MF_STATUS ? FACE_TUI_KEY : FACE_TUI_MUTED)),
-			 chips, NULL),
-		1);
-
-	TuiNode *col = tui_gap (
-		tui_column (
-			make_field_row (m, "Title", MF_TITLE, 1, paint_title_cb),
-			status_row,
-			make_field_row (m, "Date", MF_DATE, 1, paint_date_cb),
-			make_field_row (m, "Directory", MF_DIR, 1, paint_dir_cb),
-			make_field_row (m, "Body", MF_BODY, body_h, paint_body_cb),
-			make_field_row (m, "Fix / Ref", MF_REF, 1, paint_ref_cb),
-			NULL),
-		1);
+	const TuiForm form = { &m->modal, m->focus, 10, MODAL_KEY (MP_FIELD, 0), modal_on_field, m };
+	int height = (int) term_height ();
+	int gap = height >= 18 ? 1 : 0;
+	TuiNode *col = tui_gap (tui_column (
+		tui_form_input (&form, MF_TITLE, "Title", &m->title, m->title_pos, "Issue title (required)...", false),
+		tui_form_row (&form, MF_STATUS, "Status", chips),
+		tui_form_input (&form, MF_DATE, "Date", &m->date, m->date_pos,
+				"YYYY-MM-DD, today, tomorrow, +Nd, or empty (backlog)", false),
+		tui_form_input (&form, MF_DIR, "Directory", &m->dir, m->dir_pos, "Working directory for Amp / Droid...", false),
+		tui_expanded (1, tui_form_row (&form, MF_BODY, "Body", tui_custom (-1, -1, paint_body_cb, m))),
+		tui_form_input (&form, MF_REF, "Fix / Ref", &m->ref, m->ref_pos,
+				m->is_edit ? "Add fix/ref (file[:line], URL, or note)..."
+				: "Optional fix/ref (file[:line], URL, or note)...", false), NULL), gap);
 	if (m->notice != NULL)
 		tui_add (col, tui_text (m->notice, FACE_ERROR));
 
@@ -2572,33 +2170,11 @@ modal_draw (void *data)
 		{ "C-g", "Cancel", KBD_CANCEL },
 	};
 	char *title = m->is_edit ? xasprintf ("Edit TODO #%ld", m->edit_id) : xstrdup ("New TODO");
-	TuiPanel panel = {
-		.border = TUI_BORDER_ROUNDED,
-		.face = FACE_TUI_PANEL,
-		.border_face = FACE_TUI_BORDER,
-		.title = title,
-		.badge = speech_active () ? "VOICE" : NULL,
-		.hints = hints,
-		.nhints = sizeof hints / sizeof hints[0],
-		.pad_x = 1,
-		.pad_y = 0,
-	};
-	TuiRegionSpec pspec;
-	memset (&pspec, 0, sizeof pspec);
-	pspec.key = MODAL_KEY (MP_PANEL, 0);
-	pspec.opaque = true;
-
-	tui_render (tui_clickable (&pspec, tui_panel (&panel, col)), area);
+	TuiPanel panel = { .title = title, .badge = speech_active () ? "VOICE" : NULL,
+		.hints = hints, .nhints = sizeof hints / sizeof hints[0] };
+	int rows = MIN (MAX (height - 18, 4), 10) + 13 + (m->notice != NULL);
+	tui_modal_render (&m->modal, MODAL_KEY (MP_BACKDROP, 0), 52, 86, rows, panel, col);
 	free (title);
-}
-
-static bool
-is_speech_chord (Keystroke k1, Keystroke k2, size_t n)
-{
-	Keystroke v[2] = { k1, k2 };
-	KeyVec kv = { v, n, n };
-	LispFunc *f = get_function_by_keys (&kv);
-	return f != NULL && f == lisp_func_find ("speech-input");
 }
 
 static bool
@@ -2664,33 +2240,9 @@ todo_open_modal (TodoItem *edit_item, const char *default_dir, const char *defau
 	char norm_date[12] = "";
 	enum ModalAction action = MA_CANCEL;
 	for (;;) {
-		term_redisplay ();
-		if (m.cursor_on) {
-			term_move ((size_t) m.cursor_y, (size_t) m.cursor_x);
-			term_set_cursor_visible (true);
-		}
-		term_refresh ();
-
-		Keystroke k = getkeystroke (speech_active () ? 80 : GETKEY_DEFAULT);
-		if (k == KBD_NOKEY) {
-			if (term_input_eof ())
-				break;
-			continue;
-		}
-
-		if (KBD_IS_MOUSE (k)) {
-			tui_dispatch_mouse (k);
-			const char *mcmd = take_mouse_command ();
-			if (mcmd != NULL && str_eq (mcmd, "speech-input")) {
-				speech_after_command ();
-				funcall ("speech-input");
-			}
-			if (m.backdrop_clicked) {
-				action = MA_CANCEL;
-				break;
-			}
-			continue;
-		}
+		Keystroke k = tui_modal_key (&m.modal, true);
+		if (k == KBD_NOKEY)
+			break;
 
 		free (m.notice);
 		m.notice = NULL;
@@ -2701,42 +2253,21 @@ todo_open_modal (TodoItem *edit_item, const char *default_dir, const char *defau
 			action = MA_CANCEL;
 			break;
 		}
-		if (k == KEY_SPEECH || is_speech_chord (k, 0, 1)) {
+		if (k == KEY_SPEECH || speech_key (k, KBD_NOKEY) ||
+		    (k == (KBD_CTRL | 'x') && speech_key (k, getkeystroke (GETKEY_DEFAULT)))) {
 			speech_after_command ();
 			funcall ("speech-input");
 			continue;
 		}
-		if (k == (KBD_CTRL | 'x')) {
-			Keystroke k2 = getkeystroke (GETKEY_DEFAULT);
-			if (is_speech_chord (k, k2, 2)) {
-				speech_after_command ();
-				funcall ("speech-input");
-				continue;
-			}
-			continue;
-		}
 		if (k == (KBD_CTRL | 'c')) {
-			Keystroke k2 = getkeystroke (GETKEY_DEFAULT);
-			if (k2 == (KBD_CTRL | 'c')) {
-				if (!modal_validate (&m, norm_date))
-					continue;
-				action = MA_SAVE;
-				break;
+			switch (getkeystroke (GETKEY_DEFAULT)) {
+			case KBD_CTRL | 'c': k = KEY_SAVE; break;
+			case 'a': k = KEY_SEND_AMP; break;
+			case 'd': k = KEY_SEND_DR; break;
+			default: continue;
 			}
-			if (k2 == 'a') {
-				if (!modal_validate (&m, norm_date))
-					continue;
-				action = MA_SAVE_AMP;
-				break;
-			}
-			if (k2 == 'd') {
-				if (!modal_validate (&m, norm_date))
-					continue;
-				action = MA_SAVE_DR;
-				break;
-			}
-			continue;
-		}
+		} else if (k == KBD_RET && m.focus == MF_REF)
+			k = KEY_SAVE;
 		if (k == KEY_SAVE || k == KEY_SEND_AMP || k == KEY_SEND_DR) {
 			if (!modal_validate (&m, norm_date))
 				continue;
@@ -2784,79 +2315,15 @@ todo_open_modal (TodoItem *edit_item, const char *default_dir, const char *defau
 		if (k == KBD_RET) {
 			if (m.focus == MF_BODY)
 				sb_splice (sb, pos, *pos, *pos, "\n", 1);
-			else if (m.focus == MF_REF) {
-				if (modal_validate (&m, norm_date)) {
-					action = MA_SAVE;
-					break;
-				}
-			} else
+			else
 				m.focus = (enum ModalField) ((m.focus + 1) % MF_COUNT);
-			continue;
-		}
-		if (k == KBD_BS || k == (KBD_CTRL | 'h')) {
-			if (*pos > 0 && sb->s != NULL) {
-				size_t prev = utf8_prev_char (sb->s, sb->len, *pos);
-				sb_splice (sb, pos, prev, *pos, "", 0);
-			}
-			continue;
-		}
-		if (k == KBD_DEL || k == (KBD_CTRL | 'd')) {
-			if (*pos < sb->len && sb->s != NULL) {
-				size_t next = utf8_next_char (sb->s, sb->len, *pos);
-				sb_splice (sb, pos, *pos, next, "", 0);
-			}
-			continue;
-		}
-		if (k == KBD_LEFT || k == (KBD_CTRL | 'b')) {
-			if (*pos > 0 && sb->s != NULL)
-				*pos = utf8_prev_char (sb->s, sb->len, *pos);
-			continue;
-		}
-		if (k == KBD_RIGHT || k == (KBD_CTRL | 'f')) {
-			if (*pos < sb->len && sb->s != NULL)
-				*pos = utf8_next_char (sb->s, sb->len, *pos);
-			continue;
-		}
-		if (k == KBD_HOME || k == (KBD_CTRL | 'a')) {
-			if (m.focus == MF_BODY && sb->s != NULL) {
-				size_t p = *pos;
-				while (p > 0 && sb->s[p - 1] != '\n')
-					p--;
-				*pos = p;
-			} else
-				*pos = 0;
-			continue;
-		}
-		if (k == KBD_END || k == (KBD_CTRL | 'e')) {
-			if (m.focus == MF_BODY && sb->s != NULL) {
-				size_t p = *pos;
-				while (p < sb->len && sb->s[p] != '\n')
-					p++;
-				*pos = p;
-			} else
-				*pos = sb->len;
-			continue;
-		}
-		if (k == (KBD_CTRL | 'k')) {
-			if (sb->s != NULL && *pos < sb->len) {
-				size_t end = *pos;
-				while (end < sb->len && sb->s[end] != '\n')
-					end++;
-				if (end == *pos && end < sb->len)
-					end++;
-				sb_splice (sb, pos, *pos, end, "", 0);
-			}
-			continue;
-		}
-		if (k == (KBD_CTRL | 'u')) {
-			sb_splice (sb, pos, 0, *pos, "", 0);
 			continue;
 		}
 		if ((k == KBD_UP || k == KBD_DOWN) && m.focus == MF_BODY && sb->s != NULL) {
 			AmpMsgLine *lines = NULL;
 			size_t cur_line = 0;
 			int cur_col = 0;
-			size_t nl = amp_wrap_message (sb->s, sb->len, *pos, 60, &lines, &cur_line, &cur_col);
+			size_t nl = amp_wrap_message (sb->s, sb->len, *pos, m.body_width, &lines, &cur_line, &cur_col);
 			if (k == KBD_UP && cur_line > 0)
 				*pos = amp_line_offset (sb->s, sb->len, lines, nl, cur_line - 1, cur_col);
 			else if (k == KBD_DOWN && cur_line + 1 < nl)
@@ -2864,16 +2331,12 @@ todo_open_modal (TodoItem *edit_item, const char *default_dir, const char *defau
 			free (lines);
 			continue;
 		}
-		if (k < 0x100 && (k >= 0x20 || k >= 0x80)) {
-			char buf[4];
-			size_t out_len = 0;
-			if (utf8_pending_feed (&utf8, (unsigned char) k, buf, &out_len) && out_len > 0)
-				sb_splice (sb, pos, *pos, *pos, buf, out_len);
-		}
+		tui_edit_field (sb, pos, &utf8, k, m.focus == MF_BODY);
 	}
 
 	speech_set_target (NULL, NULL);
 	tui_overlay_pop (modal_draw, &m);
+	tui_forget (&m);
 	free (m.notice);
 
 	long saved_id = 0;
@@ -2981,19 +2444,24 @@ F_todo_new (long uniarg, Args *args)
 	return todo_open_modal (NULL, dir, day);
 }
 
+static TodoItem *
+require_todo (const Todo *tv)
+{
+	if (tv == NULL)
+		return NULL;
+	TodoItem *it = store_find (current_todo_id (tv));
+	if (it == NULL)
+		minibuf_error ("No TODO on this line");
+	return it;
+}
+
 static bool
 F_todo_edit (long uniarg, Args *args)
 {
 	(void) uniarg;
 	(void) args;
-	if (cur_bp->todo == NULL)
-		return false;
-	TodoItem *it = store_find (current_todo_id (cur_bp->todo));
-	if (it == NULL) {
-		minibuf_error ("No TODO on this line");
-		return false;
-	}
-	return todo_open_modal (it, it->dir, it->date);
+	TodoItem *it = require_todo (cur_bp->todo);
+	return it != NULL && todo_open_modal (it, it->dir, it->date);
 }
 
 static bool
@@ -3018,21 +2486,21 @@ F_todo_activate (long uniarg, Args *args)
 	(void) uniarg;
 	(void) args;
 	Todo *tv = cur_bp->todo;
-	if (tv == NULL || tv->nlines == 0)
+	if (tv == NULL || tv->rows.n == 0)
 		return false;
-	size_t idx = line_index_at (tv, buffer_pt (cur_bp));
+	size_t idx = offset_index_at (&tv->rows, buffer_pt (cur_bp));
 	const TodoLine *ln = &tv->lines[idx];
 	if (ln->kind == TL_DAYNAV || ln->kind == TL_FILTER)
 		return todo_follow_link (buffer_pt (cur_bp));
 	if (ln->kind == TL_SECTION)
-		return todo_follow_link (tv->starts[idx] + ln->link_start);
+		return todo_follow_link (tv->rows.starts[idx] + ln->link_start);
 	if (ln->kind == TL_ISSUE) {
 		set_expanded (tv, ln->todo_id, !is_expanded (tv, ln->todo_id));
 		todo_render (tv, true);
 		return true;
 	}
 	if (ln->kind == TL_DIR || ln->kind == TL_REF || ln->kind == TL_SESSION)
-		return todo_follow_link (tv->starts[idx] + ln->link_start);
+		return todo_follow_link (tv->rows.starts[idx] + ln->link_start);
 	return false;
 }
 
@@ -3072,13 +2540,9 @@ F_todo_toggle_blocked (long uniarg, Args *args)
 	(void) uniarg;
 	(void) args;
 	Todo *tv = cur_bp->todo;
-	if (tv == NULL)
+	TodoItem *it = require_todo (tv);
+	if (it == NULL)
 		return false;
-	TodoItem *it = store_find (current_todo_id (tv));
-	if (it == NULL) {
-		minibuf_error ("No TODO on this line");
-		return false;
-	}
 	it->status = (it->status == TODO_BLOCKED) ? TODO_OPEN : TODO_BLOCKED;
 	it->updated = (long) time (NULL);
 	store_save ();
@@ -3093,13 +2557,9 @@ F_todo_toggle_postponed (long uniarg, Args *args)
 	(void) uniarg;
 	(void) args;
 	Todo *tv = cur_bp->todo;
-	if (tv == NULL)
+	TodoItem *it = require_todo (tv);
+	if (it == NULL)
 		return false;
-	TodoItem *it = store_find (current_todo_id (tv));
-	if (it == NULL) {
-		minibuf_error ("No TODO on this line");
-		return false;
-	}
 	bool postponing = (it->status != TODO_POSTPONED);
 	it->status = postponing ? TODO_POSTPONED : TODO_OPEN;
 	it->updated = (long) time (NULL);
@@ -3118,13 +2578,9 @@ F_todo_add_ref (long uniarg, Args *args)
 	(void) uniarg;
 	(void) args;
 	Todo *tv = cur_bp->todo;
-	if (tv == NULL)
+	TodoItem *it = require_todo (tv);
+	if (it == NULL)
 		return false;
-	TodoItem *it = store_find (current_todo_id (tv));
-	if (it == NULL) {
-		minibuf_error ("No TODO on this line");
-		return false;
-	}
 	char *val = minibuf_read ("Add Fix/Ref to #%ld (file[:line], URL, or note): ", "", it->id);
 	if (val == NULL)
 		return funcall ("keyboard-quit");
@@ -3148,15 +2604,8 @@ F_todo_send_amp (long uniarg, Args *args)
 {
 	(void) uniarg;
 	(void) args;
-	Todo *tv = cur_bp->todo;
-	if (tv == NULL)
-		return false;
-	long id = current_todo_id (tv);
-	if (id <= 0) {
-		minibuf_error ("No TODO on this line");
-		return false;
-	}
-	return todo_dispatch_amp (id, false);
+	TodoItem *it = require_todo (cur_bp->todo);
+	return it != NULL && todo_dispatch_amp (it->id, false);
 }
 
 static bool
@@ -3164,15 +2613,8 @@ F_todo_send_amp_orb (long uniarg, Args *args)
 {
 	(void) uniarg;
 	(void) args;
-	Todo *tv = cur_bp->todo;
-	if (tv == NULL)
-		return false;
-	long id = current_todo_id (tv);
-	if (id <= 0) {
-		minibuf_error ("No TODO on this line");
-		return false;
-	}
-	return todo_dispatch_amp (id, true);
+	TodoItem *it = require_todo (cur_bp->todo);
+	return it != NULL && todo_dispatch_amp (it->id, true);
 }
 
 static bool
@@ -3180,15 +2622,8 @@ F_todo_send_dr (long uniarg, Args *args)
 {
 	(void) uniarg;
 	(void) args;
-	Todo *tv = cur_bp->todo;
-	if (tv == NULL)
-		return false;
-	long id = current_todo_id (tv);
-	if (id <= 0) {
-		minibuf_error ("No TODO on this line");
-		return false;
-	}
-	return todo_dispatch_dr (id);
+	TodoItem *it = require_todo (cur_bp->todo);
+	return it != NULL && todo_dispatch_dr (it->id);
 }
 
 static bool
@@ -3197,9 +2632,9 @@ F_todo_resume_session (long uniarg, Args *args)
 	(void) uniarg;
 	(void) args;
 	Todo *tv = cur_bp->todo;
-	if (tv == NULL)
+	if (tv == NULL || tv->rows.n == 0)
 		return false;
-	size_t idx = line_index_at (tv, buffer_pt (cur_bp));
+	size_t idx = offset_index_at (&tv->rows, buffer_pt (cur_bp));
 	TodoItem *it = store_find (tv->lines[idx].todo_id);
 	if (it == NULL) {
 		minibuf_error ("No TODO on this line");
@@ -3254,13 +2689,9 @@ F_todo_link_session (long uniarg, Args *args)
 	(void) uniarg;
 	(void) args;
 	Todo *tv = cur_bp->todo;
-	if (tv == NULL)
+	TodoItem *it = require_todo (tv);
+	if (it == NULL)
 		return false;
-	TodoItem *it = store_find (current_todo_id (tv));
-	if (it == NULL) {
-		minibuf_error ("No TODO on this line");
-		return false;
-	}
 	char *raw = minibuf_read ("Link session ID to #%ld (T-... for Amp, UUID for Droid): ", "", it->id);
 	if (raw == NULL)
 		return funcall ("keyboard-quit");
@@ -3303,14 +2734,14 @@ static bool
 F_todo_move (long dir)
 {
 	Todo *tv = cur_bp->todo;
-	if (tv == NULL || tv->nlines == 0)
+	if (tv == NULL || tv->rows.n == 0)
 		return false;
-	size_t idx = line_index_at (tv, buffer_pt (cur_bp));
+	size_t idx = offset_index_at (&tv->rows, buffer_pt (cur_bp));
 	long i = (long) idx + dir;
-	while (i >= 0 && (size_t) i < tv->nlines) {
+	while (i >= 0 && (size_t) i < tv->rows.n) {
 		enum TodoLineKind k = tv->lines[i].kind;
 		if (k == TL_ISSUE || k == TL_DIR || k == TL_REF || k == TL_SESSION) {
-			buffer_goto_offset (cur_bp, tv->starts[i]);
+			buffer_goto_offset (cur_bp, tv->rows.starts[i]);
 			thisflag |= FLAG_NEED_RESYNC;
 			return true;
 		}
@@ -3412,13 +2843,9 @@ F_todo_schedule (long uniarg, Args *args)
 	(void) uniarg;
 	(void) args;
 	Todo *tv = cur_bp->todo;
-	if (tv == NULL)
+	TodoItem *it = require_todo (tv);
+	if (it == NULL)
 		return false;
-	TodoItem *it = store_find (current_todo_id (tv));
-	if (it == NULL) {
-		minibuf_error ("No TODO on this line");
-		return false;
-	}
 	char *raw = minibuf_read ("Schedule #%ld (YYYY-MM-DD, today, tomorrow, +Nd, or none): ",
 				  it->date != NULL ? it->date : "", it->id);
 	if (raw == NULL)
@@ -3494,19 +2921,17 @@ F_todo_move_today (long uniarg, Args *args)
 		return false;
 	if (lastflag & FLAG_SET_UNIARG)
 		return pull_overdue_to_today (tv, NULL);
-	if (tv->nlines > 0) {
-		size_t idx = line_index_at (tv, buffer_pt (cur_bp));
+	if (tv->rows.n > 0) {
+		size_t idx = offset_index_at (&tv->rows, buffer_pt (cur_bp));
 		const TodoLine *ln = &tv->lines[idx];
 		if (ln->kind == TL_SECTION && strcmp (ln->section_date, "overdue") == 0)
 			return pull_overdue_to_today (tv, NULL);
 		if (ln->kind == TL_SECTION && ln->is_overdue && ln->section_date[0] != '\0')
 			return pull_overdue_to_today (tv, ln->section_date);
 	}
-	TodoItem *it = store_find (current_todo_id (tv));
-	if (it == NULL) {
-		minibuf_error ("No TODO on this line");
+	TodoItem *it = require_todo (tv);
+	if (it == NULL)
 		return false;
-	}
 	char today[12];
 	date_today (today);
 	bool was_postponed = (it->status == TODO_POSTPONED);
@@ -3527,13 +2952,9 @@ F_todo_move_earlier (long uniarg, Args *args)
 {
 	(void) args;
 	Todo *tv = cur_bp->todo;
-	if (tv == NULL)
+	TodoItem *it = require_todo (tv);
+	if (it == NULL)
 		return false;
-	TodoItem *it = store_find (current_todo_id (tv));
-	if (it == NULL) {
-		minibuf_error ("No TODO on this line");
-		return false;
-	}
 	long step = uniarg > 0 ? uniarg : 1;
 	char today[12], prev[12];
 	date_today (today);
@@ -3553,13 +2974,9 @@ F_todo_postpone (long uniarg, Args *args)
 {
 	(void) args;
 	Todo *tv = cur_bp->todo;
-	if (tv == NULL)
+	TodoItem *it = require_todo (tv);
+	if (it == NULL)
 		return false;
-	TodoItem *it = store_find (current_todo_id (tv));
-	if (it == NULL) {
-		minibuf_error ("No TODO on this line");
-		return false;
-	}
 	long step = uniarg > 0 ? uniarg : 1;
 	char today[12], next[12];
 	date_today (today);
@@ -3600,9 +3017,9 @@ F_todo_copy (long uniarg, Args *args)
 	(void) uniarg;
 	(void) args;
 	Todo *tv = cur_bp->todo;
-	if (tv == NULL || tv->nlines == 0)
+	if (tv == NULL || tv->rows.n == 0)
 		return false;
-	size_t idx = line_index_at (tv, buffer_pt (cur_bp));
+	size_t idx = offset_index_at (&tv->rows, buffer_pt (cur_bp));
 	const TodoLine *ln = &tv->lines[idx];
 	TodoItem *it = store_find (ln->todo_id);
 	if (it == NULL)

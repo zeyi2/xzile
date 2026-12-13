@@ -162,4 +162,40 @@ d9=$(HOME="$home" python3 "$cli" show 9 --json | python3 -c "import sys,json; pr
 [ "$d8" = "$today" ] || { echo "expected #8 pulled to $today, got: $d8"; exit 1; }
 [ "$d9" = "$today" ] || { echo "expected #9 pulled to $today, got: $d9"; exit 1; }
 
+# Cancel a draft, then retry C-c C-c after validation rejects an empty title.
+cat > "$work/retry.el" <<'EOF'
+(execute-kbd-macro "\C-xtcDiscard\C-gc\C-c\C-cRetry\C-c\C-c\C-x\C-c")
+EOF
+HOME="$home" "$XZILE" -q --load "$work/retry.el" </dev/null >/dev/null || exit 1
+HOME="$home" python3 "$cli" show 10 --json | python3 -c '
+import json, sys
+assert json.load(sys.stdin)["title"] == "Retry"
+' || exit 1
+
+# At 80 columns the panel leaves 57 for Body. Up must follow the painted wrap.
+cat > "$work/wrap.el" <<'EOF'
+(execute-kbd-macro "\C-xtcWrap\t\t\t\t0123456789012345678901234567890123456789012345678901234567890123456789\UPZ\M-\r\C-x\C-c")
+EOF
+HOME="$home" COLUMNS=80 LINES=24 "$XZILE" -q --load "$work/wrap.el" </dev/null >/dev/null || exit 1
+HOME="$home" python3 "$cli" show 11 --json | python3 -c '
+import json, sys
+body = "0123456789" * 7
+assert json.load(sys.stdin)["body"] == body[:13] + "Z" + body[13:]
+' || exit 1
+
+# Unsorted dates must yield one section per day: #1, #3, then #2.
+home="$work/timeline"
+mkdir -p "$home"
+for day in +2 tomorrow +2; do
+    HOME="$home" python3 "$cli" add "Task $day" --date "$day" >/dev/null || exit 1
+done
+cat > "$work/timeline.el" <<'EOF'
+(execute-kbd-macro "\C-xtvnnx\C-x\C-c")
+EOF
+HOME="$home" "$XZILE" -q --load "$work/timeline.el" </dev/null >/dev/null || exit 1
+HOME="$home" python3 "$cli" show 2 --json | python3 -c '
+import json, sys
+assert json.load(sys.stdin)["status"] == "in_progress"
+' || exit 1
+
 exit 0
