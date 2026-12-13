@@ -17,4 +17,20 @@ make        # terminal editor
 make gui    # (buggy) SDL2 graphical frontend
 ```
 
+## Checking changes
+
+Run `make check-fast` for core edits, `make check` for all terminal suites,
+and `make check-gui` for the SDL frontend. To run one integration test after
+building, use `sh tests/run-tests.sh tests/todo.test`.
+
+Run `uv run scripts/hotspots.py HEAD` from the repository root to compare
+HEAD with local changes, including new source files. Omit HEAD for just the
+working tree. The script counts physical lines, sums Lizard's cyclomatic
+complexity for C, Objective-C and Python functions, and ranks repeated runs
+of eight lines after trimming indentation and skipping blank lines, C block
+comments starting on their own line, `//` lines and includes. Overlapping
+runs count separately, so `repeats` is a search hint, not lines saved.
+Tests contribute only file and line counts. Expected outputs and fixtures
+are excluded. The editor build does not need uv or Lizard.
+
 Licensed under the GNU GPL (forked from GNU Zile).
