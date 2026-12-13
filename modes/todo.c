@@ -187,8 +187,6 @@ static Binding *todo_map = NULL;
 static AmpJob *amp_jobs = NULL;
 static DrWatch *dr_watches = NULL;
 
-static VarEntry todo_truncate = { (char *) "truncate-lines", (char *) "nil", (char *) "t", true, (char *) "" };
-
 static void todo_render (Todo *tv, bool keep_id);
 static bool todo_dispatch_amp (long todo_id, bool orb);
 static bool todo_dispatch_dr (long todo_id);
@@ -2947,17 +2945,9 @@ ensure_todo_buffer (void)
 	}
 
 	Buffer *bp = create_auto_buffer (TODO_BUF_NAME);
-	bp->readonly = true;
-	bp->nosave = true;
-	bp->noundo = true;
 	bp->temporary = false;
-	bp->keymap = todo_map;
-	free (bp->mode_label);
-	bp->mode_label = xstrdup ("TODO");
-	if (bp->vars == NULL)
-		bp->vars = map_new ();
-	map_set (bp->vars, "truncate-lines", &todo_truncate);
-	buffer_set_highlighter (bp, &todo_hl_mode);
+	buffer_init_listing (bp, todo_map, &todo_hl_mode);
+	buffer_set_local_bool (bp, "truncate-lines", true);
 
 	Todo *tv = xzalloc (sizeof *tv);
 	tv->bp = bp;

@@ -569,8 +569,12 @@ link_at (size_t y, size_t x, ScreenLink *link)
 	link->y = y;
 	link->x0 = leaf->x + x0;
 	link->x1 = leaf->x + MAX (x1, x0 + 1);
-	link->hint = link_hint (wp, target, kind);
-	free (target);
+	if (kind == LINK_ACTION)
+		link->hint = target;
+	else {
+		link->hint = link_hint (wp, target, kind);
+		free (target);
+	}
 	return true;
 }
 

@@ -251,12 +251,9 @@ fill_listing (Buffer *bp)
 {
 	size_t line = buffer_offset_to_line (bp, buffer_pt (bp));
 	char *text = make_listing (bp->archive, &bp->archive->name_col);
-	bp->readonly = false;
-	buffer_goto_offset (bp, 0);
-	buffer_replace_estr (bp, buffer_length (bp), ev_cstr (text));
-	free (text);
 	bp->readonly = true;
-	bp->modified = false;
+	buffer_replace_listing (bp, ev_cstr (text));
+	free (text);
 
 	buffer_goto_offset (bp, 0);
 	if (bp->archive->list.n > 0) {
@@ -351,10 +348,7 @@ archive_visit (const char *filename)
 	bp->archive->path = xstrdup (filename);
 	bp->archive->type = type;
 	bp->archive->list = l;
-	bp->nosave = true;
-	bp->noundo = true;
-	bp->keymap = archive_map;
-	buffer_set_highlighter (bp, &archive_mode);
+	buffer_init_listing (bp, archive_map, &archive_mode);
 	fill_listing (bp);
 	recentf_add (filename);
 	return bp;

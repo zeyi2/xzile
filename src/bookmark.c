@@ -631,17 +631,7 @@ row_flag (Buffer *bp, size_t i)
 static void
 set_row_flag (Buffer *bp, size_t i, char c)
 {
-	size_t lo = line_offset (bp, LIST_HEADER_LINES + i);
-	if (lo == NOPOS || row_flag (bp, i) == c)
-		return;
-	size_t pt = buffer_pt (bp);
-	bool readonly = bp->readonly;
-	bp->readonly = false;
-	buffer_goto_offset (bp, lo);
-	buffer_replace_estr (bp, 1, ev_of (&c, 1, eol_lf));
-	buffer_goto_offset (bp, pt);
-	bp->readonly = readonly;
-	bp->modified = false;
+	buffer_set_row_mark (bp, line_offset (bp, LIST_HEADER_LINES + i), c);
 }
 
 static void
@@ -722,18 +712,12 @@ list_fill (Buffer *bp)
 		sb_addf (&sb, " %s\n", r->line);
 	}
 
-	bool readonly = bp->readonly;
-	bp->readonly = false;
-	buffer_goto_offset (bp, 0);
-	buffer_replace_estr (bp, buffer_length (bp), ev_cstr (sb.s));
+	buffer_replace_listing (bp, ev_of (sb.s, sb.len, eol_lf));
 	sb_free (&sb);
 	for (size_t i = 0; i < nrows; i++)
 		if (sv_contains (&flagged, rows[i].name))
 			set_row_flag (bp, i, 'D');
 	sv_clear (&flagged);
-	bp->readonly = readonly;
-	bp->modified = false;
-
 	long found = -1;
 	for (size_t i = 0; at_name != NULL && i < nrows && found < 0; i++)
 		if (strcmp (rows[i].name, at_name) == 0)
@@ -1061,11 +1045,7 @@ F_bookmark_bmenu_list (long uniarg, Args *args)
 		bp = buffer_new (NULL);
 		bp->name = xstrdup (LIST_NAME);
 		bp->needname = true;
-		bp->nosave = true;
-		bp->noundo = true;
-		bp->readonly = true;
-		bp->keymap = bmenu_map;
-		buffer_set_highlighter (bp, &bmenu_mode);
+		buffer_init_listing (bp, bmenu_map, &bmenu_mode);
 	}
 	list_fill (bp);
 	buffer_switch_to (bp, true);

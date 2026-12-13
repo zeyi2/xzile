@@ -154,9 +154,21 @@ typedef struct {
 } StrVec;
 
 void sv_push (StrVec *sv, const char *s);
+/* Both operations require an ascending vector. sv_push does not sort. */
 bool sv_add_sorted (StrVec *sv, const char *s);
 bool sv_contains (const StrVec *sv, const char *s);
 void sv_clear (StrVec *sv);
+
+/* Sorted byte offsets for sparse checkpoints or generated rows. */
+typedef struct {
+	size_t *starts;
+	size_t n, cap;
+} OffsetIndex;
+
+size_t offset_index_at (const OffsetIndex *index, size_t offset);
+/* Reset n to reuse both arrays. Assign the returned rows before filling row n-1. */
+void *listing_add_line (OffsetIndex *index, StrBuf *sb, const char *text,
+			void *rows, size_t row_size);
 
 /* A string-keyed hash table of pointers. */
 typedef struct MapEntry MapEntry;
@@ -768,7 +780,7 @@ struct Buffer {
 	Marker *markers;	/* Markers list (updated whenever text is changed). */
 	Undo *last_undop;	/* Most recent undo delta (owns the list). */
 	Undo *next_undop;	/* Next undo delta to apply. */
-	Map *vars;		/* Buffer-local variables. */
+	Map *vars;		/* Mode overrides: variable name -> string literal. */
 	bool modified;		/* Modified flag. */
 	size_t changes;		/* How many times the text has changed. */
 	bool nosave;		/* The buffer need not be saved. */
@@ -815,8 +827,7 @@ struct Buffer {
 	size_t syntax_valid_upto;
 	size_t syntax_valid_offset;
 
-	size_t *line_checkpoints;
-	size_t line_checkpoints_n, line_checkpoints_cap;
+	OffsetIndex line_checkpoints;
 	size_t line_indexed_upto_line;
 	size_t line_indexed_upto_offset;
 
@@ -833,6 +844,9 @@ extern Buffer *cur_bp, *head_bp;
 
 Buffer *buffer_new (Estr *es);
 void buffer_init (Buffer *bp);
+void buffer_init_listing (Buffer *bp, Binding *keymap, const Mode *mode);
+void buffer_replace_listing (Buffer *bp, EstrView text);
+void buffer_set_row_mark (Buffer *bp, size_t offset, char mark);
 void buffer_set_highlighter (Buffer *bp, const Mode *mode);
 size_t buffer_pt (const Buffer *bp);
 EstrView buffer_pre_point (const Buffer *bp);
@@ -866,7 +880,6 @@ const char *buffer_get_filename_or_name (const Buffer *bp);
 const char *buffer_mode_name (const Buffer *bp);
 const CommentStyle *buffer_get_comment_style (const Buffer *bp);
 void buffer_set_names (Buffer *bp, const char *filename);
-const char *buffer_get_variable (Buffer *bp, const char *name);
 Buffer *buffer_find (const char *name);
 char *buffer_unique_name (const char *base);
 bool buffer_is_live (const Buffer *bp);
@@ -1004,11 +1017,34 @@ typedef struct {
 	size_t start, end;
 } LinkSpan;
 
+/* A listing row owns its links. Commands and hints are borrowed. */
+typedef struct {
+	LinkSpan span;
+	const char *face, *command, *hint;
+} ListingLink;
+
+typedef struct {
+	ListingLink *items;
+	size_t n, cap;
+} ListingLinks;
+
+typedef struct {
+	const char *label, *command, *hint;
+	long count;
+} ListingFilter;
+
+void listing_filters (ListingLinks *links, StrBuf *line, const ListingFilter *filters, size_t n, size_t active);
+void listing_add_link (ListingLinks *links, ListingLink link);
+void listing_button (ListingLinks *links, StrBuf *line, const char *label,
+		     const char *face, const char *command, const char *hint);
+const ListingLink *listing_link_at (const ListingLinks *links, size_t col);
+void listing_paint_links (const ListingLinks *links, const char **faces, size_t len);
+
 /* What a click on a link does: visit a file in another window (see
    window_for_link), list a directory in the same window, either, as a
    remote name turns out to be, show a terminal in another window, or
-   fold or unfold a group of lines. */
-enum LinkKind { LINK_FILE, LINK_DIR, LINK_FILE_OR_DIR, LINK_TERMINAL, LINK_FOLD };
+   fold or unfold a group of lines. LINK_ACTION supplies its own hint. */
+enum LinkKind { LINK_FILE, LINK_DIR, LINK_FILE_OR_DIR, LINK_TERMINAL, LINK_FOLD, LINK_ACTION };
 
 /* A link on the screen: row `y', columns [x0, x1). `hint' (to free)
    says, in lines, where it goes and what a click on it does. */
@@ -1274,17 +1310,10 @@ void macro_init (void);
  * Variables (variables.c).
  *--------------------------------------------------------------------------*/
 
-typedef struct {
-	char *name;		/* Variable name. */
-	char *defval;		/* Default value. */
-	char *val;		/* Current value, if any. */
-	bool local;		/* If true, becomes local when set. */
-	char *doc;		/* Documentation */
-} VarEntry;
-
 void init_variables (void);
 void set_variable (const char *name, const char *val);
-VarEntry *get_variable_entry (Buffer *bp, const char *name);
+void buffer_set_local_bool (Buffer *bp, const char *name, bool value);
+const char *buffer_get_variable (Buffer *bp, const char *name);
 const char *get_variable_doc (const char *name, const char **defval);
 const char *get_variable (const char *name);
 bool get_variable_bool (const char *name);
@@ -1828,6 +1857,7 @@ struct Mode {
 	size_t nkeywords;
 };
 
+void syntax_paint_span (const char **faces, size_t len, size_t start, size_t end, const char *face);
 const Mode *filetype_resolve_highlighter (const char *filename);
 void filetype_apply_to_buffer (Buffer *bp);
 

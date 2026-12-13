@@ -426,10 +426,7 @@ process_buffer (const Repo *repo)
 	free (name);
 	Buffer *bp = buffer_new (NULL);
 	bp->name = unique;
-	bp->nosave = true;
-	bp->noundo = true;
-	bp->readonly = true;
-	bp->keymap = status_map;
+	buffer_init_listing (bp, status_map, NULL);
 	bp->mode_label = xstrdup ("Magit Process");
 	bp->magit = xzalloc (sizeof (Magit));
 	bp->magit->kind = MAGIT_PROCESS;
@@ -1367,11 +1364,8 @@ redraw (Buffer *bp)
 		break;
 	}
 
-	bp->readonly = false;
-	buffer_goto_offset (bp, 0);
-	buffer_replace_estr (bp, buffer_length (bp), ev_of (r.text.s, r.text.len, eol_lf));
 	bp->readonly = true;
-	bp->modified = false;
+	buffer_replace_listing (bp, ev_of (r.text.s, r.text.len, eol_lf));
 	sb_free (&r.text);
 	restore_position (bp, &pos);
 	thisflag |= FLAG_NEED_RESYNC;
@@ -1818,11 +1812,7 @@ magit_buffer (const char *prefix, const Repo *repo, enum MagitKind kind, bool *c
 	free (name);
 	Buffer *bp = buffer_new (NULL);
 	bp->name = unique;
-	bp->nosave = true;
-	bp->noundo = true;
-	bp->readonly = true;
-	bp->keymap = status_map;
-	buffer_set_highlighter (bp, &magit_mode);
+	buffer_init_listing (bp, status_map, &magit_mode);
 	bp->magit = xzalloc (sizeof (Magit));
 	bp->magit->kind = kind;
 	set_repo (bp, repo, true);
@@ -3361,8 +3351,8 @@ magit_scan_line (const Mode *mode, Buffer *bp, size_t line_idx, size_t start_o,
 		face_names[i] = li != NULL ? li->face : NULL;
 	if (li != NULL)
 		for (uint8_t k = 0; k < li->nspans; k++)
-			for (size_t i = li->spans[k].start; i < (size_t) li->spans[k].start + li->spans[k].len && i < len; i++)
-				face_names[i] = li->spans[k].face;
+			syntax_paint_span (face_names, len, li->spans[k].start,
+					   li->spans[k].start + li->spans[k].len, li->spans[k].face);
 	return SYNTAX_STATE_NORMAL;
 }
 

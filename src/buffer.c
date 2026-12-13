@@ -35,30 +35,106 @@ Buffer *head_bp = NULL;
 #define MAX_GAP 4096
 
 
-/* Line index: the offset of every LINE_INDEX_STRIDE'th line. */
+static void
+offset_index_push (OffsetIndex *index, size_t offset)
+{
+	if (index->n == index->cap) {
+		index->cap = index->cap ? 2 * index->cap : 16;
+		index->starts = xrealloc (index->starts, index->cap * sizeof *index->starts);
+	}
+	index->starts[index->n++] = offset;
+}
 
+/* The last start at or before offset. EOF belongs to the last row. */
+size_t
+offset_index_at (const OffsetIndex *index, size_t offset)
+{
+	size_t lo = 0, hi = index->n;
+	while (lo + 1 < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+		if (index->starts[mid] <= offset)
+			lo = mid;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+void *
+listing_add_line (OffsetIndex *index, StrBuf *sb, const char *text, void *rows, size_t row_size)
+{
+	size_t cap = index->cap;
+	offset_index_push (index, sb->len);
+	if (cap != index->cap)
+		rows = xrealloc (rows, index->cap * row_size);
+	sb_add (sb, text);
+	sb_addc (sb, '\n');
+	return rows;
+}
+
+void
+listing_add_link (ListingLinks *links, ListingLink link)
+{
+	if (links->n == links->cap) {
+		links->cap = links->cap ? links->cap * 2 : 1;
+		links->items = xrealloc (links->items, links->cap * sizeof *links->items);
+	}
+	links->items[links->n++] = link;
+}
+
+void
+listing_filters (ListingLinks *links, StrBuf *line, const ListingFilter *filters, size_t n, size_t active)
+{
+	for (size_t i = 0; i < n; i++) {
+		sb_addc (line, ' ');
+		size_t start = line->len;
+		sb_addc (line, i == active ? '[' : ' ');
+		sb_add (line, filters[i].label);
+		if (filters[i].count > 0)
+			sb_addf (line, " %ld", filters[i].count);
+		sb_addc (line, i == active ? ']' : ' ');
+		listing_add_link (links, (ListingLink) { { start, line->len }, i == active ? FACE_TUI_KEY : FACE_LINK,
+							 filters[i].command, filters[i].hint });
+	}
+}
+
+void
+listing_button (ListingLinks *links, StrBuf *line, const char *label,
+		const char *face, const char *command, const char *hint)
+{
+	size_t start = line->len;
+	sb_add (line, label);
+	listing_add_link (links, (ListingLink) { { start, line->len }, face, command, hint });
+}
+
+const ListingLink *
+listing_link_at (const ListingLinks *links, size_t col)
+{
+	for (size_t i = 0; i < links->n; i++) {
+		const ListingLink *link = &links->items[i];
+		if (col >= link->span.start && col < link->span.end)
+			return link;
+	}
+	return NULL;
+}
+
+void
+listing_paint_links (const ListingLinks *links, const char **faces, size_t len)
+{
+	for (size_t i = 0; i < links->n; i++) {
+		const ListingLink *link = &links->items[i];
+		syntax_paint_span (faces, len, link->span.start, link->span.end, link->face);
+	}
+}
+
+/* Line index: the offset of every LINE_INDEX_STRIDE'th line. */
 static void
 reset_line_index (Buffer *bp)
 {
-	if (bp->line_checkpoints == NULL) {
-		bp->line_checkpoints_cap = 16;
-		bp->line_checkpoints = xmalloc (bp->line_checkpoints_cap * sizeof (size_t));
-	}
-	bp->line_checkpoints[0] = 0;
-	bp->line_checkpoints_n = 1;
+	bp->line_checkpoints.n = 0;
+	offset_index_push (&bp->line_checkpoints, 0);
 	bp->line_indexed_upto_line = 0;
 	bp->line_indexed_upto_offset = 0;
-}
-
-static void
-add_line_checkpoint (Buffer *bp, size_t o)
-{
-	if (bp->line_checkpoints_n == bp->line_checkpoints_cap) {
-		bp->line_checkpoints_cap *= 2;
-		bp->line_checkpoints = xrealloc (bp->line_checkpoints,
-						 bp->line_checkpoints_cap * sizeof (size_t));
-	}
-	bp->line_checkpoints[bp->line_checkpoints_n++] = o;
 }
 
 static void
@@ -73,22 +149,11 @@ ensure_line_index_to_offset (Buffer *bp, size_t offset)
 		o = next_o;
 		line++;
 		if ((line % LINE_INDEX_STRIDE) == 0)
-			add_line_checkpoint (bp, o);
+			offset_index_push (&bp->line_checkpoints, o);
 	}
 
 	bp->line_indexed_upto_offset = o;
 	bp->line_indexed_upto_line = line;
-}
-
-static size_t
-find_line_checkpoint_index (Buffer *bp, size_t offset)
-{
-	ensure_line_index_to_offset (bp, offset);
-
-	for (size_t i = bp->line_checkpoints_n - 1; i > 0; i--)
-		if (bp->line_checkpoints[i] <= offset)
-			return i;
-	return 0;
 }
 
 static void
@@ -98,19 +163,19 @@ invalidate_line_index_at (Buffer *bp, size_t offset)
 	size_t checkpoint_line = (line_idx / LINE_INDEX_STRIDE) * LINE_INDEX_STRIDE;
 	size_t checkpoint_idx = checkpoint_line / LINE_INDEX_STRIDE;
 
-	if (bp->line_checkpoints_n > checkpoint_idx + 1)
-		bp->line_checkpoints_n = checkpoint_idx + 1;
+	bp->line_checkpoints.n = MIN (bp->line_checkpoints.n, checkpoint_idx + 1);
 
 	bp->line_indexed_upto_line = checkpoint_line;
-	bp->line_indexed_upto_offset = bp->line_checkpoints[checkpoint_idx];
+	bp->line_indexed_upto_offset = bp->line_checkpoints.starts[checkpoint_idx];
 }
 
 size_t
 buffer_offset_to_line (Buffer *bp, size_t offset)
 {
-	size_t checkpoint_idx = find_line_checkpoint_index (bp, offset);
+	ensure_line_index_to_offset (bp, offset);
+	size_t checkpoint_idx = offset_index_at (&bp->line_checkpoints, offset);
 	size_t n = checkpoint_idx * LINE_INDEX_STRIDE;
-	size_t o = bp->line_checkpoints[checkpoint_idx];
+	size_t o = bp->line_checkpoints.starts[checkpoint_idx];
 	for (; buffer_end_of_line (bp, o) < offset; o = buffer_next_line (bp, o))
 		n++;
 	return n;
@@ -651,13 +716,6 @@ buffer_unique_name (const char *base)
 	return name;
 }
 
-const char *
-buffer_get_variable (Buffer *bp, const char *name)
-{
-	VarEntry *v = get_variable_entry (bp, name);
-	return v != NULL ? v->val : NULL;
-}
-
 /*
  * Search for a buffer named `name'.
  */
@@ -830,7 +888,7 @@ buffer_free (Buffer *bp)
 	if (bp->vars != NULL)
 		map_free (bp->vars, NULL);
 	estr_free (bp->text);
-	free (bp->line_checkpoints);
+	free (bp->line_checkpoints.starts);
 	free (bp->syntax_states);
 	free (bp->name);
 	free (bp->filename);
@@ -1207,6 +1265,44 @@ cur_backward_delete_char (void)
 }
 
 
+/* Generated views use the normal edit path for markers and syntax caches.
+   Each mode decides where to put point after rebuilding its listing. */
+void
+buffer_init_listing (Buffer *bp, Binding *keymap, const Mode *mode)
+{
+	bp->nosave = true;
+	bp->noundo = true;
+	bp->readonly = true;
+	bp->keymap = keymap;
+	buffer_set_highlighter (bp, mode);
+}
+
+void
+buffer_replace_listing (Buffer *bp, EstrView text)
+{
+	bool readonly = bp->readonly;
+	bp->readonly = false;
+	buffer_goto_offset (bp, 0);
+	buffer_replace_estr (bp, buffer_length (bp), text);
+	bp->readonly = readonly;
+	bp->modified = false;
+}
+
+void
+buffer_set_row_mark (Buffer *bp, size_t offset, char mark)
+{
+	if (offset >= buffer_length (bp) || buffer_get_char (bp, offset) == mark)
+		return;
+	size_t pt = buffer_pt (bp);
+	bool readonly = bp->readonly;
+	bp->readonly = false;
+	buffer_goto_offset (bp, offset);
+	buffer_replace_estr (bp, 1, ev_of (&mark, 1, eol_lf));
+	buffer_goto_offset (bp, pt);
+	bp->readonly = readonly;
+	bp->modified = false;
+}
+
 Buffer *
 create_auto_buffer (const char *name)
 {
@@ -1238,4 +1334,3 @@ buffer_make_completion (void)
 {
 	return make_buffer_completion ();
 }
-

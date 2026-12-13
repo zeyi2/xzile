@@ -194,10 +194,6 @@ static Map *thread_archived;	/* 1 if archived, 2 if unarchived, by ID. */
 /* Where each thread runs, as exports say; shared with f and v. */
 static Map *executors;
 
-/* truncate-lines, set in the buffer alone: set_variable would set it
-   in every buffer. */
-static VarEntry truncate_lines = { (char *) "truncate-lines", (char *) "nil", (char *) "t", true, (char *) "" };
-
 
 /* Utilities. */
 
@@ -1374,11 +1370,8 @@ render (Amp *a)
 	layout_free (&a->shown);
 	a->shown = L;
 
-	bp->readonly = false;
-	buffer_goto_offset (bp, 0);
-	buffer_replace_estr (bp, buffer_length (bp), ev_cstr (L.text));
 	bp->readonly = true;
-	bp->modified = false;
+	buffer_replace_listing (bp, ev_cstr (L.text));
 
 	for (size_t i = 0; i < k; i++) {
 		size_t o = place_offset (&a->shown, &places[i], had_rows);
@@ -1421,25 +1414,21 @@ amp_scan_line (const Mode *mode, Buffer *bp, size_t line_idx, size_t start_o, si
 	if (a == NULL)
 		return SYNTAX_STATE_NORMAL;
 	const Layout *L = &a->shown;
-	const Line *ln = line_idx < L->nlines ? &L->lines[line_idx] : NULL;
-#define PAINT(from, n, face) \
-	for (size_t i_ = (from); i_ < MIN (len, (size_t) (from) + (n)); i_++) \
-		face_names[i_] = (face)
-
-	if (ln == NULL)
-		;
-	else if (line_idx == 0)
-		PAINT (2, len, a->list_error != NULL && !a->listed_once ? FACE_ERROR : FACE_FONT_LOCK_TYPE);
+	if (line_idx >= L->nlines)
+		return SYNTAX_STATE_NORMAL;
+	const Line *ln = &L->lines[line_idx];
+	if (line_idx == 0)
+		syntax_paint_span (face_names, len, 2, len, a->list_error != NULL && !a->listed_once ? FACE_ERROR : FACE_FONT_LOCK_TYPE);
 	else if (line_idx == 1)
-		PAINT (2, len, a->list_error != NULL ? FACE_ERROR : FACE_FONT_LOCK_COMMENT);
+		syntax_paint_span (face_names, len, 2, len, a->list_error != NULL ? FACE_ERROR : FACE_FONT_LOCK_COMMENT);
 	else if (ln->kind == LINE_SPACES) {
-		PAINT (2, 6, FACE_FONT_LOCK_TYPE);
-		PAINT (8, len, FACE_FONT_LOCK_COMMENT);
+		syntax_paint_span (face_names, len, 2, 8, FACE_FONT_LOCK_TYPE);
+		syntax_paint_span (face_names, len, 8, len, FACE_FONT_LOCK_COMMENT);
 	} else if (ln->kind == LINE_SPACE) {
 		const Space *sp = &L->spaces[ln->index];
-		PAINT (sp->mark_col, sp->mark_len, FACE_FONT_LOCK_COMMENT);
-		PAINT (sp->name_col, sp->name_len, sp->puck ? FACE_FONT_LOCK_KEYWORD : FACE_FONT_LOCK_CONSTANT);
-		PAINT (sp->rule_col, len, FACE_FONT_LOCK_COMMENT);
+		syntax_paint_span (face_names, len, sp->mark_col, sp->mark_col + sp->mark_len, FACE_FONT_LOCK_COMMENT);
+		syntax_paint_span (face_names, len, sp->name_col, sp->name_col + sp->name_len, sp->puck ? FACE_FONT_LOCK_KEYWORD : FACE_FONT_LOCK_CONSTANT);
+		syntax_paint_span (face_names, len, sp->rule_col, len, FACE_FONT_LOCK_COMMENT);
 	} else if (ln->kind == LINE_THREAD) {
 		const Row *r = &L->rows[ln->index];
 		static const char *const status_faces[] = {
@@ -1451,16 +1440,15 @@ amp_scan_line (const Mode *mode, Buffer *bp, size_t line_idx, size_t start_o, si
 			[ST_OTHER] = FACE_WARNING,
 		};
 		if (r->open)
-			PAINT (0, 1, FACE_FONT_LOCK_KEYWORD);
-		PAINT (r->status_col, r->status_len, status_faces[r->status]);
-		PAINT (r->age_col, r->age_len, FACE_FONT_LOCK_COMMENT);
+			syntax_paint_span (face_names, len, 0, 1, FACE_FONT_LOCK_KEYWORD);
+		syntax_paint_span (face_names, len, r->status_col, r->status_col + r->status_len, status_faces[r->status]);
+		syntax_paint_span (face_names, len, r->age_col, r->age_col + r->age_len, FACE_FONT_LOCK_COMMENT);
 		if (r->status == ST_ARCHIVED && r->title_len != 0)
-			PAINT (r->title_col, r->title_len, FACE_FONT_LOCK_COMMENT);
+			syntax_paint_span (face_names, len, r->title_col, r->title_col + r->title_len, FACE_FONT_LOCK_COMMENT);
 		if (r->number != 0)
-			PAINT (r->number_col, 1, FACE_FONT_LOCK_COMMENT);
+			syntax_paint_span (face_names, len, r->number_col, r->number_col + 1, FACE_FONT_LOCK_COMMENT);
 	} else if (line_idx == HEADER_LINES - 1 || (L->footer_line != 0 && line_idx == L->footer_line))
-		PAINT (2, len, FACE_FONT_LOCK_COMMENT);
-#undef PAINT
+		syntax_paint_span (face_names, len, 2, len, FACE_FONT_LOCK_COMMENT);
 	return SYNTAX_STATE_NORMAL;
 }
 
@@ -1469,14 +1457,6 @@ static const Mode amp_mode = { "Amp", amp_scan_line, NULL, NULL, 0 };
 /* Running amp. */
 
 static void start_metadata (Amp *a);
-
-static void
-metadata_output (Process *p, const char *data, size_t len, void *owner)
-{
-	MetaJob *job = owner;
-	if (job->out.len + len <= MAX_OUTPUT)
-		sb_addn (&job->out, data, len);
-}
 
 static void
 job_clear (MetaJob *job)
@@ -1616,8 +1596,8 @@ start_metadata (Amp *a)
 		job->a = a;
 		job->kind = kind;
 		job->id = id != NULL ? xstrdup (id) : NULL;
-		job->proc = process_start (kind == META_PROJECTS ? projects : kind == META_EXPORT ? export : children,
-			NULL, a->bp->dir, false, 0, 0, NULL, metadata_output, metadata_exit, job);
+		const char **argv = kind == META_PROJECTS ? projects : kind == META_EXPORT ? export : children;
+		job->proc = process_capture (argv, a->bp->dir, NULL, &job->out, MAX_OUTPUT, true, metadata_exit, job);
 		free (query);
 		if (job->proc == NULL) {
 			/* Marked started all the same, lest it be tried forever. */
@@ -1625,19 +1605,9 @@ start_metadata (Amp *a)
 				a->projects_loaded = true;
 			a->metadata_failed = true;
 			job_clear (job);
-		} else
-			process_set_background (job->proc);
+		}
 	}
 	free (amp);
-}
-
-static void
-list_output (Process *p, const char *data, size_t len, void *owner)
-{
-	(void) p;
-	Amp *a = owner;
-	if (a->list_out.len + len <= MAX_OUTPUT)
-		sb_addn (&a->list_out, data, len);
 }
 
 static void
@@ -1708,11 +1678,9 @@ start_list (Amp *a, size_t offset, size_t limit)
 	a->list_offset = offset;
 	a->list_limit = limit;
 	a->list_archived = a->show_archived;
-	a->list_proc = process_start (argv, NULL, a->bp->dir, false, 0, 0, NULL, list_output, list_exit, a);
+	a->list_proc = process_capture (argv, a->bp->dir, NULL, &a->list_out, MAX_OUTPUT, true, list_exit, a);
 	if (a->list_proc == NULL)
 		a->list_error = xasprintf ("cannot run %s", amp);
-	else
-		process_set_background (a->list_proc);
 	free (amp);
 }
 
@@ -2312,13 +2280,8 @@ F_amp_tasks (long uniarg, Args *args)
 	bp->name = buffer_unique_name ("*Amp Tasks*");
 	free (bp->dir);
 	bp->dir = xstrdup (cur_bp->dir);
-	bp->nosave = true;
-	bp->noundo = true;
-	bp->readonly = true;
-	bp->keymap = amp_map;
-	bp->vars = map_new ();
-	map_set (bp->vars, truncate_lines.name, &truncate_lines);
-	buffer_set_highlighter (bp, &amp_mode);
+	buffer_init_listing (bp, amp_map, &amp_mode);
+	buffer_set_local_bool (bp, "truncate-lines", true);
 	bp->amp = a;
 	a->bp = bp;
 	tasks = a;

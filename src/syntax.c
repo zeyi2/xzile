@@ -28,6 +28,15 @@
  * Shared helpers.
  *--------------------------------------------------------------------------*/
 
+void
+syntax_paint_span (const char **faces, size_t len, size_t start, size_t end, const char *face)
+{
+	if (face == NULL)
+		return;
+	for (size_t i = start; i < MIN (len, end); i++)
+		faces[i] = face;
+}
+
 /* Comment scanning shared by the modes. */
 typedef struct {
 	const CommentStyle *style;

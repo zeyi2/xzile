@@ -63,13 +63,6 @@
 #define KEY_MAIL_SAVE (KBD_META | KBD_RET)
 #define KEY_MAIL_TEST (KBD_META | 't')
 
-/* Buffer-local variables (static so map_free(bp->vars, NULL) stays clean). */
-static VarEntry mail_var_trunc_on = { (char *) "truncate-lines", (char *) "nil", (char *) "t", true, (char *) "" };
-static VarEntry mail_var_trunc_off = { (char *) "truncate-lines", (char *) "nil", (char *) "nil", true, (char *) "" };
-static VarEntry mail_var_wrap_on = { (char *) "word-wrap", (char *) "t", (char *) "t", true, (char *) "" };
-static VarEntry mail_var_linenum_off = { (char *) "line-number-mode", (char *) "nil", (char *) "nil", true, (char *) "" };
-static VarEntry mail_var_relline_off = { (char *) "relative-line-number-mode", (char *) "nil", (char *) "nil", true, (char *) "" };
-
 enum MailBufKind {
 	MB_INDEX = 0,
 	MB_VIEW = 1,
@@ -696,14 +689,12 @@ mail_view_clear_urls (Mail *vv)
 static void
 mail_apply_clean_vars (Buffer *bp, bool truncate, bool no_linenum)
 {
-	if (bp->vars == NULL)
-		bp->vars = map_new ();
-	map_set (bp->vars, "truncate-lines", truncate ? &mail_var_trunc_on : &mail_var_trunc_off);
+	buffer_set_local_bool (bp, "truncate-lines", truncate);
 	if (!truncate)
-		map_set (bp->vars, "word-wrap", &mail_var_wrap_on);
+		buffer_set_local_bool (bp, "word-wrap", true);
 	if (no_linenum) {
-		map_set (bp->vars, "line-number-mode", &mail_var_linenum_off);
-		map_set (bp->vars, "relative-line-number-mode", &mail_var_relline_off);
+		buffer_set_local_bool (bp, "line-number-mode", false);
+		buffer_set_local_bool (bp, "relative-line-number-mode", false);
 	}
 }
 

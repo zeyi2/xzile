@@ -19,6 +19,11 @@
 
 #include "xzile.h"
 
+typedef struct {
+	char *name, *defval, *val, *doc;
+	bool local;
+} VarEntry;
+
 static Map *main_vars;
 
 static void
@@ -42,55 +47,45 @@ init_variables (void)
 #undef X
 }
 
-/* A buffer-local variable shares its entry with the global table, so
-   setting it in one buffer (e.g. from the init file) sets its value for
-   all buffers, as Zile always has. */
+/* As in Zile, an explicit assignment changes the shared value. It also
+   supersedes the current mode's override, but not those in other buffers. */
 void
 set_variable (const char *name, const char *val)
 {
-	/* Find whether variable is buffer-local when set, and if needed
-	   create a buffer-local variable list. */
-	Map *var_list = main_vars;
 	VarEntry *v = map_get (main_vars, name);
-	if (v != NULL && v->local && cur_bp != NULL) {
-		if (cur_bp->vars == NULL)
-			cur_bp->vars = map_new ();
-		var_list = cur_bp->vars;
-	}
-
-	/* Create variable if it doesn't already exist. */
 	if (v == NULL) {
-		v = xzalloc (sizeof (VarEntry));
-		v->name = xstrdup (name);
-		v->defval = xstrdup (val);
-		v->local = false;
-		v->doc = xstrdup ("");
+		init_builtin_var (name, val, false, "");
+		return;
 	}
-
-	/* Update value. */
+	if (v->local && cur_bp != NULL && cur_bp->vars != NULL)
+		map_remove (cur_bp->vars, name);
 	char *old = v->val;
 	v->val = xstrdup (val);
 	free (old);
-
-	/* Set variable. */
-	map_set (var_list, name, v);
 }
 
-VarEntry *
-get_variable_entry (Buffer *bp, const char *name)
+void
+buffer_set_local_bool (Buffer *bp, const char *name, bool value)
 {
-	if (bp != NULL && bp->vars != NULL) {
-		VarEntry *v = map_get (bp->vars, name);
-		if (v != NULL)
-			return v;
-	}
-	return map_get (main_vars, name);
+	if (bp->vars == NULL)
+		bp->vars = map_new ();
+	map_set (bp->vars, name, value ? "t" : "nil");
+}
+
+const char *
+buffer_get_variable (Buffer *bp, const char *name)
+{
+	const char *local = bp != NULL ? map_get (bp->vars, name) : NULL;
+	if (local != NULL)
+		return local;
+	VarEntry *v = map_get (main_vars, name);
+	return v != NULL ? v->val : NULL;
 }
 
 const char *
 get_variable_doc (const char *name, const char **defval)
 {
-	VarEntry *v = get_variable_entry (NULL, name);
+	VarEntry *v = map_get (main_vars, name);
 	if (v == NULL) {
 		*defval = NULL;
 		return NULL;
@@ -103,8 +98,7 @@ get_variable_doc (const char *name, const char **defval)
 const char *
 get_variable (const char *name)
 {
-	VarEntry *v = get_variable_entry (cur_bp, name);
-	return v != NULL ? v->val : NULL;
+	return buffer_get_variable (cur_bp, name);
 }
 
 bool

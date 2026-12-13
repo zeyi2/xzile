@@ -338,21 +338,6 @@ is_dot_entry (const char *name)
 	return strcmp (name, ".") == 0 || strcmp (name, "..") == 0;
 }
 
-static void
-set_line_mark (Buffer *bp, size_t lo, char c)
-{
-	if (line_mark (bp, lo) == c)
-		return;
-	size_t pt = buffer_pt (bp);
-	bool readonly = bp->readonly;
-	bp->readonly = false;
-	buffer_goto_offset (bp, lo);
-	buffer_replace_estr (bp, 1, ev_of (&c, 1, eol_lf));
-	buffer_goto_offset (bp, pt);
-	bp->readonly = readonly;
-	bp->modified = false;
-}
-
 /* Move point to the file name on the current line, if any. */
 static void
 goto_filename (Buffer *bp)
@@ -403,10 +388,7 @@ dired_refresh (Buffer *bp)
 		}
 	}
 
-	bool readonly = bp->readonly;
-	bp->readonly = false;
-	buffer_goto_offset (bp, 0);
-	buffer_replace_estr (bp, buffer_length (bp), ev_cstr (text));
+	buffer_replace_listing (bp, ev_cstr (text));
 	free (text);
 	d->name_col = name_col;
 
@@ -414,13 +396,10 @@ dired_refresh (Buffer *bp)
 		char *name = line_entry (bp, lo);
 		intptr_t mark = name != NULL ? (intptr_t) map_get (marks, name) : 0;
 		if (mark != 0)
-			set_line_mark (bp, lo, (char) mark);
+			buffer_set_row_mark (bp, lo, (char) mark);
 		free (name);
 	}
 	map_free (marks, NULL);
-
-	bp->readonly = readonly;
-	bp->modified = false;
 
 	if (point_name == NULL || !goto_entry (bp, point_name)) {
 		buffer_goto_offset (bp, 0);
@@ -865,15 +844,9 @@ open_dired (Remote *r, char *dir)
 		free (bp->dir);
 		bp->dir = xstrdup (dir);
 	}
-	bp->nosave = true;
-	bp->noundo = true;
-	bp->keymap = dired_map;
-	buffer_set_highlighter (bp, &dired_name_mode);
-
-	buffer_insert_estr (bp, ev_cstr (text));
+	buffer_init_listing (bp, dired_map, &dired_name_mode);
+	buffer_replace_listing (bp, ev_cstr (text));
 	free (text);
-	bp->readonly = true;
-	bp->modified = false;
 
 	buffer_switch_to (bp, true);
 
@@ -1069,7 +1042,7 @@ mark_lines (long n, char c)
 		size_t lo = buffer_line_o (cur_bp);
 		char *name = line_entry (cur_bp, lo);
 		if (name != NULL && !is_dot_entry (name))
-			set_line_mark (cur_bp, lo, c);
+			buffer_set_row_mark (cur_bp, lo, c);
 		free (name);
 		if (n > 0 && !buffer_move_line (cur_bp, 1))
 			break;
@@ -1115,7 +1088,7 @@ F_dired_unmark_all_marks (long uniarg, Args *args)
 		return false;
 	for (size_t lo = 0; lo != NOPOS; lo = buffer_next_line (cur_bp, lo))
 		if (line_mark (cur_bp, lo) != ' ' && buffer_offset_to_line (cur_bp, lo) >= HEADER_LINES)
-			set_line_mark (cur_bp, lo, ' ');
+			buffer_set_row_mark (cur_bp, lo, ' ');
 	return true;
 }
 
@@ -1131,9 +1104,9 @@ F_dired_toggle_marks (long uniarg, Args *args)
 		if (name != NULL && !is_dot_entry (name)) {
 			char mark = line_mark (cur_bp, lo);
 			if (mark == '*')
-				set_line_mark (cur_bp, lo, ' ');
+				buffer_set_row_mark (cur_bp, lo, ' ');
 			else if (mark == ' ')
-				set_line_mark (cur_bp, lo, '*');
+				buffer_set_row_mark (cur_bp, lo, '*');
 		}
 		free (name);
 	}
@@ -1163,7 +1136,7 @@ mark_files_regexp (char mark)
 		size_t end;
 		if (name != NULL && !is_dot_entry (name) &&
 		    regex_search (re, name, strlen (name), true, -1, -1, &end) >= 0) {
-			set_line_mark (cur_bp, lo, mark);
+			buffer_set_row_mark (cur_bp, lo, mark);
 			count++;
 		}
 		free (name);
@@ -1201,7 +1174,7 @@ F_dired_flag_backup_files (long uniarg, Args *args)
 	for (size_t lo = 0; lo != NOPOS; lo = buffer_next_line (cur_bp, lo)) {
 		char *name = line_entry (cur_bp, lo);
 		if (name != NULL && str_has_suffix (name, "~")) {
-			set_line_mark (cur_bp, lo, 'D');
+			buffer_set_row_mark (cur_bp, lo, 'D');
 			count++;
 		}
 		free (name);

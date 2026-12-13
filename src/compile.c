@@ -480,11 +480,8 @@ run_compile (const char *command, const char *dir)
 	if (bp == NULL) {
 		bp = buffer_new (NULL);
 		bp->name = xstrdup (COMPILATION_BUFFER);
-		bp->nosave = true;
-		bp->noundo = true;
 		init_compilation_map ();
-		bp->keymap = compilation_map;
-		buffer_set_highlighter (bp, &compilation_mode);
+		buffer_init_listing (bp, compilation_map, &compilation_mode);
 	} else
 		compilation_free (bp);
 
@@ -509,12 +506,9 @@ run_compile (const char *command, const char *dir)
 				  "Compilation started at %s\n\n%s\n",
 				  shown_dir, str_has_suffix (shown_dir, "/") ? "" : "/", when, command);
 	free (shown_dir);
-	bp->readonly = false;
-	buffer_goto_offset (bp, 0);
-	buffer_replace_estr (bp, buffer_length (bp), ev_cstr (header));
-	free (header);
 	bp->readonly = true;
-	bp->modified = false;
+	buffer_replace_listing (bp, ev_cstr (header));
+	free (header);
 	buffer_goto_offset (bp, 0);
 
 	free (bp->mode_label);
