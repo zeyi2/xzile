@@ -244,15 +244,6 @@ recent_choice_rank (const char *path)
  *--------------------------------------------------------------------------*/
 
 static void
-job_output (Process *p, const char *data, size_t len, void *owner)
-{
-	(void) p;
-	Job *j = owner;
-	if (j->out.len + len <= MAX_OUTPUT)
-		sb_addn (&j->out, data, len);
-}
-
-static void
 job_exit (Process *p, int status, void *owner)
 {
 	Job *j = owner;
@@ -282,9 +273,7 @@ job_start (Job *j, const char *const *args, const char *dir)
 	const char *argv[8] = { amp };
 	for (size_t i = 0; args[i] != NULL && i < 6; i++)
 		argv[i + 1] = args[i];
-	j->proc = process_start (argv, NULL, dir, false, 0, 0, NULL, job_output, job_exit, j);
-	if (j->proc != NULL)
-		process_set_background (j->proc);
+	j->proc = process_capture (argv, dir, NULL, &j->out, MAX_OUTPUT, true, job_exit, j);
 	free (amp);
 	return j->proc != NULL;
 }
@@ -305,15 +294,6 @@ launch_free (Launch *l)
 	free (l->title);
 	free (l->project);
 	free (l);
-}
-
-static void
-launch_output (Process *p, const char *data, size_t len, void *owner)
-{
-	(void) p;
-	Launch *l = owner;
-	if (l->out.len + len <= MAX_OUTPUT)
-		sb_addn (&l->out, data, len);
 }
 
 static void
@@ -772,23 +752,9 @@ move_focus (NewThread *nt, int by, bool wrap)
  *--------------------------------------------------------------------------*/
 
 static void
-splice_buf (StrBuf *buf, size_t *pos, size_t from, size_t to, const char *s, size_t n)
-{
-	StrBuf sb;
-	sb_init (&sb);
-	sb_addn (&sb, buf->s != NULL ? buf->s : "", from);
-	sb_addn (&sb, s, n);
-	if (buf->s != NULL)
-		sb_add (&sb, buf->s + to);
-	sb_free (buf);
-	*buf = sb;
-	*pos = from + n;
-}
-
-static void
 splice (NewThread *nt, size_t from, size_t to, const char *s, size_t n)
 {
-	splice_buf (&nt->msg, &nt->pos, from, to, s, n);
+	sb_splice (&nt->msg, &nt->pos, from, to, s, n);
 	nt->wheel_scrolled = false;
 }
 
@@ -1032,141 +998,61 @@ edit_message (NewThread *nt, Keystroke key)
 	return handled;
 }
 
-static bool
+static void
 handle_project_dropdown_key (NewThread *nt, Keystroke key, Utf8Pending *utf8)
 {
 	const char *s = nt->proj_filter.s != NULL ? nt->proj_filter.s : "";
 	size_t len = nt->proj_filter.len;
 	size_t step = MAX (nt->proj_vis, (size_t) 1);
 	switch (key) {
-	case KBD_ESCAPE:
-	case KBD_CANCEL:
-		close_project_dropdown (nt, false);
-		return true;
 	case KBD_RET:
 		if (nt->proj_nmatch == 0)
 			ding ();
 		else
 			close_project_dropdown (nt, true);
-		return true;
+		return;
 	case KBD_TAB:
 		close_project_dropdown (nt, nt->proj_nmatch > 0);
 		move_focus (nt, 1, true);
-		return true;
+		return;
 	case KBD_UP:
 	case KBD_CTRL | 'p':
 		if (nt->proj_sel > 0)
 			nt->proj_sel--;
 		else if (nt->proj_nmatch > 0)
 			nt->proj_sel = nt->proj_nmatch - 1;
-		return true;
+		return;
 	case KBD_DOWN:
 	case KBD_CTRL | 'n':
 		if (nt->proj_sel + 1 < nt->proj_nmatch)
 			nt->proj_sel++;
 		else
 			nt->proj_sel = 0;
-		return true;
+		return;
 	case KBD_PGUP:
 	case KBD_META | 'v':
 		nt->proj_sel = nt->proj_sel > step ? nt->proj_sel - step : 0;
-		return true;
+		return;
 	case KBD_PGDN:
 	case KBD_CTRL | 'v':
 		if (nt->proj_nmatch > 0)
 			nt->proj_sel = MIN (nt->proj_sel + step, nt->proj_nmatch - 1);
-		return true;
-	case KBD_CTRL | 'a':
-	case KBD_HOME:
-		nt->proj_fpos = 0;
-		return true;
-	case KBD_CTRL | 'e':
-	case KBD_END:
-		nt->proj_fpos = len;
-		return true;
-	case KBD_CTRL | 'b':
-	case KBD_LEFT:
-		nt->proj_fpos = utf8_prev_char (s, len, nt->proj_fpos);
-		return true;
-	case KBD_CTRL | 'f':
-	case KBD_RIGHT:
-		nt->proj_fpos = utf8_next_char (s, len, nt->proj_fpos);
-		return true;
-	case KBD_BS:
-		if (nt->proj_fpos > 0) {
-			splice_buf (&nt->proj_filter, &nt->proj_fpos, utf8_prev_char (s, len, nt->proj_fpos),
-				    nt->proj_fpos, "", 0);
-			filter_projects (nt);
-		} else
-			ding ();
-		return true;
+		return;
 	case KBD_META | KBD_BS:
 	case KBD_CTRL | 'w':
 		if (nt->proj_fpos > 0) {
-			splice_buf (&nt->proj_filter, &nt->proj_fpos, prev_word_pos (s, len, nt->proj_fpos),
+			sb_splice (&nt->proj_filter, &nt->proj_fpos, prev_word_pos (s, len, nt->proj_fpos),
 				    nt->proj_fpos, "", 0);
 			filter_projects (nt);
 		} else
 			ding ();
-		return true;
-	case KBD_CTRL | 'd':
-	case KBD_DEL:
-		if (nt->proj_fpos < len) {
-			splice_buf (&nt->proj_filter, &nt->proj_fpos, nt->proj_fpos,
-				    utf8_next_char (s, len, nt->proj_fpos), "", 0);
-			filter_projects (nt);
-		} else
-			ding ();
-		return true;
-	case KBD_CTRL | 'k':
-		splice_buf (&nt->proj_filter, &nt->proj_fpos, nt->proj_fpos, len, "", 0);
-		filter_projects (nt);
-		return true;
-	case KBD_CTRL | 'u':
-		splice_buf (&nt->proj_filter, &nt->proj_fpos, 0, nt->proj_fpos, "", 0);
-		filter_projects (nt);
-		return true;
-	case KBD_CTRL | 'y':
-		utf8->n = 0;
-		kill_ring_take_clipboard ();
-		if (kill_ring_text != NULL && kill_ring_text->len > 0) {
-			size_t ins_len;
-			char *ins = minibuf_sanitize_paste (kill_ring_text->text, kill_ring_text->len, &ins_len);
-			if (ins_len > 0) {
-				splice_buf (&nt->proj_filter, &nt->proj_fpos, nt->proj_fpos, nt->proj_fpos, ins, ins_len);
-				filter_projects (nt);
-			} else
-				ding ();
-			free (ins);
-		} else
-			ding ();
-		return true;
-	case KBD_BRACKETED_PASTE: {
-		utf8->n = 0;
-		char *text = term_take_pending_paste ();
-		if (text != NULL && text[0] != '\0') {
-			size_t ins_len;
-			char *ins = minibuf_sanitize_paste (text, strlen (text), &ins_len);
-			if (ins_len > 0) {
-				splice_buf (&nt->proj_filter, &nt->proj_fpos, nt->proj_fpos, nt->proj_fpos, ins, ins_len);
-				filter_projects (nt);
-			}
-			free (ins);
-		}
-		free (text);
-		return true;
-	}
+		return;
+	case 0x7f:
+		ding ();
+		return;
 	default:
-		if (key <= 0xff && key >= 0x20 && key != 0x7f) {
-			char ch[4];
-			size_t n;
-			if (utf8_pending_feed (utf8, (unsigned char) key, ch, &n)) {
-				splice_buf (&nt->proj_filter, &nt->proj_fpos, nt->proj_fpos, nt->proj_fpos, ch, n);
-				filter_projects (nt);
-			}
-			return true;
-		}
-		return false;
+		if (tui_edit_filter (&nt->proj_filter, &nt->proj_fpos, utf8, key))
+			filter_projects (nt);
 	}
 }
 
@@ -2077,8 +1963,8 @@ start (NewThread *nt, enum Result *result)
 	/* Without --project, the Amp CLI checks Git remotes in its working
 	   directory; hide Git when No Project is chosen. */
 	const char *no_git_env[] = { "GIT_DIR=/dev/null", NULL };
-	l->proc = process_start (argv, NULL, p->dir != NULL ? p->dir : nt->dir, false, 0, 0,
-				 p->path == NULL ? no_git_env : NULL, launch_output, launch_exit, l);
+	l->proc = process_capture (argv, p->dir != NULL ? p->dir : nt->dir, p->path == NULL ? no_git_env : NULL,
+				   &l->out, MAX_OUTPUT, true, launch_exit, l);
 	free (argv);
 	sv_clear (&args);
 	free (args.v);
@@ -2088,7 +1974,6 @@ start (NewThread *nt, enum Result *result)
 		set_notice (nt, true, "Cannot run amp");
 		return false;
 	}
-	process_set_background (l->proc);
 	l->nt = nt;
 	l->project = xstrdup_or_null (p->path);
 	StrBuf title;
@@ -2122,15 +2007,6 @@ trigger_speech (NewThread *nt)
 	}
 	funcall ("speech-input");
 	nt->last = monotonic_ms ();
-}
-
-static bool
-is_speech_key (Keystroke k1, Keystroke k2, size_t n)
-{
-	Keystroke v[2] = { k1, k2 };
-	KeyVec kv = { v, n, n };
-	LispFunc *f = get_function_by_keys (&kv);
-	return f != NULL && f == lisp_func_find ("speech-input");
 }
 
 /*--------------------------------------------------------------------------
@@ -2191,15 +2067,9 @@ run (NewThread *nt)
 			continue;
 		}
 
-		if (key == KBD_CANCEL) {
-			if (speech_cancel ())
+		if (key == KBD_CANCEL || key == KBD_ESCAPE) {
+			if (key == KBD_CANCEL && speech_cancel ())
 				continue;
-			if (nt->proj_open) {
-				close_project_dropdown (nt, false);
-				continue;
-			}
-			nt->want_cancel = true;
-		} else if (key == KBD_ESCAPE) {
 			if (nt->proj_open) {
 				close_project_dropdown (nt, false);
 				continue;
@@ -2207,33 +2077,20 @@ run (NewThread *nt)
 			nt->want_cancel = true;
 		} else if (nt->launch != NULL) {
 			ding ();
-		} else if (key == KEY_SPEECH || is_speech_key (key, 0, 1)) {
+		} else if (key == KEY_SPEECH || speech_key (key, KBD_NOKEY)) {
 			speech_after_command ();
 			trigger_speech (nt);
 			continue;
-		} else if (key == (KBD_CTRL | 'x')) {
+		} else if (key == (KBD_CTRL | 'x') || key == (KBD_CTRL | 'c')) {
+			bool cx = key == (KBD_CTRL | 'x');
 			speech_after_command ();
-			minibuf_write ("C-x-");
+			minibuf_write ("%s", cx ? "C-x-" : "C-c-");
 			Keystroke k2 = getkey (GETKEY_DEFAULT);
 			minibuf_clear ();
 			nt->last = monotonic_ms ();
-			if (k2 == (KBD_CTRL | 'd') || is_speech_key (key, k2, 2))
+			if (cx && (k2 == (KBD_CTRL | 'd') || speech_key (key, k2)))
 				trigger_speech (nt);
-			else if (k2 == (KBD_CTRL | 's')) {
-				if (submit_thread (nt, &result))
-					goto done;
-			} else if (k2 == KBD_CANCEL)
-				speech_cancel ();
-			else
-				ding ();
-			continue;
-		} else if (key == (KBD_CTRL | 'c')) {
-			speech_after_command ();
-			minibuf_write ("C-c-");
-			Keystroke k2 = getkey (GETKEY_DEFAULT);
-			minibuf_clear ();
-			nt->last = monotonic_ms ();
-			if (k2 == (KBD_CTRL | 'c')) {
+			else if (k2 == (KBD_CTRL | (cx ? 's' : 'c'))) {
 				if (submit_thread (nt, &result))
 					goto done;
 			} else if (k2 == KBD_CANCEL)
@@ -2247,8 +2104,7 @@ run (NewThread *nt)
 				goto done;
 		} else if (nt->proj_open) {
 			speech_after_command ();
-			if (!handle_project_dropdown_key (nt, key, &utf8))
-				ding ();
+			handle_project_dropdown_key (nt, key, &utf8);
 		} else {
 			speech_after_command ();
 			nt->want_start = false;

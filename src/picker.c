@@ -915,20 +915,6 @@ set_input (Picker *p, const char *s)
 }
 
 static void
-splice_input (Picker *p, size_t from, size_t to, const char *s, size_t n)
-{
-	StrBuf sb;
-	sb_init (&sb);
-	sb_addn (&sb, p->input.s, from);
-	sb_addn (&sb, s, n);
-	sb_add (&sb, p->input.s + to);
-	sb_free (&p->input);
-	p->input = sb;
-	p->pos = from + n;
-	p->mark_active = false;
-}
-
-static void
 preview (Picker *p)
 {
 	if (p->spec.preview == NULL)
@@ -1109,70 +1095,26 @@ picker_run (Picker *p, PickerChoice *choice)
 			p->mark = p->pos;
 			p->mark_active = true;
 			break;
-		case KBD_CTRL | 'a':
-		case KBD_HOME:
-			p->pos = 0;
-			break;
-		case KBD_CTRL | 'e':
-		case KBD_END:
-			p->pos = p->input.len;
-			break;
-		case KBD_CTRL | 'b':
-		case KBD_LEFT:
-			p->pos = utf8_prev_char (p->input.s, p->input.len, p->pos);
-			break;
-		case KBD_CTRL | 'f':
-		case KBD_RIGHT:
-			p->pos = utf8_next_char (p->input.s, p->input.len, p->pos);
-			break;
-		case KBD_BS:
-			if (p->pos == 0) {
+		case KBD_META | 'w':
+		case KBD_CTRL | 'w': {
+			bool cut = key == (KBD_CTRL | 'w');
+			if (cut && !p->mark_active) {
 				ding ();
 				break;
 			}
-			if (p->spec.file_mode && p->pos == p->input.len && p->input.s[p->pos - 1] == '/' &&
-			    p->pos > 1) {
-				/* Delete the whole last directory. */
-				size_t i = p->pos - 1;
-				while (i > 0 && p->input.s[i - 1] != '/')
-					i--;
-				splice_input (p, i, p->pos, "", 0);
-			} else
-				splice_input (p, utf8_prev_char (p->input.s, p->input.len, p->pos), p->pos, "", 0);
-			dirty = true;
-			break;
-		case KBD_CTRL | 'd':
-		case KBD_DEL:
-			if (p->pos < p->input.len) {
-				splice_input (p, p->pos, utf8_next_char (p->input.s, p->input.len, p->pos), "", 0);
-				dirty = true;
-			} else
-				ding ();
-			break;
-		case KBD_META | 'w': {
 			size_t from = p->mark_active ? MIN (p->pos, p->mark) : 0;
 			size_t to = p->mark_active ? MAX (p->pos, p->mark) : p->input.len;
-			if (to > from)
+			if (to > from) {
 				kill_ring_set (p->input.s + from, to - from);
-			else
+				if (cut) {
+					sb_splice (&p->input, &p->pos, from, to, "", 0);
+					dirty = true;
+				}
+			} else
 				ding ();
 			p->mark_active = false;
 			break;
 		}
-		case KBD_CTRL | 'w':
-			if (p->mark_active) {
-				size_t from = MIN (p->pos, p->mark);
-				size_t to = MAX (p->pos, p->mark);
-				if (to > from) {
-					kill_ring_set (p->input.s + from, to - from);
-					splice_input (p, from, to, "", 0);
-					dirty = true;
-				} else
-					ding ();
-				p->mark_active = false;
-			} else
-				ding ();
-			break;
 		case KBD_CTRL | 'k':
 			if (p->spec.kill != NULL) {
 				if (sel != NULL) {
@@ -1195,36 +1137,6 @@ picker_run (Picker *p, PickerChoice *choice)
 				dirty = true;
 			}
 			break;
-		case KBD_CTRL | 'y':
-			utf8.n = 0;
-			kill_ring_take_clipboard ();
-			if (kill_ring_text != NULL && kill_ring_text->len > 0) {
-				size_t ins_len;
-				char *ins = minibuf_sanitize_paste (kill_ring_text->text, kill_ring_text->len, &ins_len);
-				if (ins_len > 0) {
-					splice_input (p, p->pos, p->pos, ins, ins_len);
-					dirty = true;
-				} else
-					ding ();
-				free (ins);
-			} else
-				ding ();
-			break;
-		case KBD_BRACKETED_PASTE: {
-			utf8.n = 0;
-			char *text = term_take_pending_paste ();
-			if (text != NULL && text[0] != '\0') {
-				size_t ins_len;
-				char *ins = minibuf_sanitize_paste (text, strlen (text), &ins_len);
-				if (ins_len > 0) {
-					splice_input (p, p->pos, p->pos, ins, ins_len);
-					dirty = true;
-				}
-				free (ins);
-			}
-			free (text);
-			break;
-		}
 		case KBD_META | 'p':
 		case KBD_META | 'n':
 			if (p->spec.history != NULL) {
@@ -1236,15 +1148,21 @@ picker_run (Picker *p, PickerChoice *choice)
 				ding ();
 			break;
 		default:
-			if (key <= 0xff && (key >= 0x20 || key >= 0x80)) {
-				char ch[4];
-				size_t n;
-				if (utf8_pending_feed (&utf8, (unsigned char) key, ch, &n)) {
-					splice_input (p, p->pos, p->pos, ch, n);
-					dirty = true;
-				}
-			} else
+			if (key == KBD_BS && p->spec.file_mode && p->pos == p->input.len &&
+			    p->pos > 1 && p->input.s[p->pos - 1] == '/') {
+				/* Delete the whole last directory. */
+				size_t i = p->pos - 1;
+				while (i > 0 && p->input.s[i - 1] != '/')
+					i--;
+				sb_splice (&p->input, &p->pos, i, p->pos, "", 0);
+				p->mark_active = false;
+				dirty = true;
+			} else if (key == (KBD_CTRL | 'u'))
 				ding ();
+			else if (tui_edit_filter (&p->input, &p->pos, &utf8, key)) {
+				p->mark_active = false;
+				dirty = true;
+			}
 			break;
 		}
 	}

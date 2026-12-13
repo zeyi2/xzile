@@ -26,6 +26,59 @@
 /* Two clicks this close make a double click. */
 #define DOUBLE_CLICK_MS 400
 
+bool
+tui_edit_field (StrBuf *sb, size_t *pos, Utf8Pending *utf8, Keystroke k, bool multiline)
+{
+	size_t p = *pos;
+	switch (k) {
+	case KBD_LEFT: case KBD_CTRL | 'b':
+		*pos = utf8_prev_char (sb->s, sb->len, p);
+		break;
+	case KBD_RIGHT: case KBD_CTRL | 'f':
+		*pos = utf8_next_char (sb->s, sb->len, p);
+		break;
+	case KBD_BS: case KBD_CTRL | 'h':
+		if (p > 0)
+			sb_splice (sb, pos, utf8_prev_char (sb->s, sb->len, p), p, "", 0);
+		break;
+	case KBD_DEL: case KBD_CTRL | 'd':
+		if (p < sb->len)
+			sb_splice (sb, pos, p, utf8_next_char (sb->s, sb->len, p), "", 0);
+		break;
+	case KBD_HOME: case KBD_CTRL | 'a':
+		if (!multiline)
+			p = 0;
+		while (p > 0 && sb->s[p - 1] != '\n')
+			p--;
+		*pos = p;
+		break;
+	case KBD_END: case KBD_CTRL | 'e': case KBD_CTRL | 'k':
+		if (!multiline)
+			p = sb->len;
+		while (p < sb->len && sb->s[p] != '\n')
+			p++;
+		if (k == (KBD_CTRL | 'k')) {
+			if (p == *pos && p < sb->len)
+				p++;
+			sb_splice (sb, pos, *pos, p, "", 0);
+		} else
+			*pos = p;
+		break;
+	case KBD_CTRL | 'u':
+		sb_splice (sb, pos, 0, p, "", 0);
+		break;
+	default:
+		if (k >= 0x20 && k < 0x100) {
+			char buf[4];
+			size_t n;
+			if (utf8_pending_feed (utf8, (unsigned char) k, buf, &n) && n > 0)
+				sb_splice (sb, pos, p, p, buf, n);
+		} else
+			return false;
+	}
+	return true;
+}
+
 /*--------------------------------------------------------------------------
  * The frame arena.
  *--------------------------------------------------------------------------*/
@@ -404,6 +457,50 @@ tui_width (const char *text, size_t len)
 	return w;
 }
 
+void
+tui_paint_field (TuiRect r, TuiModal *focus, const StrBuf *sb, size_t pos,
+		 const char *placeholder, bool mask)
+{
+	if (r.w <= 0 || r.h <= 0)
+		return;
+	tui_clear (r, focus ? FACE_PICKER_SELECTION : FACE_TUI_PANEL);
+	if (sb->len == 0 && !focus && placeholder != NULL) {
+		tui_put (r.y, r.x, r.w, placeholder, FACE_TUI_MUTED, 0);
+		return;
+	}
+	const char *text = sb->s != NULL ? sb->s : "";
+	const char *face = focus ? FACE_DEFAULT : FACE_TUI_PANEL;
+	int cursor = 0;
+	if (mask) {
+		/* One cell per code point, regardless of its unmasked width. */
+		int count = 0;
+		for (size_t i = 0; i < sb->len; i = utf8_next_char (text, sb->len, i)) {
+			count++;
+			if (i < pos)
+				cursor++;
+		}
+		int skip = MAX (0, cursor - r.w + 1);
+		cursor -= skip;
+		const char *dot = tui_unicode () ? "•" : "*";
+		for (int i = 0; i < MIN (count - skip, r.w); i++)
+			tui_put (r.y, r.x + i, 1, dot, face, 0);
+	} else {
+		cursor = tui_width (text, MIN (pos, sb->len));
+		size_t start = 0;
+		while (cursor >= r.w && start < sb->len) {
+			size_t next = utf8_next_char (text, sb->len, start);
+			cursor -= tui_width (text + start, next - start);
+			start = next;
+		}
+		tui_put (r.y, r.x, r.w, text + start, face, 0);
+	}
+	if (focus) {
+		focus->cursor_y = r.y;
+		focus->cursor_x = r.x + MAX (0, cursor);
+		focus->cursor_on = true;
+	}
+}
+
 static bool
 on_screen (int y, int x)
 {
@@ -739,6 +836,40 @@ tui_custom (int w, int h, TuiPaint paint, void *data)
 	n->paint = paint;
 	n->data = data;
 	return n;
+}
+
+TuiNode *
+tui_form_row (const TuiForm *form, int id, const char *label, TuiNode *control)
+{
+	TuiRegionSpec spec = { .key = form->first_key + id, .handler = form->on_field,
+		.data = form->data, .a = id, .cursor = TUI_CURSOR_POINTER };
+	const char *face = form->focus == id ? FACE_TUI_KEY : FACE_TUI_MUTED;
+	TuiNode *name = tui_sized (form->label_width, 1, tui_text (label, face));
+	return tui_gap (tui_row (name, tui_expanded (1, tui_clickable (&spec, control)), NULL), 1);
+}
+
+typedef struct {
+	TuiModal *focus;
+	const StrBuf *sb;
+	size_t pos;
+	const char *placeholder;
+	bool mask;
+} FormInput;
+
+static void
+paint_input (TuiRect r, void *data)
+{
+	const FormInput *input = data;
+	tui_paint_field (r, input->focus, input->sb, input->pos, input->placeholder, input->mask);
+}
+
+TuiNode *
+tui_form_input (const TuiForm *form, int id, const char *label, const StrBuf *sb,
+		 size_t pos, const char *placeholder, bool mask)
+{
+	FormInput *input = arena_alloc (sizeof *input);
+	*input = (FormInput) { form->focus == id ? form->modal : NULL, sb, pos, arena_str (placeholder), mask };
+	return tui_form_row (form, id, label, tui_custom (-1, 1, paint_input, input));
 }
 
 TuiNode *

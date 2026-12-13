@@ -491,10 +491,56 @@ test_blend (void)
 	       !(c[scr_cols + 7].attr.flags & ATTR_DIM) && !(c[9].attr.flags & ATTR_DIM), "dimmed the wrong cells");
 }
 
+static void
+test_paint_field (void)
+{
+	TuiModal modal = { 0 };
+	StrBuf sb;
+	sb_init (&sb);
+	frame (1, 4);
+	TuiRect r = { 0, 0, 4, 1 };
+	tui_paint_field (r, NULL, &sb, 0, "hint", false);
+	CHECK (strcmp (row_text (0), "hint") == 0, "empty unfocused field shows placeholder");
+	sb_add (&sb, "中abc");
+	tui_paint_field (r, &modal, &sb, sb.len, NULL, false);
+	CHECK (strcmp (row_text (0), "abc ") == 0 && modal.cursor_on && modal.cursor_x == 3,
+	       "scroll past a whole wide character to leave room for the cursor");
+	tui_paint_field (r, &modal, &sb, strlen ("中a"), NULL, true);
+	CHECK (strcmp (row_text (0), "••••") == 0 && modal.cursor_x == 2,
+	       "masked cursor and bullets count characters, not bytes or columns");
+	sb_free (&sb);
+}
+
+static void
+test_edit_field (void)
+{
+	StrBuf sb;
+	sb_init (&sb);
+	sb_add (&sb, "a\nbc\nd");
+	size_t pos = 3;
+	Utf8Pending utf8 = { { 0 }, 0, 0 };
+	for (const unsigned char *s = (const unsigned char *) "中"; *s; s++)
+		tui_edit_field (&sb, &pos, &utf8, *s, true);
+	CHECK (pos == 6 && strcmp (sb.s, "a\nb中c\nd") == 0, "UTF-8 insertion in the middle");
+	tui_edit_field (&sb, &pos, &utf8, KBD_LEFT, true);
+	CHECK (pos == 3, "left skips a whole character");
+	tui_edit_field (&sb, &pos, &utf8, KBD_DEL, true);
+	tui_edit_field (&sb, &pos, &utf8, KBD_END, true);
+	tui_edit_field (&sb, &pos, &utf8, KBD_CTRL | 'k', true);
+	CHECK (pos == 4 && strcmp (sb.s, "a\nbcd") == 0, "kill at line end joins lines");
+	tui_edit_field (&sb, &pos, &utf8, KBD_HOME, true);
+	CHECK (pos == 2, "body home stops at newline");
+	tui_edit_field (&sb, &pos, &utf8, KBD_HOME, false);
+	CHECK (pos == 0, "single field home goes to start");
+	sb_free (&sb);
+}
+
 int
 main (void)
 {
 	setlocale (LC_ALL, "C.UTF-8");
+	test_paint_field ();
+	test_edit_field ();
 	test_flex ();
 	test_text ();
 	test_panel ();

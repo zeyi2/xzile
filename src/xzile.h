@@ -118,6 +118,8 @@ typedef struct {
 } StrBuf;
 
 void sb_init (StrBuf *sb);
+/* Replace [from, to) with external bytes and leave *pos after the insertion. */
+void sb_splice (StrBuf *sb, size_t *pos, size_t from, size_t to, const char *s, size_t n);
 void sb_addn (StrBuf *sb, const char *s, size_t n);
 void sb_add (StrBuf *sb, const char *s);
 void sb_addc (StrBuf *sb, char c);
@@ -1171,6 +1173,7 @@ void term_minibuf_enter (void);
 void term_minibuf_leave (void);
 void minibuf_set_reserved_height (size_t h);
 char *minibuf_sanitize_paste (const char *s, size_t len, size_t *out_len);
+char *minibuf_take_paste (Keystroke key, size_t *len);
 
 /*--------------------------------------------------------------------------
  * Picker (picker.c, selectors.c).
@@ -1595,6 +1598,7 @@ void speech_after_command (void);
    current buffer. */
 void speech_set_target (SpeechTargetFn fn, void *data);
 bool speech_active (void);
+bool speech_key (Keystroke first, Keystroke second);
 
 /* The waveform the speech panel drew in the last redisplay, for
    xzile-gui to paint in pixels over the blank cells it left there:

@@ -93,6 +93,23 @@ minibuf_sanitize_paste (const char *s, size_t len, size_t *out_len)
 	return sb_take (&sb);
 }
 
+char *
+minibuf_take_paste (Keystroke key, size_t *len)
+{
+	if (key == KBD_BRACKETED_PASTE) {
+		char *text = term_take_pending_paste ();
+		char *s = minibuf_sanitize_paste (text, text ? strlen (text) : 0, len);
+		free (text);
+		return s;
+	}
+	kill_ring_take_clipboard ();
+	char *s = minibuf_sanitize_paste (kill_ring_text ? kill_ring_text->text : NULL,
+					 kill_ring_text ? kill_ring_text->len : 0, len);
+	if (*len == 0)
+		ding ();
+	return s;
+}
+
 static void
 draw_read (const char *prompt, const char *val, size_t prompt_len, const char *match,
 	   size_t pointo, bool mark_active, size_t mark)
@@ -453,32 +470,13 @@ term_minibuf_read (const char *prompt, const char *val, long pos, Completion *cp
 			st.mark_active = false;
 			break;
 		case KBD_CTRL | 'y':
-			st.accum.n = 0;
-			kill_ring_take_clipboard ();
-			if (kill_ring_text != NULL && kill_ring_text->len > 0) {
-				size_t ins_len;
-				char *ins = minibuf_sanitize_paste (kill_ring_text->text, kill_ring_text->len, &ins_len);
-				if (ins_len > 0) {
-					splice (&st, st.pos, st.pos, ins, ins_len);
-					st.pos += ins_len;
-				} else
-					ding ();
-				free (ins);
-			} else
-				ding ();
-			st.mark_active = false;
-			break;
 		case KBD_BRACKETED_PASTE: {
 			st.accum.n = 0;
-			char *text = term_take_pending_paste ();
-			if (text != NULL && text[0] != '\0') {
-				size_t ins_len;
-				char *ins = minibuf_sanitize_paste (text, strlen (text), &ins_len);
-				if (ins_len > 0) {
-					splice (&st, st.pos, st.pos, ins, ins_len);
-					st.pos += ins_len;
-				}
-				free (ins);
+			size_t ins_len;
+			char *text = minibuf_take_paste (c, &ins_len);
+			if (ins_len > 0) {
+				splice (&st, st.pos, st.pos, text, ins_len);
+				st.pos += ins_len;
 			}
 			free (text);
 			st.mark_active = false;

@@ -148,6 +148,30 @@ void tui_overlay_push (void (*draw) (void *data), void *data);
 void tui_overlay_pop (void (*draw) (void *data), void *data);
 void tui_draw_overlays (void);
 
+/* Modal forms redraw and dispatch pointer events until a key or dismissal. */
+typedef struct {
+	int cursor_y, cursor_x;
+	bool cursor_on, dismissed;
+} TuiModal;
+
+/* A centered modal with a rounded frame. Reserve key and key + 1 for
+   the backdrop and panel. The content supplies the title and footer. */
+void tui_modal_render (TuiModal *modal, TuiKey key, int min_width, int max_width, int height,
+		       TuiPanel panel, TuiNode *body);
+Keystroke tui_modal_key (TuiModal *modal, bool voice);
+
+typedef struct {
+	TuiModal *modal;
+	int focus, label_width;
+	TuiKey first_key;
+	TuiHandler on_field;
+	void *data;
+} TuiForm;
+
+TuiNode *tui_form_row (const TuiForm *form, int id, const char *label, TuiNode *control);
+TuiNode *tui_form_input (const TuiForm *form, int id, const char *label, const StrBuf *sb,
+			 size_t pos, const char *placeholder, bool mask);
+
 /* Lay out `root' in `area' and paint it. */
 void tui_render (TuiNode *root, TuiRect area);
 
@@ -247,6 +271,15 @@ void tui_region (TuiRect r, const TuiRegionSpec *spec);
 
 /* The display width of `text', of its first `len' bytes. */
 int tui_width (const char *text, size_t len);
+
+/* Pass the modal only for the focused field. */
+void tui_paint_field (TuiRect r, TuiModal *focus, const StrBuf *sb, size_t pos,
+		      const char *placeholder, bool mask);
+
+/* Edit a field at a byte offset. Return false for an unhandled key. */
+bool tui_edit_field (StrBuf *sb, size_t *pos, Utf8Pending *utf8, Keystroke k, bool multiline);
+/* Handle editing and paste; return true only when matches need refreshing. */
+bool tui_edit_filter (StrBuf *sb, size_t *pos, Utf8Pending *utf8, Keystroke key);
 
 /*--------------------------------------------------------------------------
  * The mouse.

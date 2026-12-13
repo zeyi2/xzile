@@ -863,6 +863,16 @@ speech_active (void)
 	return sp.state != IDLE;
 }
 
+bool
+speech_key (Keystroke first, Keystroke second)
+{
+	Keystroke keys[] = { first, second };
+	size_t n = second == KBD_NOKEY ? 1 : 2;
+	KeyVec kv = { keys, n, n };
+	LispFunc *f = get_function_by_keys (&kv);
+	return f != NULL && f == lisp_func_find ("speech-input");
+}
+
 void
 speech_after_command (void)
 {

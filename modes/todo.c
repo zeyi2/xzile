@@ -2316,30 +2316,6 @@ modal_active_buf (TodoModal *m, size_t **pos_out)
 }
 
 static void
-sb_splice (StrBuf *sb, size_t *pos, size_t a, size_t b, const char *ins, size_t n)
-{
-	size_t old_len = sb->len;
-	if (a > old_len) a = old_len;
-	if (b > old_len) b = old_len;
-	if (b < a) b = a;
-	size_t tail = old_len - b;
-	size_t new_len = a + n + tail;
-	if (new_len + 1 > sb->cap) {
-		size_t cap = sb->cap ? sb->cap : 64;
-		while (cap < new_len + 1)
-			cap *= 2;
-		sb->s = xrealloc (sb->s, cap);
-		sb->cap = cap;
-	}
-	memmove (sb->s + a + n, sb->s + b, tail);
-	if (n > 0)
-		memcpy (sb->s + a, ins, n);
-	sb->len = new_len;
-	sb->s[sb->len] = '\0';
-	*pos = a + n;
-}
-
-static void
 modal_speech_insert (const char *text, void *data)
 {
 	TodoModal *m = data;

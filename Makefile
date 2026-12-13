@@ -102,6 +102,7 @@ CORE_OBJS = \
 	src/term_minibuf.o \
 	src/term_redisplay.o \
 	src/tui.o \
+	src/tui_input.o \
 	src/terminal.o \
 	src/termimg.o \
 	src/theme.o \
@@ -200,7 +201,7 @@ GUI_RENDER_OBJS = modes/image_decode.o modes/pdf_render.o
 $(OBJS) src/gui.o $(GUI_MODE_OBJS) $(GUI_RENDER_OBJS) src/estr-test.o src/layout-test.o src/tui-test.o modes/preview-test.o modes/archive-test.o src/lsp-test.o src/vterm-test.o modes/amp-test.o: src/xzile.h
 src/screen.o src/term.o src/gui.o src/tui.o modes/gui_preview.o src/termimg.o: src/screen.h
 src/vterm.o src/termimg.o src/vterm-test.o: modes/preview.h
-src/tui.o src/term_redisplay.o src/picker.o src/window.o src/bind.o src/term.o src/gui.o src/tui-test.o src/speech.o src/lsp.o modes/amp_new.o: src/tui.h
+src/tui.o src/term_redisplay.o src/picker.o src/window.o src/bind.o src/term.o src/gui.o src/tui-test.o src/speech.o src/lsp.o src/tui_input.o modes/amp_new.o: src/tui.h
 src/lsp.o src/lsp_json.o src/lsp_worker.o src/lsp-test.o modes/amp.o: src/lsp.h
 modes/amp.o modes/amp_dial.o modes/amp_new.o modes/amp-test.o modes/todo.o: modes/amp.h src/lsp.h
 modes/todo.o: src/tui.h

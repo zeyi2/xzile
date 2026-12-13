@@ -402,17 +402,35 @@ sb_init (StrBuf *sb)
 	sb->s[0] = '\0';
 }
 
-void
-sb_addn (StrBuf *sb, const char *s, size_t n)
+static void
+sb_reserve (StrBuf *sb, size_t len)
 {
-	if (sb->len + n + 1 > sb->cap) {
+	if (len >= sb->cap) {
 		/* A freed or zeroed buffer has no capacity to double. */
 		if (sb->cap == 0)
 			sb->cap = 32;
-		while (sb->len + n + 1 > sb->cap)
+		while (len >= sb->cap)
 			sb->cap *= 2;
 		sb->s = xrealloc (sb->s, sb->cap);
 	}
+}
+
+void
+sb_splice (StrBuf *sb, size_t *pos, size_t from, size_t to, const char *s, size_t n)
+{
+	size_t tail = sb->len - to;
+	sb_reserve (sb, from + n + tail);
+	memmove (sb->s + from + n, sb->s + to, tail);
+	memcpy (sb->s + from, s, n);
+	*pos = from + n;
+	sb->len = *pos + tail;
+	sb->s[sb->len] = '\0';
+}
+
+void
+sb_addn (StrBuf *sb, const char *s, size_t n)
+{
+	sb_reserve (sb, sb->len + n);
 	memcpy (sb->s + sb->len, s, n);
 	sb->len += n;
 	sb->s[sb->len] = '\0';
