@@ -456,6 +456,31 @@ EOF
 errors=$(HOME="$home" "$XZILE" -q --load "$work/ui.el" </dev/null 2>&1 >/dev/null)
 [ $? -eq 0 ] && [ -z "$errors" ] || { echo "XZile *Mail* Dired interactive test failed: $errors"; exit 1; }
 
+# Marking advances point. The delete prompt must name the marked message.
+cat > "$work/list-mail" <<'EOF'
+#!/bin/sh
+[ "$1" = list ] || exit 1
+echo "$@" >> "$HOME/list-args"
+echo '{"messages":[{"uid":8,"subject":"MarkedSubject"},{"uid":2,"subject":"OtherSubject"}]}'
+EOF
+chmod +x "$work/list-mail"
+cat > "$work/delete.el" <<EOF
+(setq mail-program "$work/list-mail")
+(execute-kbd-macro "\C-xmmDn\C-x\C-c")
+EOF
+HOME="$home" "$XZILE" -q --load "$work/delete.el" </dev/null >"$work/screen" || exit 1
+grep -Fq "MarkedSubject'?" "$work/screen" || { echo "delete prompt named the wrong message"; exit 1; }
+
+# The search pill is the eleventh button. Activate its final byte via RET.
+cat > "$work/clear.el" <<EOF
+(setq mail-program "$work/list-mail")
+(execute-kbd-macro "\C-xm/needle\RET\M-xgoto-line\RET2\RET\C-e\C-b\RET\C-x\C-c")
+EOF
+: > "$home/list-args"
+HOME="$home" "$XZILE" -q --load "$work/clear.el" </dev/null >/dev/null || exit 1
+grep -q -- '--query needle' "$home/list-args" || { echo "search never applied"; exit 1; }
+tail -1 "$home/list-args" | grep -q -- '--query' && { echo "search pill did not clear the query"; exit 1; }
+
 # 4. Verify session persistence of *Mail* buffer.
 cat > "$work/sess.el" <<'EOF'
 (execute-kbd-macro "\C-xm\C-x\C-c")

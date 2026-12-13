@@ -138,14 +138,9 @@ enum IndexLineKind {
 	IL_INFO,
 };
 
-#define INDEX_MAX_CHIPS 10
 typedef struct {
 	enum IndexLineKind kind;
 	size_t msg_idx;		/* Index into index->msgs, for IL_MSG. */
-	size_t chip_start[INDEX_MAX_CHIPS];
-	size_t chip_end[INDEX_MAX_CHIPS];
-	int chip_action[INDEX_MAX_CHIPS];
-	size_t nchips;
 	/* Byte spans within IL_MSG for precise syntax coloring. */
 	size_t dot_start, dot_end;
 	size_t flag_start, flag_end;
@@ -155,20 +150,6 @@ typedef struct {
 	size_t subj_start, subj_end;
 	size_t date_start, date_end;
 } IndexLine;
-
-enum IndexChipAct {
-	ICA_FILTER_ALL = 1,
-	ICA_FILTER_UNREAD,
-	ICA_FILTER_STARRED,
-	ICA_COMPOSE,
-	ICA_SYNC,
-	ICA_SEARCH,
-	ICA_OLDER,
-	ICA_FOLDER,
-	ICA_SETUP,
-	ICA_HELP,
-	ICA_CLEAR_SEARCH,
-};
 
 /* Line metadata for *Mail View* reader. */
 enum ViewLineKind {
@@ -194,33 +175,17 @@ enum ViewLineKind {
 #define VIEW_MAX_LINKS 10
 typedef struct {
 	enum ViewLineKind kind;
+	ListingLinks links;
 	size_t key_start, key_end;	/* Header label inside box. */
 	size_t val_start, val_end;	/* Header value inside box. */
 	size_t badge_start, badge_end;	/* Star / unread badge on subject line. */
-	size_t link_start[VIEW_MAX_LINKS];
-	size_t link_end[VIEW_MAX_LINKS];
-	int link_kind[VIEW_MAX_LINKS];	/* 1=action, 2=attachment, 3=url */
-	int link_arg[VIEW_MAX_LINKS];
-	size_t nlinks;
 } ViewLine;
-
-enum ViewAction {
-	VA_REPLY = 1,
-	VA_REPLY_ALL,
-	VA_FORWARD,
-	VA_STAR,
-	VA_UNREAD,
-	VA_DELETE,
-	VA_ATTACH,
-	VA_HTML,
-	VA_TODO,
-	VA_CLOSE,
-};
 
 /* Unified Buffer->mail payload. */
 struct Mail {
 	enum MailBufKind kind;
 	Buffer *bp;
+	OffsetIndex rows;
 
 	/* --- MB_INDEX state --- */
 	char *email;
@@ -241,8 +206,7 @@ struct Mail {
 	size_t nmsgs;
 	size_t width;
 	IndexLine *ilines;
-	size_t nilines;
-	size_t *istarts;
+	ListingLinks toolbar;
 	long last_selected_uid;
 	Map *marks;		/* Decimal UID string -> (void *)(intptr_t)('*' or 'D'). */
 	Map *killed;		/* Decimal UID string -> (void *) 1, hidden by `k' until `g'. */
@@ -256,10 +220,6 @@ struct Mail {
 	char *load_error;
 	size_t vwidth;
 	ViewLine *vlines;
-	size_t nvlines;
-	size_t *vstarts;
-	char **urls;
-	size_t nurls;
 
 	/* --- MB_COMPOSE state --- */
 	char *in_reply_to;
@@ -402,9 +362,7 @@ run_helper_sync (const char *const *argv, StrBuf *out, int *exit_code)
 static char *
 write_secret_temp_json (const char *json_text, size_t len)
 {
-	char *home = get_home_dir ();
-	char *dir = path_join (home, ".xzile.d");
-	free (home);
+	char *dir = state_dir ();
 	mkdir (dir, 0700);
 	char *tmpl = xasprintf ("%s/.mail-tmp-%ld-XXXXXX", dir, (long) getpid ());
 	free (dir);
@@ -414,20 +372,12 @@ write_secret_temp_json (const char *json_text, size_t len)
 		return NULL;
 	}
 	fchmod (fd, 0600);
-	size_t off = 0;
-	while (off < len) {
-		ssize_t w = write (fd, json_text + off, len - off);
-		if (w < 0) {
-			if (errno == EINTR)
-				continue;
-			close (fd);
-			unlink (tmpl);
-			free (tmpl);
-			return NULL;
-		}
-		off += (size_t) w;
+	bool wrote = write_all (fd, json_text, len) == 0;
+	if (close (fd) != 0 || !wrote) {
+		unlink (tmpl);
+		free (tmpl);
+		return NULL;
 	}
-	close (fd);
 	return tmpl;
 }
 
@@ -465,57 +415,38 @@ json_bool_or (const Json *obj, const char *key, bool def)
  *--------------------------------------------------------------------------*/
 
 static void
-sb_add_fitted (StrBuf *sb, const char *text, int max_cols, bool pad_right)
-{
-	if (max_cols <= 0)
-		return;
-	const char *s = text != NULL ? text : "";
-	size_t len = strlen (s);
-	int total_w = tui_width (s, len);
-	if (total_w <= max_cols) {
-		sb_addn (sb, s, len);
-		if (pad_right) {
-			for (int i = total_w; i < max_cols; i++)
-				sb_addc (sb, ' ');
-		}
-		return;
-	}
-	const char *ell = tui_unicode () ? "\xe2\x80\xa6" : ".";
-	int ell_w = 1;
-	int target = max_cols - ell_w;
-	if (target < 0)
-		target = 0;
-	size_t pos = 0;
-	int col = 0;
-	while (pos < len) {
-		size_t clen = 0;
-		uint32_t cp = utf8_decode (s, len, pos, &clen);
-		if (clen == 0)
-			clen = 1;
-		int cw = utf8_char_display_width (cp);
-		if (cw < 0)
-			cw = 0;
-		if (col + cw > target)
-			break;
-		sb_addn (sb, s + pos, clen);
-		col += cw;
-		pos += clen;
-	}
-	if (max_cols >= ell_w) {
-		sb_add (sb, ell);
-		col += ell_w;
-	}
-	if (pad_right) {
-		for (int i = col; i < max_cols; i++)
-			sb_addc (sb, ' ');
-	}
-}
-
-static void
 sb_add_spaces (StrBuf *sb, int n)
 {
 	for (int i = 0; i < n; i++)
 		sb_addc (sb, ' ');
+}
+
+static void
+sb_add_fitted (StrBuf *sb, const char *text, int width)
+{
+	if (width <= 0)
+		return;
+	const char *s = text != NULL ? text : "";
+	size_t len = strlen (s);
+	int used = tui_width (s, len);
+	if (used <= width)
+		sb_addn (sb, s, len);
+	else {
+		used = 0;
+		size_t pos = 0;
+		while (pos < len) {
+			size_t next = utf8_next_char (s, len, pos);
+			int cells = tui_width (s + pos, next - pos);
+			if (used + cells >= width)
+				break;
+			used += cells;
+			pos = next;
+		}
+		sb_addn (sb, s, pos);
+		sb_add (sb, tui_unicode () ? "…" : ".");
+		used++;
+	}
+	sb_add_spaces (sb, width - used);
 }
 
 static void
@@ -616,9 +547,7 @@ open_url_external (const char *url)
 		return;
 	}
 	const char *argv[] = { opener, url, NULL };
-	Process *p = process_start (argv, NULL, NULL, false, 0, 0, NULL, NULL, NULL, NULL);
-	if (p != NULL)
-		process_set_background (p);
+	process_launch (argv, NULL);
 	free (opener);
 	minibuf_write ("Opening %s", url);
 }
@@ -677,13 +606,11 @@ mail_detail_free (MailDetail *d)
 }
 
 static void
-mail_view_clear_urls (Mail *vv)
+mail_view_clear_links (Mail *vv)
 {
-	for (size_t i = 0; i < vv->nurls; i++)
-		free (vv->urls[i]);
-	free (vv->urls);
-	vv->urls = NULL;
-	vv->nurls = 0;
+	for (size_t i = 0; i < vv->rows.n; i++)
+		free (vv->vlines[i].links.items);
+	vv->rows.n = 0;
 }
 
 static void
@@ -702,29 +629,13 @@ mail_apply_clean_vars (Buffer *bp, bool truncate, bool no_linenum)
  * Line lookup helpers
  *--------------------------------------------------------------------------*/
 
-static size_t
-index_line_at (const Mail *mv, size_t off)
-{
-	if (mv == NULL || mv->nilines == 0 || mv->istarts == NULL)
-		return 0;
-	size_t lo = 0, hi = mv->nilines;
-	while (lo + 1 < hi) {
-		size_t mid = lo + (hi - lo) / 2;
-		if (mv->istarts[mid] <= off)
-			lo = mid;
-		else
-			hi = mid;
-	}
-	return lo;
-}
-
 static MailSummary *
 index_current_msg (Mail *mv)
 {
-	if (mv == NULL || mv->nilines == 0 || !buffer_is_live (mv->bp))
+	if (mv == NULL || mv->kind != MB_INDEX || mv->rows.n == 0 || !buffer_is_live (mv->bp))
 		return NULL;
-	size_t idx = index_line_at (mv, buffer_pt (mv->bp));
-	if (idx >= mv->nilines || mv->ilines[idx].kind != IL_MSG)
+	size_t idx = offset_index_at (&mv->rows, buffer_pt (mv->bp));
+	if (idx >= mv->rows.n || mv->ilines[idx].kind != IL_MSG)
 		return NULL;
 	size_t mi = mv->ilines[idx].msg_idx;
 	if (mi >= mv->nmsgs)
@@ -737,22 +648,6 @@ index_current_uid (Mail *mv)
 {
 	MailSummary *m = index_current_msg (mv);
 	return m != NULL ? m->uid : 0;
-}
-
-static size_t
-view_line_at (const Mail *vv, size_t off)
-{
-	if (vv == NULL || vv->nvlines == 0 || vv->vstarts == NULL)
-		return 0;
-	size_t lo = 0, hi = vv->nvlines;
-	while (lo + 1 < hi) {
-		size_t mid = lo + (hi - lo) / 2;
-		if (vv->vstarts[mid] <= off)
-			lo = mid;
-		else
-			hi = mid;
-	}
-	return lo;
 }
 
 /*--------------------------------------------------------------------------
@@ -834,9 +729,9 @@ count_index_marks (const Mail *mv, size_t *nstar, size_t *ndel)
 static void
 goto_subject_line (Mail *mv, size_t idx)
 {
-	if (mv == NULL || !buffer_is_live (mv->bp) || idx >= mv->nilines)
+	if (mv == NULL || !buffer_is_live (mv->bp) || idx >= mv->rows.n)
 		return;
-	size_t off = mv->istarts[idx];
+	size_t off = mv->rows.starts[idx];
 	if (mv->ilines[idx].kind == IL_MSG) {
 		off += mv->ilines[idx].subj_start;
 		if (mv->ilines[idx].msg_idx < mv->nmsgs)
@@ -849,61 +744,56 @@ goto_subject_line (Mail *mv, size_t idx)
 static void
 set_index_line_mark (Mail *mv, size_t idx, char c)
 {
-	if (mv == NULL || !buffer_is_live (mv->bp) || idx >= mv->nilines)
+	if (mv == NULL || !buffer_is_live (mv->bp) || idx >= mv->rows.n)
 		return;
 	if (mv->ilines[idx].kind != IL_MSG || mv->ilines[idx].msg_idx >= mv->nmsgs)
 		return;
 	long uid = mv->msgs[mv->ilines[idx].msg_idx].uid;
 	set_uid_mark (mv, uid, c);
-	size_t lo = mv->istarts[idx];
-	if (lo < buffer_length (mv->bp) && buffer_get_char (mv->bp, lo) != c) {
-		size_t pt = buffer_pt (mv->bp);
-		bool old_ro = mv->bp->readonly;
-		mv->bp->readonly = false;
-		buffer_goto_offset (mv->bp, lo);
-		buffer_replace_estr (mv->bp, 1, ev_of (&c, 1, eol_lf));
-		buffer_goto_offset (mv->bp, pt);
-		mv->bp->readonly = old_ro;
-		mv->bp->modified = false;
-	}
+	buffer_set_row_mark (mv->bp, mv->rows.starts[idx], c);
 }
 
-static size_t
-collect_marked_uids (const Mail *mv, char mark, long **out_uids)
+typedef struct {
+	long *uids; /* In mv->msgs order. */
+	size_t n;
+	const char *subject;
+	bool any_unread, any_unstarred;
+} MailTargets;
+
+static void
+add_target (MailTargets *t, const MailSummary *ms)
 {
-	*out_uids = NULL;
-	if (mv == NULL)
-		return 0;
-	long *v = NULL;
-	size_t n = 0;
+	t->uids[t->n++] = ms->uid;
+	t->subject = ms->subject;
+	t->any_unread |= !ms->seen;
+	t->any_unstarred |= !ms->flagged;
+}
+
+/* Only `*' falls back to point. Never delete an unflagged message for `x'. */
+static MailTargets
+mail_targets (Mail *mv, char mark)
+{
+	MailTargets t = { 0 };
+	if (mv == NULL || mv->kind != MB_INDEX)
+		return t;
 	for (size_t i = 0; i < mv->nmsgs; i++) {
-		if (uid_is_killed (mv, mv->msgs[i].uid))
+		const MailSummary *ms = &mv->msgs[i];
+		if (uid_is_killed (mv, ms->uid) || uid_mark (mv, ms->uid) != mark)
 			continue;
-		if (uid_mark (mv, mv->msgs[i].uid) == mark) {
-			v = xrealloc (v, (n + 1) * sizeof *v);
-			v[n++] = mv->msgs[i].uid;
+		if (t.n == 0)
+			t.uids = xmalloc (mv->nmsgs * sizeof *t.uids);
+		add_target (&t, ms);
+	}
+	if (t.n == 0 && mark == '*') {
+		MailSummary *ms = index_current_msg (mv);
+		if (ms == NULL)
+			minibuf_error ("No message on this line");
+		else {
+			t.uids = xmalloc (sizeof *t.uids);
+			add_target (&t, ms);
 		}
 	}
-	*out_uids = v;
-	return n;
-}
-
-/* Dired rule: operate on `*'-marked messages, or else the message at point. */
-static size_t
-collect_target_uids (Mail *mv, long **out_uids)
-{
-	size_t n = collect_marked_uids (mv, '*', out_uids);
-	if (n > 0)
-		return n;
-	MailSummary *ms = index_current_msg (mv);
-	if (ms == NULL) {
-		minibuf_error ("No message on this line");
-		return 0;
-	}
-	long *v = xmalloc (sizeof *v);
-	v[0] = ms->uid;
-	*out_uids = v;
-	return 1;
+	return t;
 }
 
 static char *
@@ -1095,15 +985,6 @@ mail_job_unlink_free (MailJob *j)
 	free (j->folder);
 	free (j->extra);
 	free (j);
-}
-
-static void
-mail_job_output (Process *p, const char *data, size_t len, void *owner)
-{
-	(void) p;
-	MailJob *j = owner;
-	if (j->out.len < MAIL_MAX_OUTPUT)
-		sb_addn (&j->out, data, MIN (len, MAIL_MAX_OUTPUT - j->out.len));
 }
 
 static char *
@@ -1309,16 +1190,11 @@ mail_job_start (enum MailJobKind kind, const char *const *argv, const char *fold
 	j->target_bp = target_bp;
 	sb_init (&j->out);
 
-	Process *proc = process_start (argv, NULL, NULL, false, 0, 0, NULL, mail_job_output, mail_job_exit, j);
-	if (proc == NULL) {
-		sb_free (&j->out);
-		free (j->folder);
-		free (j->extra);
-		free (j);
+	j->proc = process_capture (argv, NULL, NULL, &j->out, MAIL_MAX_OUTPUT, true, mail_job_exit, j);
+	if (j->proc == NULL) {
+		mail_job_unlink_free (j);
 		return NULL;
 	}
-	process_set_background (proc);
-	j->proc = proc;
 	j->next = mail_jobs;
 	mail_jobs = j;
 	return j;
@@ -1371,29 +1247,26 @@ mail_start_sync (Mail *mv, bool older)
 static void
 index_push_line (Mail *mv, StrBuf *buf, const char *line, const IndexLine *meta)
 {
-	size_t idx = mv->nilines;
-	mv->ilines = xrealloc (mv->ilines, (idx + 1) * sizeof *mv->ilines);
-	mv->istarts = xrealloc (mv->istarts, (idx + 2) * sizeof *mv->istarts);
-	mv->ilines[idx] = *meta;
-	mv->istarts[idx] = buf->len;
-	sb_add (buf, line);
-	sb_addc (buf, '\n');
-	mv->istarts[idx + 1] = buf->len;
-	mv->nilines = idx + 1;
+	mv->ilines = listing_add_line (&mv->rows, buf, line, mv->ilines, sizeof *mv->ilines);
+	mv->ilines[mv->rows.n - 1] = *meta;
 }
 
+typedef struct {
+	const char *label, *face, *command;
+} MailAction;
+
 static void
-index_add_chip (StrBuf *lb, IndexLine *m, const char *label, int action)
+mail_actions (ListingLinks *links, StrBuf *line, const MailAction *actions, size_t n)
 {
-	if (m->nchips >= INDEX_MAX_CHIPS) {
-		sb_add (lb, label);
-		return;
+	bool first = true;
+	for (size_t i = 0; i < n; i++) {
+		if (actions[i].label == NULL)
+			continue;
+		if (!first)
+			sb_add (line, "  ");
+		listing_button (links, line, actions[i].label, actions[i].face, actions[i].command, NULL);
+		first = false;
 	}
-	size_t k = m->nchips++;
-	m->chip_start[k] = lb->len;
-	sb_add (lb, label);
-	m->chip_end[k] = lb->len;
-	m->chip_action[k] = action;
 }
 
 static void
@@ -1406,11 +1279,8 @@ mail_index_render (Mail *mv, long keep_uid)
 	mv->width = width;
 	bool u = tui_unicode ();
 
-	free (mv->ilines);
-	free (mv->istarts);
-	mv->ilines = NULL;
-	mv->istarts = NULL;
-	mv->nilines = 0;
+	mv->rows.n = 0;
+	mv->toolbar.n = 0;
 
 	StrBuf sb;
 	sb_init (&sb);
@@ -1486,47 +1356,27 @@ mail_index_render (Mail *mv, long keep_uid)
 		m.kind = IL_TOOLBAR;
 		StrBuf lb;
 		sb_init (&lb);
-		sb_addc (&lb, ' ');
-
-		char buf[64];
-		snprintf (buf, sizeof buf, mv->filter == MF_ALL ? "[All]" : " All ");
-		index_add_chip (&lb, &m, buf, ICA_FILTER_ALL);
-		sb_addc (&lb, ' ');
-
-		if (mv->unread_count > 0)
-			snprintf (buf, sizeof buf, mv->filter == MF_UNREAD ? "[Unread %ld]" : " Unread %ld ",
-				  mv->unread_count);
-		else
-			snprintf (buf, sizeof buf, mv->filter == MF_UNREAD ? "[Unread]" : " Unread ");
-		index_add_chip (&lb, &m, buf, ICA_FILTER_UNREAD);
-		sb_addc (&lb, ' ');
-
-		if (mv->starred_count > 0)
-			snprintf (buf, sizeof buf, mv->filter == MF_STARRED ? "[Starred %ld]" : " Starred %ld ",
-				  mv->starred_count);
-		else
-			snprintf (buf, sizeof buf, mv->filter == MF_STARRED ? "[Starred]" : " Starred ");
-		index_add_chip (&lb, &m, buf, ICA_FILTER_STARRED);
-
-		sb_add (&lb, u ? "  \xe2\x94\x82  " : "  |  ");
-		index_add_chip (&lb, &m, "[+ Compose]", ICA_COMPOSE);
-		sb_add (&lb, "  ");
-		index_add_chip (&lb, &m, "[g Sync]", ICA_SYNC);
-		sb_add (&lb, "  ");
-		index_add_chip (&lb, &m, "[/ Search]", ICA_SEARCH);
-		sb_add (&lb, "  ");
-		index_add_chip (&lb, &m, "[L Older]", ICA_OLDER);
-		sb_add (&lb, "  ");
-		index_add_chip (&lb, &m, "[^ Folder]", ICA_FOLDER);
-		sb_add (&lb, "  ");
-		index_add_chip (&lb, &m, "[S Setup]", ICA_SETUP);
-		sb_add (&lb, "  ");
-		index_add_chip (&lb, &m, "[?]", ICA_HELP);
-
+		const ListingFilter filters[MF_COUNT] = {
+			{ "All", "mail-filter-all", NULL, 0 },
+			{ "Unread", "mail-filter-unread", NULL, mv->unread_count },
+			{ "Starred", "mail-filter-starred", NULL, mv->starred_count },
+		};
+		listing_filters (&mv->toolbar, &lb, filters, MF_COUNT, mv->filter);
+		sb_add (&lb, u ? "  │  " : "  |  ");
+		static const MailAction actions[] = {
+			{ "[+ Compose]", FACE_SUCCESS, "mail-compose" },
+			{ "[g Sync]", FACE_LINK, NULL }, /* Unlike keyboard refresh, keep hidden rows. */
+			{ "[/ Search]", FACE_LINK, "mail-search" },
+			{ "[L Older]", FACE_LINK, "mail-load-older" },
+			{ "[^ Folder]", FACE_LINK, "mail-switch-folder" },
+			{ "[S Setup]", FACE_LINK, "mail-setup" },
+			{ "[?]", FACE_LINK, "mail-help" },
+		};
+		mail_actions (&mv->toolbar, &lb, actions, sizeof actions / sizeof *actions);
 		if (mv->query != NULL && mv->query[0] != '\0') {
 			sb_add (&lb, "   ");
 			char *qpill = xasprintf ("filter:%s [x]", mv->query);
-			index_add_chip (&lb, &m, qpill, ICA_CLEAR_SEARCH);
+			listing_button (&mv->toolbar, &lb, qpill, FACE_WARNING, "mail-clear-search", NULL);
 			free (qpill);
 		}
 		if (mv->threaded)
@@ -1597,7 +1447,7 @@ mail_index_render (Mail *mv, long keep_uid)
 			if (uid_is_killed (mv, ms->uid))
 				continue;
 			if (keep_uid > 0 && ms->uid == keep_uid && target_line == 0)
-				target_line = mv->nilines;
+				target_line = mv->rows.n;
 
 			IndexLine m;
 			memset (&m, 0, sizeof m);
@@ -1641,7 +1491,7 @@ mail_index_render (Mail *mv, long keep_uid)
 			m.sender_start = lb.len;
 			const char *who = (ms->from_name != NULL && ms->from_name[0] != '\0')
 				? ms->from_name : ms->from_addr;
-			sb_add_fitted (&lb, who, sender_w, true);
+			sb_add_fitted (&lb, who, sender_w);
 			m.sender_end = lb.len;
 
 			sb_add (&lb, "  ");
@@ -1670,7 +1520,7 @@ mail_index_render (Mail *mv, long keep_uid)
 			if (rem_subj < 8)
 				rem_subj = 8;
 			m.subj_start = lb.len;
-			sb_add_fitted (&lb, ms->subject, rem_subj, true);
+			sb_add_fitted (&lb, ms->subject, rem_subj);
 			m.subj_end = lb.len;
 
 			sb_add (&lb, "  ");
@@ -1696,25 +1546,18 @@ mail_index_render (Mail *mv, long keep_uid)
 		}
 	}
 
-	Buffer *bp = mv->bp;
-	bool old_ro = bp->readonly;
-	bp->readonly = false;
-	bp->noundo = true;
-	buffer_goto_offset (bp, 0);
-	buffer_replace_estr (bp, buffer_length (bp), ev_of (sb.s != NULL ? sb.s : "", sb.len, eol_lf));
-	bp->readonly = old_ro;
-	bp->modified = false;
+	buffer_replace_listing (mv->bp, ev_of (sb.s, sb.len, eol_lf));
 	sb_free (&sb);
 
 	if (target_line == 0) {
-		for (size_t i = 0; i < mv->nilines; i++) {
+		for (size_t i = 0; i < mv->rows.n; i++) {
 			if (mv->ilines[i].kind == IL_MSG) {
 				target_line = i;
 				break;
 			}
 		}
 	}
-	if (target_line < mv->nilines)
+	if (target_line < mv->rows.n)
 		goto_subject_line (mv, target_line);
 	thisflag |= FLAG_NEED_RESYNC;
 }
@@ -1726,37 +1569,15 @@ mail_index_render (Mail *mv, long keep_uid)
 static void
 view_push_line (Mail *vv, StrBuf *buf, const char *line, const ViewLine *meta)
 {
-	size_t idx = vv->nvlines;
-	vv->vlines = xrealloc (vv->vlines, (idx + 1) * sizeof *vv->vlines);
-	vv->vstarts = xrealloc (vv->vstarts, (idx + 2) * sizeof *vv->vstarts);
-	vv->vlines[idx] = *meta;
-	vv->vstarts[idx] = buf->len;
-	sb_add (buf, line);
-	sb_addc (buf, '\n');
-	vv->vstarts[idx + 1] = buf->len;
-	vv->nvlines = idx + 1;
+	vv->vlines = listing_add_line (&vv->rows, buf, line, vv->vlines, sizeof *vv->vlines);
+	vv->vlines[vv->rows.n - 1] = *meta;
 }
 
 static void
-view_add_link (StrBuf *lb, ViewLine *m, const char *text, int kind, int arg)
-{
-	if (m->nlinks >= VIEW_MAX_LINKS) {
-		sb_add (lb, text);
-		return;
-	}
-	size_t k = m->nlinks++;
-	m->link_start[k] = lb->len;
-	sb_add (lb, text);
-	m->link_end[k] = lb->len;
-	m->link_kind[k] = kind;
-	m->link_arg[k] = arg;
-}
-
-static void
-view_detect_urls (Mail *vv, const char *line, size_t len, ViewLine *m)
+view_detect_urls (const char *line, size_t len, ViewLine *m)
 {
 	size_t i = 0;
-	while (i + 8 < len && m->nlinks < VIEW_MAX_LINKS) {
+	while (i + 8 < len && m->links.n < VIEW_MAX_LINKS) {
 		const char *p = NULL;
 		if (len - i >= 8 && strncmp (line + i, "https://", 8) == 0)
 			p = line + i;
@@ -1776,53 +1597,157 @@ view_detect_urls (Mail *vv, const char *line, size_t len, ViewLine *m)
 		}
 		while (end > start && strchr (".,;:!?", line[end - 1]) != NULL)
 			end--;
-		if (end > start + 10) {
-			vv->urls = xrealloc (vv->urls, (vv->nurls + 1) * sizeof *vv->urls);
-			int uidx = (int) vv->nurls;
-			vv->urls[vv->nurls++] = xstrndup (line + start, end - start);
-			size_t k = m->nlinks++;
-			m->link_start[k] = start;
-			m->link_end[k] = end;
-			m->link_kind[k] = 3;
-			m->link_arg[k] = uidx;
-		}
+		if (end > start + 10)
+			listing_add_link (&m->links, (ListingLink) { { start, end }, FACE_LINK, NULL, NULL });
 		i = end > i ? end : i + 1;
 	}
 }
 
 static void
-view_push_box_row (Mail *vv, StrBuf *sb, int inner_w, const char *label, const char *value,
-		   const char *badge, bool u)
+view_rule (Mail *vv, StrBuf *sb, int width, enum ViewLineKind kind)
 {
-	ViewLine m;
-	memset (&m, 0, sizeof m);
-	m.kind = VL_BOX_ROW;
-	StrBuf lb;
-	sb_init (&lb);
-	sb_add (&lb, u ? " \xe2\x94\x82 " : " | ");
-	m.key_start = lb.len;
-	sb_add_fitted (&lb, label, 8, true);
-	m.key_end = lb.len;
-	sb_add (&lb, " ");
+	bool u = tui_unicode ();
+	StrBuf line;
+	sb_init (&line);
+	sb_addc (&line, ' ');
+	if (kind != VL_HR)
+		sb_add (&line, !u ? "+" : kind == VL_BOX_TOP ? "╭" : "╰");
+	sb_add_repeat (&line, u ? "─" : "-", width);
+	if (kind != VL_HR)
+		sb_add (&line, !u ? "+" : kind == VL_BOX_TOP ? "╮" : "╯");
+	view_push_line (vv, sb, line.s, &(ViewLine) { .kind = kind });
+	sb_free (&line);
+}
 
-	int badge_w = (badge != NULL && badge[0] != '\0') ? tui_width (badge, strlen (badge)) + 2 : 0;
-	int val_w = inner_w - 2 - 9 - badge_w;
-	if (val_w < 10)
-		val_w = 10;
-
-	m.val_start = lb.len;
-	sb_add_fitted (&lb, value != NULL ? value : "", val_w, true);
-	m.val_end = lb.len;
-
-	if (badge_w > 0) {
-		sb_add (&lb, "  ");
-		m.badge_start = lb.len;
-		sb_add (&lb, badge);
-		m.badge_end = lb.len;
+static void
+view_attachments (const MailDetail *d, StrBuf *line, ListingLinks *links, int room)
+{
+	for (size_t i = 0; i < d->natts && i < VIEW_MAX_LINKS; i++) {
+		char size[24];
+		format_size_human (d->atts[i].size_bytes, size);
+		char *pill = xasprintf ("[%zu: %s (%s)]", i + 1, d->atts[i].filename, size);
+		int width = tui_width (pill, strlen (pill));
+		if (i && width + 2 > room) {
+			free (pill);
+			break;
+		}
+		if (i) {
+			sb_add (line, "  ");
+			room -= 2;
+		}
+		size_t start = line->len;
+		if (width > room)
+			sb_add_fitted (line, pill, room);
+		else
+			sb_add (line, pill);
+		listing_add_link (links, (ListingLink) { { start, line->len }, FACE_LINK, NULL, NULL });
+		room -= width;
+		free (pill);
 	}
-	sb_add (&lb, u ? " \xe2\x94\x82" : " |");
-	view_push_line (vv, sb, lb.s, &m);
-	sb_free (&lb);
+	sb_add_spaces (line, room);
+}
+
+static void
+view_card (Mail *vv, StrBuf *sb, int width, const char *from, const char *badge)
+{
+	const MailDetail *d = vv->detail;
+	enum CardField { SUBJECT, REQUIRED, OPTIONAL, ATTACHMENTS };
+	const struct { const char *label, *value; enum CardField kind; } rows[] = {
+		{ "Subject", d->subject, SUBJECT }, { "From", from, REQUIRED },
+		{ "To", d->to_addr, OPTIONAL }, { "Cc", d->cc_addr, OPTIONAL },
+		{ "Date", d->date_raw, OPTIONAL }, { "Attach", NULL, ATTACHMENTS },
+	};
+	bool u = tui_unicode ();
+	view_rule (vv, sb, width, VL_BOX_TOP);
+	for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+		const char *value = rows[i].value;
+		enum CardField kind = rows[i].kind;
+		if ((kind == ATTACHMENTS && !d->natts) || (kind == OPTIONAL && (!value || !*value)))
+			continue;
+		ViewLine m = { .kind = VL_BOX_ROW };
+		StrBuf line;
+		sb_init (&line);
+		sb_add (&line, u ? " │ " : " | ");
+		m.key_start = line.len;
+		sb_add_fitted (&line, rows[i].label, 8);
+		m.key_end = line.len;
+		sb_addc (&line, ' ');
+		int room = width - 2 - 8 - 1; /* margins, label and gap */
+		if (kind == ATTACHMENTS)
+			view_attachments (d, &line, &m.links, room);
+		else {
+			bool show_badge = kind == SUBJECT && badge && *badge;
+			if (show_badge)
+				room -= tui_width (badge, strlen (badge)) + 2;
+			m.val_start = line.len;
+			sb_add_fitted (&line, value, room);
+			m.val_end = line.len;
+			if (show_badge) {
+				sb_add (&line, "  ");
+				m.badge_start = line.len;
+				sb_add (&line, badge);
+				m.badge_end = line.len;
+			}
+		}
+		sb_add (&line, u ? " │" : " |");
+		view_push_line (vv, sb, line.s, &m);
+		sb_free (&line);
+	}
+	view_rule (vv, sb, width, VL_BOX_BOT);
+}
+
+enum BodyState { PLAIN_BODY, IN_DIFF, IN_SIGNATURE };
+
+static enum ViewLineKind
+body_line_kind (const char *s, enum BodyState *state)
+{
+	if (str_eq (s, "--") || str_eq (s, "-- "))
+		*state = IN_SIGNATURE;
+	if (*state == IN_SIGNATURE)
+		return VL_SIG;
+	if (*s == '>') {
+		int depth = 0;
+		for (; *s == '>' || *s == ' '; s++)
+			depth += *s == '>';
+		return depth >= 3 ? VL_QUOTE3 : depth == 2 ? VL_QUOTE2 : VL_QUOTE1;
+	}
+	if (strncmp (s, "diff --git", 10) == 0 || strncmp (s, "@@ ", 3) == 0) {
+		*state = IN_DIFF;
+		return *s == '@' ? VL_DIFF_HUNK : VL_DIFF_FILE;
+	}
+	if (*state == IN_DIFF) {
+		if (strncmp (s, "--- ", 4) == 0 || strncmp (s, "+++ ", 4) == 0)
+			return VL_DIFF_FILE;
+		if (*s == '+' || *s == '-')
+			return *s == '+' ? VL_DIFF_ADD : VL_DIFF_DEL;
+	}
+	if (strncmp (s, "# ", 2) == 0 || strncmp (s, "## ", 3) == 0)
+		return VL_HEADING;
+	return strncmp (s, "──", strlen ("──")) == 0 ? VL_HR : VL_BODY;
+}
+
+static void
+view_text (Mail *vv, StrBuf *sb, const char *text, bool raw_headers)
+{
+	enum BodyState state = PLAIN_BODY;
+	StrBuf line;
+	sb_init (&line);
+	sb_addc (&line, ' ');
+	while (*text) {
+		size_t n = strcspn (text, "\n");
+		const char *next = text + n;
+		while (n && text[n - 1] == '\r')
+			n--;
+		line.len = 1;
+		line.s[1] = '\0';
+		sb_addn (&line, text, n);
+		ViewLine m = { .kind = raw_headers ? VL_RAW_HDR : body_line_kind (line.s + 1, &state) };
+		if (!raw_headers)
+			view_detect_urls (line.s, line.len, &m);
+		view_push_line (vv, sb, line.s, &m);
+		text = *next ? next + 1 : next;
+	}
+	sb_free (&line);
 }
 
 static void
@@ -1835,35 +1760,14 @@ mail_view_render (Mail *vv)
 	vv->vwidth = width;
 	bool u = tui_unicode ();
 
-	free (vv->vlines);
-	free (vv->vstarts);
-	vv->vlines = NULL;
-	vv->vstarts = NULL;
-	vv->nvlines = 0;
-	mail_view_clear_urls (vv);
+	mail_view_clear_links (vv);
 
 	StrBuf sb;
 	sb_init (&sb);
 
 	const MailDetail *d = vv->detail;
-	int box_w = (int) MIN (width > 2 ? width - 2 : 52, (size_t) 112);
-	int inner_w = box_w - 2;
-
+	int inner_w = (int) MIN (width - 2, (size_t) 112) - 2;
 	if (d != NULL) {
-		/* Top border */
-		{
-			ViewLine m;
-			memset (&m, 0, sizeof m);
-			m.kind = VL_BOX_TOP;
-			StrBuf lb;
-			sb_init (&lb);
-			sb_add (&lb, u ? " \xe2\x95\xad" : " +");
-			sb_add_repeat (&lb, u ? "\xe2\x94\x80" : "-", inner_w);
-			sb_add (&lb, u ? "\xe2\x95\xae" : "+");
-			view_push_line (vv, &sb, lb.s, &m);
-			sb_free (&lb);
-		}
-
 		/* Subject + Star/Unread/Reply badges */
 		StrBuf badge;
 		sb_init (&badge);
@@ -1877,244 +1781,58 @@ mail_view_render (Mail *vv)
 			if (badge.len > 0) sb_addc (&badge, ' ');
 			sb_add (&badge, u ? "\xe2\x97\x8f NEW" : "NEW");
 		}
-		view_push_box_row (vv, &sb, inner_w, "Subject", d->subject, badge.s, u);
-		sb_free (&badge);
 
 		/* From */
 		char *from_disp = (d->from_name[0] != '\0' && d->from_addr[0] != '\0' &&
 				   strcasecmp (d->from_name, d->from_addr) != 0)
 			? xasprintf ("%s <%s>", d->from_name, d->from_addr)
 			: xstrdup (d->from_addr[0] != '\0' ? d->from_addr : d->from_name);
-		view_push_box_row (vv, &sb, inner_w, "From", from_disp, NULL, u);
+		view_card (vv, &sb, inner_w, from_disp, badge.s);
 		free (from_disp);
-
-		if (d->to_addr != NULL && d->to_addr[0] != '\0')
-			view_push_box_row (vv, &sb, inner_w, "To", d->to_addr, NULL, u);
-		if (d->cc_addr != NULL && d->cc_addr[0] != '\0')
-			view_push_box_row (vv, &sb, inner_w, "Cc", d->cc_addr, NULL, u);
-		if (d->date_raw != NULL && d->date_raw[0] != '\0')
-			view_push_box_row (vv, &sb, inner_w, "Date", d->date_raw, NULL, u);
-
-		/* Attachments inside header card (clickable pills!) */
-		if (d->natts > 0) {
-			ViewLine m;
-			memset (&m, 0, sizeof m);
-			m.kind = VL_BOX_ROW;
-			StrBuf lb;
-			sb_init (&lb);
-			sb_add (&lb, u ? " \xe2\x94\x82 " : " | ");
-			m.key_start = lb.len;
-			sb_add_fitted (&lb, "Attach", 8, true);
-			m.key_end = lb.len;
-			sb_addc (&lb, ' ');
-			int used = 11;
-			for (size_t i = 0; i < d->natts && m.nlinks < VIEW_MAX_LINKS; i++) {
-				char sz[24];
-				format_size_human (d->atts[i].size_bytes, sz);
-				char *pill = xasprintf ("[%zu: %s (%s)]", i + 1, d->atts[i].filename, sz);
-				int pw = tui_width (pill, strlen (pill));
-				if (used + pw + 2 > inner_w && i > 0) {
-					free (pill);
-					break;
-				}
-				if (i > 0) {
-					sb_add (&lb, "  ");
-					used += 2;
-				}
-				view_add_link (&lb, &m, pill, 2, (int) i);
-				used += pw;
-				free (pill);
-			}
-			int pad = inner_w - used;
-			if (pad > 0)
-				sb_add_spaces (&lb, pad);
-			sb_add (&lb, u ? " \xe2\x94\x82" : " |");
-			view_push_line (vv, &sb, lb.s, &m);
-			sb_free (&lb);
-		}
-
-		/* Bottom border */
-		{
-			ViewLine m;
-			memset (&m, 0, sizeof m);
-			m.kind = VL_BOX_BOT;
-			StrBuf lb;
-			sb_init (&lb);
-			sb_add (&lb, u ? " \xe2\x95\xb0" : " +");
-			sb_add_repeat (&lb, u ? "\xe2\x94\x80" : "-", inner_w);
-			sb_add (&lb, u ? "\xe2\x95\xaf" : "+");
-			view_push_line (vv, &sb, lb.s, &m);
-			sb_free (&lb);
-		}
+		sb_free (&badge);
 
 		/* Action toolbar */
 		{
-			ViewLine m;
-			memset (&m, 0, sizeof m);
-			m.kind = VL_TOOLBAR;
+			ViewLine m = { .kind = VL_TOOLBAR };
 			StrBuf lb;
 			sb_init (&lb);
 			sb_addc (&lb, ' ');
-			view_add_link (&lb, &m, "[r Reply]", 1, VA_REPLY);
-			sb_add (&lb, "  ");
-			view_add_link (&lb, &m, "[R All]", 1, VA_REPLY_ALL);
-			sb_add (&lb, "  ");
-			view_add_link (&lb, &m, "[F Fwd]", 1, VA_FORWARD);
-			sb_add (&lb, "  ");
-			view_add_link (&lb, &m, d->flagged ? "[! Unstar]" : "[! Star]", 1, VA_STAR);
-			sb_add (&lb, "  ");
-			view_add_link (&lb, &m, d->seen ? "[N Unread]" : "[N Read]", 1, VA_UNREAD);
-			sb_add (&lb, "  ");
-			view_add_link (&lb, &m, "[D Del]", 1, VA_DELETE);
-			if (d->natts > 0) {
-				sb_add (&lb, "  ");
-				view_add_link (&lb, &m, "[a Save]", 1, VA_ATTACH);
-			}
-			if (d->has_html) {
-				sb_add (&lb, "  ");
-				view_add_link (&lb, &m, "[H HTML]", 1, VA_HTML);
-			}
-			sb_add (&lb, "  ");
-			view_add_link (&lb, &m, "[T TODO]", 1, VA_TODO);
-			sb_add (&lb, "  ");
-			view_add_link (&lb, &m, "[q Close]", 1, VA_CLOSE);
+			const MailAction actions[] = {
+				{ "[r Reply]", FACE_SUCCESS, "mail-view-reply" },
+				{ "[R All]", FACE_LINK, "mail-view-reply-all" },
+				{ "[F Fwd]", FACE_LINK, "mail-view-forward" },
+				{ d->flagged ? "[! Unstar]" : "[! Star]", FACE_WARNING, "mail-view-toggle-star" },
+				{ d->seen ? "[N Unread]" : "[N Read]", FACE_LINK, "mail-view-toggle-unread" },
+				{ "[D Del]", FACE_ERROR, "mail-view-delete" },
+				{ d->natts > 0 ? "[a Save]" : NULL, FACE_LINK, "mail-view-save-attachment" },
+				{ d->has_html ? "[H HTML]" : NULL, FACE_LINK, "mail-view-open-html" },
+				{ "[T TODO]", FACE_LINK, "mail-view-create-todo" },
+				{ "[q Close]", FACE_LINK, "mail-view-quit" },
+			};
+			mail_actions (&m.links, &lb, actions, sizeof actions / sizeof *actions);
 			view_push_line (vv, &sb, lb.s, &m);
 			sb_free (&lb);
 		}
-
-		/* Blank breathing line */
-		{
-			ViewLine m;
-			memset (&m, 0, sizeof m);
-			m.kind = VL_BODY;
-			view_push_line (vv, &sb, "", &m);
-		}
-
-		/* Optional raw headers toggle (`h`) */
-		if (vv->show_raw_headers && d->raw_headers != NULL && d->raw_headers[0] != '\0') {
-			const char *p = d->raw_headers;
-			while (*p != '\0') {
-				const char *nl = strchr (p, '\n');
-				size_t len = nl != NULL ? (size_t) (nl - p) : strlen (p);
-				while (len > 0 && p[len - 1] == '\r')
-					len--;
-				char *ln = xasprintf (" %.*s", (int) len, p);
-				ViewLine m;
-				memset (&m, 0, sizeof m);
-				m.kind = VL_RAW_HDR;
-				view_push_line (vv, &sb, ln, &m);
-				free (ln);
-				if (nl == NULL)
-					break;
-				p = nl + 1;
-			}
-			ViewLine sep;
-			memset (&sep, 0, sizeof sep);
-			sep.kind = VL_HR;
-			StrBuf hr;
-			sb_init (&hr);
-			sb_addc (&hr, ' ');
-			sb_add_repeat (&hr, u ? "\xe2\x94\x80" : "-", inner_w);
-			view_push_line (vv, &sb, hr.s, &sep);
-			sb_free (&hr);
+		view_push_line (vv, &sb, "", &(ViewLine) { .kind = VL_BODY });
+		if (vv->show_raw_headers && d->raw_headers && *d->raw_headers) {
+			view_text (vv, &sb, d->raw_headers, true);
+			view_rule (vv, &sb, inner_w, VL_HR);
 		}
 	}
 
-	if (vv->loading_body) {
-		ViewLine m;
-		memset (&m, 0, sizeof m);
-		m.kind = VL_STATUS;
-		char *msg = xasprintf (" %s Fetching message body from IMAP...", spinner_glyph ());
-		view_push_line (vv, &sb, msg, &m);
+	const ViewLine status = { .kind = VL_STATUS };
+	if (vv->loading_body || vv->load_error) {
+		char *msg = vv->loading_body ? xasprintf (" %s Fetching message body from IMAP...", spinner_glyph ())
+			: xasprintf (" Error loading message: %s", vv->load_error);
+		view_push_line (vv, &sb, msg, &status);
 		free (msg);
-	} else if (vv->load_error != NULL) {
-		ViewLine m;
-		memset (&m, 0, sizeof m);
-		m.kind = VL_STATUS;
-		char *msg = xasprintf (" Error loading message: %s", vv->load_error);
-		view_push_line (vv, &sb, msg, &m);
-		free (msg);
-	} else if (d != NULL) {
-		const char *body = d->text_body != NULL ? d->text_body : "";
-		if (body[0] == '\0') {
-			ViewLine m;
-			memset (&m, 0, sizeof m);
-			m.kind = VL_STATUS;
-			view_push_line (vv, &sb, " (Empty message body)", &m);
-		} else {
-			bool in_sig = false;
-			bool in_diff = false;
-			const char *p = body;
-			while (*p != '\0') {
-				const char *nl = strchr (p, '\n');
-				size_t len = nl != NULL ? (size_t) (nl - p) : strlen (p);
-				while (len > 0 && p[len - 1] == '\r')
-					len--;
-
-				if (len == 2 && p[0] == '-' && p[1] == '-')
-					in_sig = true;
-				else if (len == 3 && p[0] == '-' && p[1] == '-' && p[2] == ' ')
-					in_sig = true;
-
-				if (len >= 10 && strncmp (p, "diff --git", 10) == 0)
-					in_diff = true;
-
-				StrBuf lb;
-				sb_init (&lb);
-				sb_addc (&lb, ' ');
-				sb_addn (&lb, p, len);
-
-				ViewLine m;
-				memset (&m, 0, sizeof m);
-				if (in_sig) {
-					m.kind = VL_SIG;
-				} else if (len > 0 && p[0] == '>') {
-					int depth = 0;
-					for (size_t k = 0; k < len; k++) {
-						if (p[k] == '>')
-							depth++;
-						else if (p[k] != ' ')
-							break;
-					}
-					m.kind = depth >= 3 ? VL_QUOTE3 : depth == 2 ? VL_QUOTE2 : VL_QUOTE1;
-				} else if (len >= 10 && strncmp (p, "diff --git", 10) == 0) {
-					m.kind = VL_DIFF_FILE;
-				} else if (in_diff && len >= 4 && (strncmp (p, "--- ", 4) == 0 || strncmp (p, "+++ ", 4) == 0)) {
-					m.kind = VL_DIFF_FILE;
-				} else if (len >= 3 && strncmp (p, "@@ ", 3) == 0) {
-					m.kind = VL_DIFF_HUNK;
-					in_diff = true;
-				} else if (in_diff && len >= 1 && p[0] == '+') {
-					m.kind = VL_DIFF_ADD;
-				} else if (in_diff && len >= 1 && p[0] == '-') {
-					m.kind = VL_DIFF_DEL;
-				} else if (len >= 2 && p[0] == '#' && (p[1] == ' ' || (len >= 3 && p[1] == '#' && p[2] == ' '))) {
-					m.kind = VL_HEADING;
-				} else if (len >= 6 && strncmp (p, "\xe2\x94\x80\xe2\x94\x80", 6) == 0) {
-					m.kind = VL_HR;
-				} else {
-					m.kind = VL_BODY;
-				}
-
-				view_detect_urls (vv, lb.s, lb.len, &m);
-				view_push_line (vv, &sb, lb.s, &m);
-				sb_free (&lb);
-
-				if (nl == NULL)
-					break;
-				p = nl + 1;
-			}
-		}
-	}
+	} else if (d && d->text_body && *d->text_body)
+		view_text (vv, &sb, d->text_body, false);
+	else if (d)
+		view_push_line (vv, &sb, " (Empty message body)", &status);
 
 	Buffer *bp = vv->bp;
-	bool old_ro = bp->readonly;
-	bp->readonly = false;
-	bp->noundo = true;
-	buffer_goto_offset (bp, 0);
-	buffer_replace_estr (bp, buffer_length (bp), ev_of (sb.s != NULL ? sb.s : "", sb.len, eol_lf));
-	bp->readonly = old_ro;
-	bp->modified = false;
+	buffer_replace_listing (bp, ev_of (sb.s, sb.len, eol_lf));
 	sb_free (&sb);
 	buffer_goto_offset (bp, 0);
 	thisflag |= FLAG_NEED_RESYNC;
@@ -2124,17 +1842,6 @@ mail_view_render (Mail *vv)
  * Syntax Highlighters for *Mail*, *Mail View*, and *Mail Compose*
  *--------------------------------------------------------------------------*/
 
-static void
-mail_paint (const char **faces, size_t len, size_t a, size_t b, const char *face)
-{
-	if (a >= len || face == NULL)
-		return;
-	if (b > len)
-		b = len;
-	for (size_t i = a; i < b; i++)
-		faces[i] = face;
-}
-
 static int
 mail_index_scan_line (const Mode *mode, Buffer *bp, size_t line_idx, size_t start_o,
 		      size_t len, int start_state, const char **face_names)
@@ -2142,38 +1849,28 @@ mail_index_scan_line (const Mode *mode, Buffer *bp, size_t line_idx, size_t star
 	(void) mode;
 	(void) start_state;
 	Mail *mv = bp->mail;
-	if (mv == NULL || mv->kind != MB_INDEX || line_idx >= mv->nilines)
+	if (mv == NULL || mv->kind != MB_INDEX || line_idx >= mv->rows.n)
 		return SYNTAX_STATE_NORMAL;
 
 	const IndexLine *ln = &mv->ilines[line_idx];
 	switch (ln->kind) {
 	case IL_HEADER:
-		mail_paint (face_names, len, 0, len, FACE_TUI_MUTED);
-		mail_paint (face_names, len, 0, ln->subj_start, FACE_TUI_KEY);
-		mail_paint (face_names, len, ln->subj_start, ln->subj_end, FACE_TUI_TITLE);
-		mail_paint (face_names, len, ln->sender_start, ln->sender_end, FACE_TUI_MUTED);
-		mail_paint (face_names, len, ln->date_start, ln->date_end,
+		syntax_paint_span (face_names, len, 0, len, FACE_TUI_MUTED);
+		syntax_paint_span (face_names, len, 0, ln->subj_start, FACE_TUI_KEY);
+		syntax_paint_span (face_names, len, ln->subj_start, ln->subj_end, FACE_TUI_TITLE);
+		syntax_paint_span (face_names, len, ln->sender_start, ln->sender_end, FACE_TUI_MUTED);
+		syntax_paint_span (face_names, len, ln->date_start, ln->date_end,
 			    mv->syncing ? FACE_WARNING : mv->sync_status != NULL ? FACE_ERROR : FACE_SUCCESS);
 		break;
 	case IL_TOOLBAR:
-		mail_paint (face_names, len, 0, len, FACE_TUI_MUTED);
-		for (size_t c = 0; c < ln->nchips; c++) {
-			int act = ln->chip_action[c];
-			bool active = (act == ICA_FILTER_ALL && mv->filter == MF_ALL) ||
-				(act == ICA_FILTER_UNREAD && mv->filter == MF_UNREAD) ||
-				(act == ICA_FILTER_STARRED && mv->filter == MF_STARRED);
-			const char *fc = active ? FACE_TUI_KEY
-				: act == ICA_COMPOSE ? FACE_SUCCESS
-				: act == ICA_CLEAR_SEARCH ? FACE_WARNING
-				: FACE_LINK;
-			mail_paint (face_names, len, ln->chip_start[c], ln->chip_end[c], fc);
-		}
+		syntax_paint_span (face_names, len, 0, len, FACE_TUI_MUTED);
+		listing_paint_links (&mv->toolbar, face_names, len);
 		break;
 	case IL_RULE:
-		mail_paint (face_names, len, 0, len, FACE_TUI_BORDER);
+		syntax_paint_span (face_names, len, 0, len, FACE_TUI_BORDER);
 		break;
 	case IL_INFO:
-		mail_paint (face_names, len, 0, len, FACE_TUI_MUTED);
+		syntax_paint_span (face_names, len, 0, len, FACE_TUI_MUTED);
 		break;
 	case IL_MSG: {
 		size_t pt = buffer_pt (bp);
@@ -2182,31 +1879,31 @@ mail_index_scan_line (const Mode *mode, Buffer *bp, size_t line_idx, size_t star
 		const char *mk_face = mk == 'D' ? FACE_ERROR : mk == '*' ? FACE_WARNING : NULL;
 		const MailSummary *ms = ln->msg_idx < mv->nmsgs ? &mv->msgs[ln->msg_idx] : NULL;
 		if (selected) {
-			mail_paint (face_names, len, 0, len, FACE_PICKER_SELECTION);
+			syntax_paint_span (face_names, len, 0, len, FACE_PICKER_SELECTION);
 			if (mk_face != NULL)
-				mail_paint (face_names, len, 0, 1, mk_face);
+				syntax_paint_span (face_names, len, 0, 1, mk_face);
 		} else if (ms != NULL) {
 			bool unread = !ms->seen;
-			mail_paint (face_names, len, 0, len, FACE_DEFAULT);
+			syntax_paint_span (face_names, len, 0, len, FACE_DEFAULT);
 			if (mk_face != NULL)
-				mail_paint (face_names, len, 0, 1, mk_face);
+				syntax_paint_span (face_names, len, 0, 1, mk_face);
 			if (unread)
-				mail_paint (face_names, len, ln->dot_start, ln->dot_end, FACE_TUI_KEY);
+				syntax_paint_span (face_names, len, ln->dot_start, ln->dot_end, FACE_TUI_KEY);
 			if (ms->flagged)
-				mail_paint (face_names, len, ln->flag_start, ln->flag_end, FACE_WARNING);
+				syntax_paint_span (face_names, len, ln->flag_start, ln->flag_end, FACE_WARNING);
 			if (ms->has_attachments)
-				mail_paint (face_names, len, ln->att_start, ln->att_end, FACE_FONT_LOCK_TYPE);
+				syntax_paint_span (face_names, len, ln->att_start, ln->att_end, FACE_FONT_LOCK_TYPE);
 			else if (ms->answered)
-				mail_paint (face_names, len, ln->att_start, ln->att_end, FACE_SUCCESS);
-			mail_paint (face_names, len, ln->sender_start, ln->sender_end,
+				syntax_paint_span (face_names, len, ln->att_start, ln->att_end, FACE_SUCCESS);
+			syntax_paint_span (face_names, len, ln->sender_start, ln->sender_end,
 				    mk == 'D' ? FACE_ERROR
 				    : unread ? FACE_TUI_TITLE : FACE_FONT_LOCK_FUNCTION_NAME);
 			if (ln->tree_end > ln->tree_start)
-				mail_paint (face_names, len, ln->tree_start, ln->tree_end, FACE_TUI_MUTED);
-			mail_paint (face_names, len, ln->subj_start, ln->subj_end,
+				syntax_paint_span (face_names, len, ln->tree_start, ln->tree_end, FACE_TUI_MUTED);
+			syntax_paint_span (face_names, len, ln->subj_start, ln->subj_end,
 				    mk_face != NULL ? mk_face
 				    : unread ? FACE_TUI_TITLE : FACE_DEFAULT);
-			mail_paint (face_names, len, ln->date_start, ln->date_end,
+			syntax_paint_span (face_names, len, ln->date_start, ln->date_end,
 				    unread ? FACE_TUI_KEY : FACE_TUI_MUTED);
 		}
 		break;
@@ -2223,82 +1920,30 @@ mail_view_scan_line (const Mode *mode, Buffer *bp, size_t line_idx, size_t start
 	(void) start_o;
 	(void) start_state;
 	Mail *vv = bp->mail;
-	if (vv == NULL || vv->kind != MB_VIEW || line_idx >= vv->nvlines)
+	if (vv == NULL || vv->kind != MB_VIEW || line_idx >= vv->rows.n)
 		return SYNTAX_STATE_NORMAL;
 
 	const ViewLine *ln = &vv->vlines[line_idx];
-	switch (ln->kind) {
-	case VL_BOX_TOP:
-	case VL_BOX_BOT:
-		mail_paint (face_names, len, 0, len, FACE_TUI_BORDER);
-		break;
-	case VL_BOX_ROW:
-		mail_paint (face_names, len, 0, len, FACE_TUI_BORDER);
-		mail_paint (face_names, len, ln->key_start, ln->key_end, FACE_TUI_MUTED);
-		mail_paint (face_names, len, ln->val_start, ln->val_end,
-			    line_idx == 1 ? FACE_TUI_TITLE : line_idx == 2 ? FACE_TUI_KEY : FACE_DEFAULT);
-		if (ln->badge_end > ln->badge_start)
-			mail_paint (face_names, len, ln->badge_start, ln->badge_end, FACE_WARNING);
-		for (size_t k = 0; k < ln->nlinks; k++)
-			mail_paint (face_names, len, ln->link_start[k], ln->link_end[k], FACE_LINK);
-		break;
-	case VL_TOOLBAR:
-		mail_paint (face_names, len, 0, len, FACE_TUI_MUTED);
-		for (size_t k = 0; k < ln->nlinks; k++) {
-			const char *fc = ln->link_arg[k] == VA_REPLY ? FACE_SUCCESS
-				: ln->link_arg[k] == VA_DELETE ? FACE_ERROR
-				: ln->link_arg[k] == VA_STAR ? FACE_WARNING
-				: FACE_LINK;
-			mail_paint (face_names, len, ln->link_start[k], ln->link_end[k], fc);
-		}
-		break;
-	case VL_RAW_HDR:
-		mail_paint (face_names, len, 0, len, FACE_TUI_MUTED);
-		break;
-	case VL_QUOTE1:
-		mail_paint (face_names, len, 0, len, FACE_MARKDOWN_BLOCKQUOTE);
-		break;
-	case VL_QUOTE2:
-		mail_paint (face_names, len, 0, len, FACE_FONT_LOCK_TYPE);
-		break;
-	case VL_QUOTE3:
-		mail_paint (face_names, len, 0, len, FACE_FONT_LOCK_COMMENT);
-		break;
-	case VL_SIG:
-		mail_paint (face_names, len, 0, len, FACE_TUI_MUTED);
-		break;
-	case VL_HEADING:
-		mail_paint (face_names, len, 0, len, FACE_MARKDOWN_HEADER_2);
-		break;
-	case VL_DIFF_FILE:
-		mail_paint (face_names, len, 0, len, FACE_MAGIT_DIFF_FILE_HEADING);
-		break;
-	case VL_DIFF_HUNK:
-		mail_paint (face_names, len, 0, len, FACE_MAGIT_DIFF_HUNK_HEADING);
-		break;
-	case VL_DIFF_ADD:
-		mail_paint (face_names, len, 0, len, FACE_MAGIT_DIFF_ADDED);
-		break;
-	case VL_DIFF_DEL:
-		mail_paint (face_names, len, 0, len, FACE_MAGIT_DIFF_REMOVED);
-		break;
-	case VL_HR:
-		mail_paint (face_names, len, 0, len, FACE_TUI_BORDER);
-		break;
-	case VL_STATUS:
-		mail_paint (face_names, len, 0, len, vv->load_error != NULL ? FACE_ERROR : FACE_WARNING);
-		break;
-	case VL_BODY:
-		mail_paint (face_names, len, 0, len, FACE_DEFAULT);
-		break;
+	static const char *const base[] = {
+		[VL_BOX_TOP] = FACE_TUI_BORDER, [VL_BOX_BOT] = FACE_TUI_BORDER,
+		[VL_BOX_ROW] = FACE_TUI_BORDER, [VL_TOOLBAR] = FACE_TUI_MUTED,
+		[VL_RAW_HDR] = FACE_TUI_MUTED, [VL_BODY] = FACE_DEFAULT,
+		[VL_QUOTE1] = FACE_MARKDOWN_BLOCKQUOTE, [VL_QUOTE2] = FACE_FONT_LOCK_TYPE,
+		[VL_QUOTE3] = FACE_FONT_LOCK_COMMENT, [VL_SIG] = FACE_TUI_MUTED,
+		[VL_HEADING] = FACE_MARKDOWN_HEADER_2, [VL_HR] = FACE_TUI_BORDER,
+		[VL_DIFF_FILE] = FACE_MAGIT_DIFF_FILE_HEADING, [VL_DIFF_HUNK] = FACE_MAGIT_DIFF_HUNK_HEADING,
+		[VL_DIFF_ADD] = FACE_MAGIT_DIFF_ADDED, [VL_DIFF_DEL] = FACE_MAGIT_DIFF_REMOVED,
+		[VL_STATUS] = FACE_WARNING,
+	};
+	syntax_paint_span (face_names, len, 0, len,
+			   ln->kind == VL_STATUS && vv->load_error != NULL ? FACE_ERROR : base[ln->kind]);
+	if (ln->kind == VL_BOX_ROW) {
+		syntax_paint_span (face_names, len, ln->key_start, ln->key_end, FACE_TUI_MUTED);
+		syntax_paint_span (face_names, len, ln->val_start, ln->val_end,
+				   line_idx == 1 ? FACE_TUI_TITLE : line_idx == 2 ? FACE_TUI_KEY : FACE_DEFAULT);
+		syntax_paint_span (face_names, len, ln->badge_start, ln->badge_end, FACE_WARNING);
 	}
-	/* Paint detected URLs on any body/quote line. */
-	if (ln->kind != VL_BOX_ROW && ln->kind != VL_TOOLBAR) {
-		for (size_t k = 0; k < ln->nlinks; k++) {
-			if (ln->link_kind[k] == 3)
-				mail_paint (face_names, len, ln->link_start[k], ln->link_end[k], FACE_LINK);
-		}
-	}
+	listing_paint_links (&ln->links, face_names, len);
 	return SYNTAX_STATE_NORMAL;
 }
 
@@ -2317,19 +1962,19 @@ mail_compose_scan_line (const Mode *mode, Buffer *bp, size_t line_idx, size_t st
 	int next_state = start_state;
 	if (start_state == 0) {
 		if (strcmp (line, MAIL_SEP) == 0) {
-			mail_paint (face_names, len, 0, len, FACE_TUI_BORDER);
+			syntax_paint_span (face_names, len, 0, len, FACE_TUI_BORDER);
 			next_state = 1;
 		} else {
 			char *colon = strchr (line, ':');
 			if (colon != NULL && (size_t) (colon - line) <= 16) {
 				size_t klen = (size_t) (colon - line) + 1;
-				mail_paint (face_names, len, 0, klen, FACE_TUI_KEY);
-				mail_paint (face_names, len, klen, len, FACE_DEFAULT);
+				syntax_paint_span (face_names, len, 0, klen, FACE_TUI_KEY);
+				syntax_paint_span (face_names, len, klen, len, FACE_DEFAULT);
 			}
 		}
 	} else {
 		if (len > 0 && line[0] == '>')
-			mail_paint (face_names, len, 0, len, FACE_MARKDOWN_BLOCKQUOTE);
+			syntax_paint_span (face_names, len, 0, len, FACE_MARKDOWN_BLOCKQUOTE);
 	}
 	free (line);
 	return next_state;
@@ -2343,58 +1988,58 @@ static const Mode mail_compose_hl_mode = { "Mail Compose", mail_compose_scan_lin
  * Links & Mouse Click Handling
  *--------------------------------------------------------------------------*/
 
+static const ListingLink *
+mail_button_at (const Mail *mb, size_t idx, size_t col)
+{
+	if (mb->kind == MB_VIEW)
+		return listing_link_at (&mb->vlines[idx].links, col);
+	if (mb->kind == MB_INDEX && mb->ilines[idx].kind == IL_TOOLBAR)
+		return listing_link_at (&mb->toolbar, col);
+	return NULL;
+}
+
+static char *
+mail_url (Mail *mb, size_t idx, LinkSpan span)
+{
+	char *url = xmalloc (span.end - span.start + 1);
+	for (size_t i = span.start; i < span.end; i++)
+		url[i - span.start] = buffer_get_char (mb->bp, mb->rows.starts[idx] + i);
+	url[span.end - span.start] = '\0';
+	return url;
+}
+
 bool
 mail_link_at (Buffer *bp, size_t lo, size_t i, LinkSpan *span, char **target, enum LinkKind *kind)
 {
 	if (bp == NULL || bp->mail == NULL)
 		return false;
 	Mail *mb = bp->mail;
-	if (mb->kind == MB_INDEX) {
-		size_t idx = index_line_at (mb, lo);
-		if (idx >= mb->nilines)
-			return false;
-		const IndexLine *ln = &mb->ilines[idx];
-		if (ln->kind == IL_TOOLBAR) {
-			for (size_t c = 0; c < ln->nchips; c++) {
-				if (i >= ln->chip_start[c] && i < ln->chip_end[c]) {
-					span->start = ln->chip_start[c];
-					span->end = ln->chip_end[c];
-					*target = xstrdup ("mail action");
-					*kind = LINK_FILE;
-					return true;
-				}
-			}
-		} else if (ln->kind == IL_MSG && ln->msg_idx < mb->nmsgs) {
-			if (i >= ln->subj_start && i < ln->subj_end) {
-				span->start = ln->subj_start;
-				span->end = ln->subj_end;
-				*target = xstrdup (mb->msgs[ln->msg_idx].subject);
-				*kind = LINK_FILE;
-				return true;
-			}
-		}
+	size_t idx = offset_index_at (&mb->rows, lo);
+	if (idx >= mb->rows.n)
 		return false;
-	}
-	if (mb->kind == MB_VIEW) {
-		size_t idx = view_line_at (mb, lo);
-		if (idx >= mb->nvlines)
+	const ListingLink *link = mail_button_at (mb, idx, i);
+	if (link != NULL) {
+		*span = link->span;
+		*kind = LINK_ACTION;
+		if (link->command != NULL) {
+			const LispFunc *cmd = lisp_func_find (link->command);
+			*target = xstrdup (cmd != NULL ? cmd->doc : link->command);
+		} else if (mb->kind == MB_INDEX)
+			*target = xstrdup ("Sync the current mailbox.");
+		else if (mb->vlines[idx].kind == VL_BOX_ROW)
+			*target = xstrdup ("Save this attachment.");
+		else
+			*target = mail_url (mb, idx, *span);
+	} else if (mb->kind == MB_INDEX) {
+		const IndexLine *ln = &mb->ilines[idx];
+		if (ln->kind != IL_MSG || ln->msg_idx >= mb->nmsgs || i < ln->subj_start || i >= ln->subj_end)
 			return false;
-		const ViewLine *ln = &mb->vlines[idx];
-		for (size_t k = 0; k < ln->nlinks; k++) {
-			if (i >= ln->link_start[k] && i < ln->link_end[k]) {
-				span->start = ln->link_start[k];
-				span->end = ln->link_end[k];
-				if (ln->link_kind[k] == 3 && ln->link_arg[k] >= 0 &&
-				    (size_t) ln->link_arg[k] < mb->nurls)
-					*target = xstrdup (mb->urls[ln->link_arg[k]]);
-				else
-					*target = xstrdup ("mail action");
-				*kind = LINK_FILE;
-				return true;
-			}
-		}
-	}
-	return false;
+		*span = (LinkSpan) { ln->subj_start, ln->subj_end };
+		*target = xstrdup (mb->msgs[ln->msg_idx].subject);
+		*kind = LINK_FILE;
+	} else
+		return false;
+	return true;
 }
 
 static bool mail_save_attachment_interactive (MailDetail *d, int att_idx);
@@ -2411,97 +2056,31 @@ mail_follow_link (size_t o)
 	if (cur_bp == NULL || cur_bp->mail == NULL)
 		return false;
 	Mail *mb = cur_bp->mail;
-
-	if (mb->kind == MB_INDEX) {
-		size_t idx = index_line_at (mb, o);
-		if (idx >= mb->nilines)
-			return false;
-		const IndexLine *ln = &mb->ilines[idx];
-		size_t col_b = o - mb->istarts[idx];
-		if (ln->kind == IL_TOOLBAR) {
-			for (size_t c = 0; c < ln->nchips; c++) {
-				if (col_b >= ln->chip_start[c] && col_b < ln->chip_end[c]) {
-					switch (ln->chip_action[c]) {
-					case ICA_FILTER_ALL:
-						mb->filter = MF_ALL;
-						mail_index_load_local (mb, false);
-						return true;
-					case ICA_FILTER_UNREAD:
-						mb->filter = MF_UNREAD;
-						mail_index_load_local (mb, false);
-						return true;
-					case ICA_FILTER_STARRED:
-						mb->filter = MF_STARRED;
-						mail_index_load_local (mb, false);
-						return true;
-					case ICA_COMPOSE:
-						return funcall ("mail-compose");
-					case ICA_SYNC:
-						return mail_start_sync (mb, false);
-					case ICA_SEARCH:
-						return funcall ("mail-search");
-					case ICA_OLDER:
-						return mail_start_sync (mb, true);
-					case ICA_FOLDER:
-						return funcall ("mail-switch-folder");
-					case ICA_SETUP:
-						return mail_open_setup_modal ();
-					case ICA_HELP:
-						mail_show_help_modal ();
-						return true;
-					case ICA_CLEAR_SEARCH:
-						free (mb->query);
-						mb->query = NULL;
-						mail_index_load_local (mb, false);
-						return true;
-					}
-				}
-			}
-			return false;
-		}
-		if (ln->kind == IL_MSG && ln->msg_idx < mb->nmsgs) {
-			const MailSummary *ms = &mb->msgs[ln->msg_idx];
-			mb->last_selected_uid = ms->uid;
-			/* Like dired_follow_link, clicking opens in another window keeping *Mail* visible. */
-			return mail_open_message (mb->folder, ms->uid, MO_OTHER_WINDOW);
-		}
+	size_t idx = offset_index_at (&mb->rows, o);
+	if (idx >= mb->rows.n)
 		return false;
-	}
-
-	if (mb->kind == MB_VIEW) {
-		size_t idx = view_line_at (mb, o);
-		if (idx >= mb->nvlines)
+	/* The whole message row opens, although only its subject is underlined. */
+	if (mb->kind == MB_INDEX && mb->ilines[idx].kind == IL_MSG) {
+		size_t mi = mb->ilines[idx].msg_idx;
+		if (mi >= mb->nmsgs)
 			return false;
-		const ViewLine *ln = &mb->vlines[idx];
-		size_t col_b = o - mb->vstarts[idx];
-		for (size_t k = 0; k < ln->nlinks; k++) {
-			if (col_b >= ln->link_start[k] && col_b < ln->link_end[k]) {
-				if (ln->link_kind[k] == 3 && ln->link_arg[k] >= 0 &&
-				    (size_t) ln->link_arg[k] < mb->nurls) {
-					open_url_external (mb->urls[ln->link_arg[k]]);
-					return true;
-				}
-				if (ln->link_kind[k] == 2 && mb->detail != NULL) {
-					return mail_save_attachment_interactive (mb->detail, ln->link_arg[k]);
-				}
-				if (ln->link_kind[k] == 1 && mb->detail != NULL) {
-					switch (ln->link_arg[k]) {
-					case VA_REPLY:     return funcall ("mail-view-reply");
-					case VA_REPLY_ALL: return funcall ("mail-view-reply-all");
-					case VA_FORWARD:   return funcall ("mail-view-forward");
-					case VA_STAR:      return funcall ("mail-view-toggle-star");
-					case VA_UNREAD:    return funcall ("mail-view-toggle-unread");
-					case VA_DELETE:    return funcall ("mail-view-delete");
-					case VA_ATTACH:    return funcall ("mail-view-save-attachment");
-					case VA_HTML:      return funcall ("mail-view-open-html");
-					case VA_TODO:      return funcall ("mail-view-create-todo");
-					case VA_CLOSE:     return funcall ("mail-view-quit");
-					}
-				}
-			}
-		}
+		mb->last_selected_uid = mb->msgs[mi].uid;
+		return mail_open_message (mb->folder, mb->last_selected_uid, MO_OTHER_WINDOW);
 	}
-	return false;
+	const ListingLink *link = mail_button_at (mb, idx, o - mb->rows.starts[idx]);
+	if (link == NULL)
+		return false;
+	if (link->command != NULL)
+		return funcall (link->command);
+	if (mb->kind == MB_INDEX)
+		return mail_start_sync (mb, false);
+	const ViewLine *ln = &mb->vlines[idx];
+	if (ln->kind == VL_BOX_ROW)
+		return mb->detail != NULL && mail_save_attachment_interactive (mb->detail, (int) (link - ln->links.items));
+	char *url = mail_url (mb, idx, link->span);
+	open_url_external (url);
+	free (url);
+	return true;
 }
 
 void
@@ -2559,7 +2138,8 @@ mail_free (Buffer *bp)
 	free (mb->sync_status);
 	mail_index_clear_msgs (mb);
 	free (mb->ilines);
-	free (mb->istarts);
+	free (mb->toolbar.items);
+	free (mb->rows.starts);
 	if (mb->marks != NULL)
 		map_free (mb->marks, NULL);
 	if (mb->killed != NULL)
@@ -2568,9 +2148,9 @@ mail_free (Buffer *bp)
 	mail_detail_free (mb->detail);
 	free (mb->loading_folder);
 	free (mb->load_error);
+	if (mb->kind == MB_VIEW)
+		mail_view_clear_links (mb);
 	free (mb->vlines);
-	free (mb->vstarts);
-	mail_view_clear_urls (mb);
 
 	free (mb->in_reply_to);
 	free (mb->references);
@@ -2591,15 +2171,9 @@ ensure_reader_buffer (void)
 		return mail_reader_view;
 
 	Buffer *bp = create_auto_buffer (MAIL_VIEW_BUF);
-	bp->readonly = true;
-	bp->nosave = true;
-	bp->noundo = true;
 	bp->temporary = false;
-	bp->keymap = mail_view_map;
-	free (bp->mode_label);
-	bp->mode_label = xstrdup ("Mail View");
+	buffer_init_listing (bp, mail_view_map, &mail_view_hl_mode);
 	mail_apply_clean_vars (bp, false, true);
-	buffer_set_highlighter (bp, &mail_view_hl_mode);
 
 	Mail *vv = xzalloc (sizeof *vv);
 	vv->kind = MB_VIEW;
@@ -2736,28 +2310,23 @@ mail_flag_uids (const char *folder, const long *uids, size_t n, const char *flag
 	if (j == NULL)
 		return false;
 
-	/* Optimistically update local UI immediately for snappy Dired feel. */
-	if (mail_index_view != NULL && buffer_is_live (mail_index_view->bp)) {
-		for (size_t k = 0; k < n; k++) {
-			for (size_t i = 0; i < mail_index_view->nmsgs; i++) {
-				MailSummary *ms = &mail_index_view->msgs[i];
-				if (ms->uid != uids[k])
-					continue;
-				if (strcmp (flag_name, "seen") == 0 && ms->seen != set_val) {
-					ms->seen = set_val;
-					mail_index_view->unread_count += set_val ? -1 : 1;
-					if (mail_index_view->unread_count < 0)
-						mail_index_view->unread_count = 0;
-				} else if (strcmp (flag_name, "flagged") == 0 && ms->flagged != set_val) {
-					ms->flagged = set_val;
-					mail_index_view->starred_count += set_val ? 1 : -1;
-					if (mail_index_view->starred_count < 0)
-						mail_index_view->starred_count = 0;
-				}
-				break;
+	/* Batch UIDs follow index order; the reader supplies a single UID. */
+	Mail *mv = mail_index_view;
+	if (mv != NULL && buffer_is_live (mv->bp)) {
+		for (size_t i = 0, k = 0; i < mv->nmsgs && k < n; i++) {
+			MailSummary *ms = &mv->msgs[i];
+			if (ms->uid != uids[k])
+				continue;
+			k++;
+			if (strcmp (flag_name, "seen") == 0 && ms->seen != set_val) {
+				ms->seen = set_val;
+				mv->unread_count = MAX (0, mv->unread_count + (set_val ? -1 : 1));
+			} else if (strcmp (flag_name, "flagged") == 0 && ms->flagged != set_val) {
+				ms->flagged = set_val;
+				mv->starred_count = MAX (0, mv->starred_count + (set_val ? 1 : -1));
 			}
 		}
-		mail_index_render (mail_index_view, index_current_uid (mail_index_view));
+		mail_index_render (mv, index_current_uid (mv));
 	}
 	if (mail_reader_view != NULL && mail_reader_view->detail != NULL) {
 		for (size_t k = 0; k < n; k++) {
@@ -2944,9 +2513,7 @@ mail_export_and_open_html (MailDetail *d)
 		return true;
 	}
 	const char *vargv[] = { viewer, dest, NULL };
-	Process *p = process_start (vargv, NULL, NULL, false, 0, 0, NULL, NULL, NULL, NULL);
-	if (p != NULL)
-		process_set_background (p);
+	process_launch (vargv, NULL);
 	free (viewer);
 	minibuf_write ("Opened HTML preview for %s", d->subject);
 	free (dest);
@@ -3007,13 +2574,8 @@ mail_open_compose (const char *to, const char *cc, const char *subject,
 		   const char *reply_folder, long reply_uid)
 {
 	Buffer *bp = create_auto_buffer (MAIL_COMPOSE_BUF);
-	bp->readonly = false;
-	bp->nosave = true;
-	bp->noundo = false;
 	bp->temporary = false;
 	bp->keymap = mail_compose_map;
-	free (bp->mode_label);
-	bp->mode_label = xstrdup ("Mail Compose");
 	mail_apply_clean_vars (bp, false, false);
 	buffer_set_highlighter (bp, &mail_compose_hl_mode);
 
@@ -3382,47 +2944,10 @@ typedef struct {
 	StrBuf fields[SF_COUNT];
 	size_t pos[SF_COUNT];
 	bool has_existing_pw;
-	int cursor_y, cursor_x;
-	bool cursor_on;
-	bool backdrop_clicked;
+	TuiModal modal;
 	char *notice;
 	bool notice_ok;
 } SetupModal;
-
-static void
-sb_edit_splice (StrBuf *sb, size_t *pos, size_t a, size_t b, const char *ins, size_t n)
-{
-	size_t old_len = sb->len;
-	if (a > old_len) a = old_len;
-	if (b > old_len) b = old_len;
-	if (b < a) b = a;
-	size_t tail = old_len - b;
-	size_t new_len = a + n + tail;
-	if (new_len + 1 > sb->cap) {
-		size_t cap = sb->cap ? sb->cap : 64;
-		while (cap < new_len + 1)
-			cap *= 2;
-		sb->s = xrealloc (sb->s, cap);
-		sb->cap = cap;
-	}
-	memmove (sb->s + a + n, sb->s + b, tail);
-	if (n > 0)
-		memcpy (sb->s + a, ins, n);
-	sb->len = new_len;
-	sb->s[sb->len] = '\0';
-	*pos = a + n;
-}
-
-static bool
-setup_on_backdrop (const TuiEvent *ev, void *data)
-{
-	SetupModal *m = data;
-	if (ev->kind == TUI_PRESS) {
-		m->backdrop_clicked = true;
-		return true;
-	}
-	return false;
-}
 
 static bool
 setup_on_field (const TuiEvent *ev, void *data)
@@ -3436,131 +2961,25 @@ setup_on_field (const TuiEvent *ev, void *data)
 }
 
 static void
-setup_paint_field (TuiRect r, void *data, enum SetupField f, const char *placeholder, bool mask)
-{
-	SetupModal *m = data;
-	bool focused = (m->focus == f);
-	tui_clear (r, focused ? FACE_PICKER_SELECTION : FACE_TUI_PANEL);
-	const char *txt = m->fields[f].s != NULL ? m->fields[f].s : "";
-	size_t len = m->fields[f].len;
-	if (len == 0 && !focused && placeholder != NULL) {
-		tui_put (r.y, r.x, r.w, placeholder, FACE_TUI_MUTED, 0);
-		return;
-	}
-	if (mask) {
-		/* Count UTF-8 chars to show bullets instead of raw password. */
-		size_t nchars = 0, cur_chars = 0, p = 0;
-		while (p < len) {
-			size_t clen = 0;
-			utf8_decode (txt, len, p, &clen);
-			if (clen == 0) clen = 1;
-			if (p < m->pos[f])
-				cur_chars++;
-			nchars++;
-			p += clen;
-		}
-		StrBuf dots;
-		sb_init (&dots);
-		const char *dot = tui_unicode () ? "\xe2\x80\xa2" : "*";
-		size_t start_c = (int) cur_chars >= r.w ? cur_chars - (size_t) r.w + 1 : 0;
-		for (size_t i = start_c; i < nchars && (int) (i - start_c) < r.w; i++)
-			sb_add (&dots, dot);
-		tui_put (r.y, r.x, r.w, dots.s != NULL ? dots.s : "", focused ? FACE_DEFAULT : FACE_TUI_PANEL, 0);
-		sb_free (&dots);
-		if (focused) {
-			m->cursor_y = r.y;
-			m->cursor_x = r.x + MIN ((int) (cur_chars - start_c), MAX (r.w - 1, 0));
-			m->cursor_on = true;
-		}
-		return;
-	}
-	int cur_col = tui_width (txt, MIN (m->pos[f], len));
-	int scroll = cur_col >= r.w ? cur_col - r.w + 1 : 0;
-	size_t start = 0;
-	int col = 0;
-	while (start < len && col < scroll) {
-		size_t clen = 0;
-		uint32_t cp = utf8_decode (txt, len, start, &clen);
-		int cw = utf8_char_display_width (cp);
-		col += cw > 0 ? cw : 0;
-		start += clen > 0 ? clen : 1;
-	}
-	tui_put (r.y, r.x, r.w, txt + start, focused ? FACE_DEFAULT : FACE_TUI_PANEL, 0);
-	if (focused) {
-		m->cursor_y = r.y;
-		m->cursor_x = r.x + MIN (MAX (cur_col - col, 0), MAX (r.w - 1, 0));
-		m->cursor_on = true;
-	}
-}
-
-static void paint_sf_email (TuiRect r, void *d) { setup_paint_field (r, d, SF_EMAIL, "zeyi2@nekoarch.cc", false); }
-static void paint_sf_name (TuiRect r, void *d) { setup_paint_field (r, d, SF_NAME, "Display name", false); }
-static void paint_sf_imap (TuiRect r, void *d) { setup_paint_field (r, d, SF_IMAP, "imap.qiye.aliyun.com:993", false); }
-static void paint_sf_smtp (TuiRect r, void *d) { setup_paint_field (r, d, SF_SMTP, "smtp.qiye.aliyun.com:465", false); }
-static void paint_sf_pass (TuiRect r, void *d)
-{
-	SetupModal *m = d;
-	setup_paint_field (r, d, SF_PASSWORD,
-			   m->has_existing_pw ? "(saved — leave blank to keep current password)"
-					      : "Aliyun App Password (三方客户端安全密码)",
-			   true);
-}
-static void paint_sf_cmd (TuiRect r, void *d) { setup_paint_field (r, d, SF_PASS_CMD, "Optional shell cmd (e.g. pass show mail/nekoarch)", false); }
-static void paint_sf_excl (TuiRect r, void *d) { setup_paint_field (r, d, SF_EXCLUDE, "github.com (comma-separated, skipped server-side)", false); }
-static void paint_sf_lim (TuiRect r, void *d) { setup_paint_field (r, d, SF_LIMIT, "80", false); }
-
-static TuiNode *
-setup_row (SetupModal *m, const char *label, enum SetupField f, TuiPaint paint)
-{
-	TuiRegionSpec spec;
-	memset (&spec, 0, sizeof spec);
-	spec.key = MAIL_MODAL_KEY (1, (int) f);
-	spec.handler = setup_on_field;
-	spec.data = m;
-	spec.a = (long) f;
-	spec.cursor = TUI_CURSOR_POINTER;
-
-	const char *lface = (m->focus == f) ? FACE_TUI_KEY : FACE_TUI_MUTED;
-	TuiNode *lbl = tui_sized (11, 1, tui_text (label, lface));
-	TuiNode *box = tui_expanded (1, tui_clickable (&spec, tui_custom (-1, 1, paint, m)));
-	return tui_gap (tui_row (lbl, box, NULL), 1);
-}
-
-static void
 setup_modal_draw (void *data)
 {
 	SetupModal *m = data;
-	m->cursor_on = false;
-
-	int sw = (int) term_width ();
-	int sh = (int) term_height ();
-	TuiRect full = { 0, 0, sw, sh };
-	tui_dim (full);
-	TuiRegionSpec back;
-	memset (&back, 0, sizeof back);
-	back.key = MAIL_MODAL_KEY (0, 0);
-	back.handler = setup_on_backdrop;
-	back.data = m;
-	back.opaque = true;
-	tui_region (full, &back);
-
-	int pw = MIN (MAX (sw - 8, 56), 82);
-	int ph = 14 + (m->notice != NULL ? 2 : 0);
-	if (ph > sh - 2) ph = sh - 2;
-	TuiRect area = { (sw - pw) / 2, (sh - ph) / 2, pw, ph };
-
-	TuiNode *col = tui_gap (
-		tui_column (
-			setup_row (m, "Email", SF_EMAIL, paint_sf_email),
-			setup_row (m, "Name", SF_NAME, paint_sf_name),
-			setup_row (m, "IMAP", SF_IMAP, paint_sf_imap),
-			setup_row (m, "SMTP", SF_SMTP, paint_sf_smtp),
-			setup_row (m, "Password", SF_PASSWORD, paint_sf_pass),
-			setup_row (m, "Pass Cmd", SF_PASS_CMD, paint_sf_cmd),
-			setup_row (m, "Exclude", SF_EXCLUDE, paint_sf_excl),
-			setup_row (m, "Sync Limit", SF_LIMIT, paint_sf_lim),
-			NULL),
-		0);
+	const TuiForm form = { &m->modal, m->focus, 11, MAIL_MODAL_KEY (1, 0), setup_on_field, m };
+	const struct { const char *label, *placeholder; } fields[SF_COUNT] = {
+		[SF_EMAIL] = { "Email", "zeyi2@nekoarch.cc" },
+		[SF_NAME] = { "Name", "Display name" },
+		[SF_IMAP] = { "IMAP", "imap.qiye.aliyun.com:993" },
+		[SF_SMTP] = { "SMTP", "smtp.qiye.aliyun.com:465" },
+		[SF_PASSWORD] = { "Password", m->has_existing_pw ? "(saved — leave blank to keep current password)"
+			: "Aliyun App Password (三方客户端安全密码)" },
+		[SF_PASS_CMD] = { "Pass Cmd", "Optional shell cmd (e.g. pass show mail/nekoarch)" },
+		[SF_EXCLUDE] = { "Exclude", "github.com (comma-separated, skipped server-side)" },
+		[SF_LIMIT] = { "Sync Limit", "80" },
+	};
+	TuiNode *col = tui_column (NULL);
+	for (int i = 0; i < SF_COUNT; i++)
+		tui_add (col, tui_form_input (&form, i, fields[i].label, &m->fields[i], m->pos[i],
+					      fields[i].placeholder, i == SF_PASSWORD));
 	if (m->notice != NULL) {
 		tui_add (col, tui_sized (1, 1, NULL));
 		tui_add (col, tui_text (m->notice, m->notice_ok ? FACE_SUCCESS : FACE_ERROR));
@@ -3572,22 +2991,9 @@ setup_modal_draw (void *data)
 		{ "TAB", "Next", KBD_TAB },
 		{ "C-g", "Cancel", KBD_CANCEL },
 	};
-	TuiPanel panel = {
-		.border = TUI_BORDER_ROUNDED,
-		.face = FACE_TUI_PANEL,
-		.border_face = FACE_TUI_BORDER,
-		.title = "Aliyun Enterprise Mail Setup",
-		.badge = "0600",
-		.hints = hints,
-		.nhints = sizeof hints / sizeof hints[0],
-		.pad_x = 1,
-		.pad_y = 1,
-	};
-	TuiRegionSpec pspec;
-	memset (&pspec, 0, sizeof pspec);
-	pspec.key = MAIL_MODAL_KEY (2, 0);
-	pspec.opaque = true;
-	tui_render (tui_clickable (&pspec, tui_panel (&panel, col)), area);
+	TuiPanel panel = { .title = "Aliyun Enterprise Mail Setup", .badge = "0600", .pad_y = 1,
+		.hints = hints, .nhints = sizeof hints / sizeof hints[0] };
+	tui_modal_render (&m->modal, MAIL_MODAL_KEY (0, 0), 56, 82, SF_COUNT + (m->notice ? 8 : 6), panel, col);
 }
 
 static void
@@ -3724,26 +3130,8 @@ mail_open_setup_modal (void)
 	bool saved = false;
 
 	for (;;) {
-		term_redisplay ();
-		if (m.cursor_on) {
-			term_move ((size_t) m.cursor_y, (size_t) m.cursor_x);
-			term_set_cursor_visible (true);
-		}
-		term_refresh ();
-
-		Keystroke k = getkeystroke (GETKEY_DEFAULT);
-		if (k == KBD_NOKEY) {
-			if (term_input_eof ())
-				break;
-			continue;
-		}
-		if (KBD_IS_MOUSE (k)) {
-			tui_dispatch_mouse (k);
-			if (m.backdrop_clicked)
-				break;
-			continue;
-		}
-		if (k == KBD_CANCEL || k == (KBD_CTRL | 'g') || k == 0x1b)
+		Keystroke k = tui_modal_key (&m.modal, false);
+		if (k == KBD_NOKEY || k == KBD_CANCEL || k == KBD_ESCAPE || k == 0x1b)
 			break;
 
 		if (k == KEY_MAIL_SAVE) {
@@ -3802,31 +3190,7 @@ mail_open_setup_modal (void)
 
 		StrBuf *sb = &m.fields[m.focus];
 		size_t *pos = &m.pos[m.focus];
-		if (k == KBD_LEFT || k == (KBD_CTRL | 'b')) {
-			if (*pos > 0 && sb->s != NULL)
-				*pos = utf8_prev_char (sb->s, sb->len, *pos);
-		} else if (k == KBD_RIGHT || k == (KBD_CTRL | 'f')) {
-			if (*pos < sb->len && sb->s != NULL)
-				*pos = utf8_next_char (sb->s, sb->len, *pos);
-		} else if (k == KBD_HOME || k == (KBD_CTRL | 'a')) {
-			*pos = 0;
-		} else if (k == KBD_END || k == (KBD_CTRL | 'e')) {
-			*pos = sb->len;
-		} else if (k == KBD_BS || k == 127 || k == (KBD_CTRL | 'h')) {
-			if (*pos > 0 && sb->s != NULL) {
-				size_t prev = utf8_prev_char (sb->s, sb->len, *pos);
-				sb_edit_splice (sb, pos, prev, *pos, "", 0);
-			}
-		} else if (k == KBD_DEL || k == (KBD_CTRL | 'd')) {
-			if (*pos < sb->len && sb->s != NULL) {
-				size_t nxt = utf8_next_char (sb->s, sb->len, *pos);
-				sb_edit_splice (sb, pos, *pos, nxt, "", 0);
-			}
-		} else if (k == (KBD_CTRL | 'k')) {
-			sb_edit_splice (sb, pos, *pos, sb->len, "", 0);
-		} else if (k == (KBD_CTRL | 'u')) {
-			sb_edit_splice (sb, pos, 0, *pos, "", 0);
-		} else if (k == (KBD_CTRL | 'y') || k == KBD_BRACKETED_PASTE) {
+		if (k == (KBD_CTRL | 'y') || k == KBD_BRACKETED_PASTE) {
 			size_t plen = 0;
 			char *paste = NULL;
 			if (k == KBD_BRACKETED_PASTE) {
@@ -3839,16 +3203,12 @@ mail_open_setup_modal (void)
 				size_t slen = 0;
 				char *clean = minibuf_sanitize_paste (paste, plen, &slen);
 				if (clean != NULL && slen > 0)
-					sb_edit_splice (sb, pos, *pos, *pos, clean, slen);
+					sb_splice (sb, pos, *pos, *pos, clean, slen);
 				free (clean);
 			}
 			free (paste);
-		} else if (k < 0x100 && k >= 0x20 && k != 0x7f) {
-			char buf[4];
-			size_t out_len = 0;
-			if (utf8_pending_feed (&utf8, (unsigned char) k, buf, &out_len) && out_len > 0)
-				sb_edit_splice (sb, pos, *pos, *pos, buf, out_len);
-		}
+		} else
+			tui_edit_field (sb, pos, &utf8, k == 127 ? KBD_BS : k, false);
 	}
 
 	tui_overlay_pop (setup_modal_draw, &m);
@@ -3871,46 +3231,16 @@ mail_open_setup_modal (void)
  * Keybinding Cheat-Sheet Overlay (`?`)
  *--------------------------------------------------------------------------*/
 
-static bool help_dismiss = false;
-
-static bool
-help_on_backdrop (const TuiEvent *ev, void *data)
-{
-	(void) data;
-	if (ev->kind == TUI_PRESS) {
-		help_dismiss = true;
-		return true;
-	}
-	return false;
-}
-
 static TuiNode *
 help_pair (const char *k, const char *desc)
 {
-	return tui_row (tui_sized (11, 1, tui_text (k, FACE_TUI_KEY)),
+	return tui_row (tui_sized (12, 1, tui_text (k, FACE_TUI_KEY)),
 			tui_expanded (1, tui_text (desc, FACE_DEFAULT)), NULL);
 }
 
 static void
 help_modal_draw (void *data)
 {
-	(void) data;
-	int sw = (int) term_width ();
-	int sh = (int) term_height ();
-	TuiRect full = { 0, 0, sw, sh };
-	tui_dim (full);
-	TuiRegionSpec back;
-	memset (&back, 0, sizeof back);
-	back.key = MAIL_MODAL_KEY (4, 0);
-	back.handler = help_on_backdrop;
-	back.opaque = true;
-	tui_region (full, &back);
-
-	int pw = MIN (MAX (sw - 8, 60), 78);
-	int ph = 18;
-	if (ph > sh - 2) ph = sh - 2;
-	TuiRect area = { (sw - pw) / 2, (sh - ph) / 2, pw, ph };
-
 	TuiNode *left = tui_column (
 		tui_text ("*Mail* (Dired-style)", FACE_TUI_TITLE),
 		help_pair ("n / SPC / p", "Next / prev message"),
@@ -3948,43 +3278,17 @@ help_modal_draw (void *data)
 	static const TuiHint hints[] = {
 		{ "q / ESC", "Close", KBD_CANCEL },
 	};
-	TuiPanel panel = {
-		.border = TUI_BORDER_ROUNDED,
-		.face = FACE_TUI_PANEL,
-		.border_face = FACE_TUI_BORDER,
-		.title = "XZile Mail Shortcuts (Dired-style)",
-		.hints = hints,
-		.nhints = 1,
-		.pad_x = 1,
-		.pad_y = 0,
-	};
-	tui_render (tui_panel (&panel, body), area);
+	TuiPanel panel = { .title = "XZile Mail Shortcuts (Dired-style)", .hints = hints, .nhints = 1 };
+	tui_modal_render (data, MAIL_MODAL_KEY (4, 0), 60, 78, 18, panel, body);
 }
 
 static void
 mail_show_help_modal (void)
 {
-	help_dismiss = false;
-	tui_overlay_push (help_modal_draw, NULL);
-	for (;;) {
-		term_redisplay ();
-		term_set_cursor_visible (false);
-		term_refresh ();
-		Keystroke k = getkeystroke (GETKEY_DEFAULT);
-		if (k == KBD_NOKEY) {
-			if (term_input_eof ())
-				break;
-			continue;
-		}
-		if (KBD_IS_MOUSE (k)) {
-			tui_dispatch_mouse (k);
-			if (help_dismiss)
-				break;
-			continue;
-		}
-		break;
-	}
-	tui_overlay_pop (help_modal_draw, NULL);
+	TuiModal modal = { 0 };
+	tui_overlay_push (help_modal_draw, &modal);
+	tui_modal_key (&modal, false);
+	tui_overlay_pop (help_modal_draw, &modal);
 }
 
 /*--------------------------------------------------------------------------
@@ -4001,15 +3305,9 @@ ensure_mail_index (void)
 	}
 
 	Buffer *bp = create_auto_buffer (MAIL_INDEX_BUF);
-	bp->readonly = true;
-	bp->nosave = true;
-	bp->noundo = true;
 	bp->temporary = false;
-	bp->keymap = mail_index_map;
-	free (bp->mode_label);
-	bp->mode_label = xstrdup ("Mail");
+	buffer_init_listing (bp, mail_index_map, &mail_index_hl_mode);
 	mail_apply_clean_vars (bp, true, true);
-	buffer_set_highlighter (bp, &mail_index_hl_mode);
 
 	Mail *mv = xzalloc (sizeof *mv);
 	mv->kind = MB_INDEX;
@@ -4058,18 +3356,18 @@ F_mail_compose (long uniarg, Args *args)
 static bool
 index_step_msg (Mail *mv, long delta)
 {
-	if (mv == NULL || mv->nilines == 0 || mv->nmsgs == 0)
+	if (mv == NULL || mv->rows.n == 0 || mv->nmsgs == 0)
 		return false;
 	long steps = delta < 0 ? -delta : delta;
 	long dir = delta < 0 ? -1 : 1;
-	size_t idx = index_line_at (mv, buffer_pt (mv->bp));
+	size_t idx = offset_index_at (&mv->rows, buffer_pt (mv->bp));
 	long cur = (long) idx;
 	bool moved = false;
 	for (long s = 0; s < steps; s++) {
 		long next = cur + dir;
-		while (next >= 0 && (size_t) next < mv->nilines && mv->ilines[next].kind != IL_MSG)
+		while (next >= 0 && (size_t) next < mv->rows.n && mv->ilines[next].kind != IL_MSG)
 			next += dir;
-		if (next < 0 || (size_t) next >= mv->nilines)
+		if (next < 0 || (size_t) next >= mv->rows.n)
 			break;
 		cur = next;
 		moved = true;
@@ -4104,10 +3402,10 @@ mail_mark_lines (long n, char c)
 	if (cur_bp->mail == NULL || cur_bp->mail->kind != MB_INDEX)
 		return false;
 	Mail *mv = cur_bp->mail;
-	if (mv->nilines == 0)
+	if (mv->rows.n == 0)
 		return false;
 	long count = n < 0 ? -n : n;
-	size_t idx = index_line_at (mv, buffer_pt (mv->bp));
+	size_t idx = offset_index_at (&mv->rows, buffer_pt (mv->bp));
 	for (long i = 0; i < count; i++) {
 		if (n < 0) {
 			long prev = (long) idx - 1;
@@ -4117,13 +3415,13 @@ mail_mark_lines (long n, char c)
 				break;
 			idx = (size_t) prev;
 		}
-		if (idx < mv->nilines && mv->ilines[idx].kind == IL_MSG)
+		if (idx < mv->rows.n && mv->ilines[idx].kind == IL_MSG)
 			set_index_line_mark (mv, idx, c);
 		if (n > 0) {
 			size_t next = idx + 1;
-			while (next < mv->nilines && mv->ilines[next].kind != IL_MSG)
+			while (next < mv->rows.n && mv->ilines[next].kind != IL_MSG)
 				next++;
-			if (next >= mv->nilines)
+			if (next >= mv->rows.n)
 				break;
 			idx = next;
 		}
@@ -4184,7 +3482,7 @@ F_mail_toggle_marks (long uniarg, Args *args)
 	if (cur_bp->mail == NULL || cur_bp->mail->kind != MB_INDEX)
 		return false;
 	Mail *mv = cur_bp->mail;
-	for (size_t i = 0; i < mv->nilines; i++) {
+	for (size_t i = 0; i < mv->rows.n; i++) {
 		if (mv->ilines[i].kind != IL_MSG || mv->ilines[i].msg_idx >= mv->nmsgs)
 			continue;
 		long uid = mv->msgs[mv->ilines[i].msg_idx].uid;
@@ -4216,7 +3514,7 @@ mail_mark_by_regexp (char mark)
 		return false;
 	}
 	size_t count = 0;
-	for (size_t i = 0; i < mv->nilines; i++) {
+	for (size_t i = 0; i < mv->rows.n; i++) {
 		if (mv->ilines[i].kind != IL_MSG || mv->ilines[i].msg_idx >= mv->nmsgs)
 			continue;
 		const MailSummary *ms = &mv->msgs[mv->ilines[i].msg_idx];
@@ -4256,14 +3554,13 @@ F_mail_do_flagged_delete (long uniarg, Args *args)
 	if (cur_bp->mail == NULL || cur_bp->mail->kind != MB_INDEX)
 		return false;
 	Mail *mv = cur_bp->mail;
-	long *uids = NULL;
-	size_t n = collect_marked_uids (mv, 'D', &uids);
-	if (n == 0) {
+	MailTargets t = mail_targets (mv, 'D');
+	if (t.n == 0) {
 		minibuf_write ("(No deletions requested)");
 		return true;
 	}
-	bool ok = mail_delete_uids (mv->folder, uids, n, n == 1 ? "flagged message" : "flagged messages");
-	free (uids);
+	bool ok = mail_delete_uids (mv->folder, t.uids, t.n, t.n == 1 ? "flagged message" : "flagged messages");
+	free (t.uids);
 	return ok;
 }
 
@@ -4271,17 +3568,13 @@ static bool
 F_mail_do_delete (long uniarg, Args *args)
 {
 	(void) uniarg; (void) args;
-	if (cur_bp->mail == NULL || cur_bp->mail->kind != MB_INDEX)
-		return false;
 	Mail *mv = cur_bp->mail;
-	long *uids = NULL;
-	size_t n = collect_target_uids (mv, &uids);
-	if (n == 0)
+	MailTargets t = mail_targets (mv, '*');
+	if (t.n == 0)
 		return false;
-	const char *lbl = n == 1 ? index_current_msg (mv) != NULL ? index_current_msg (mv)->subject : "message"
-				 : "marked messages";
-	bool ok = mail_delete_uids (mv->folder, uids, n, lbl);
-	free (uids);
+	const char *lbl = t.n == 1 ? t.subject : "marked messages";
+	bool ok = mail_delete_uids (mv->folder, t.uids, t.n, lbl);
+	free (t.uids);
 	return ok;
 }
 
@@ -4289,20 +3582,17 @@ static bool
 F_mail_do_kill_lines (long uniarg, Args *args)
 {
 	(void) uniarg; (void) args;
-	if (cur_bp->mail == NULL || cur_bp->mail->kind != MB_INDEX)
-		return false;
 	Mail *mv = cur_bp->mail;
-	long *uids = NULL;
-	size_t n = collect_target_uids (mv, &uids);
-	if (n == 0)
+	MailTargets t = mail_targets (mv, '*');
+	if (t.n == 0)
 		return false;
-	for (size_t i = 0; i < n; i++) {
-		set_uid_killed (mv, uids[i]);
-		set_uid_mark (mv, uids[i], ' ');
+	for (size_t i = 0; i < t.n; i++) {
+		set_uid_killed (mv, t.uids[i]);
+		set_uid_mark (mv, t.uids[i], ' ');
 	}
-	free (uids);
+	free (t.uids);
 	mail_index_render (mv, 0);
-	minibuf_write ("Killed %zu line%s (`g' restores)", n, n == 1 ? "" : "s");
+	minibuf_write ("Killed %zu line%s (`g' restores)", t.n, t.n == 1 ? "" : "s");
 	return true;
 }
 
@@ -4310,32 +3600,26 @@ static bool
 F_mail_copy_as_kill (long uniarg, Args *args)
 {
 	(void) uniarg; (void) args;
-	if (cur_bp->mail == NULL || cur_bp->mail->kind != MB_INDEX)
-		return false;
 	Mail *mv = cur_bp->mail;
-	long *uids = NULL;
-	size_t n = collect_target_uids (mv, &uids);
-	if (n == 0)
+	MailTargets t = mail_targets (mv, '*');
+	if (t.n == 0)
 		return false;
 	StrBuf sb;
 	sb_init (&sb);
-	for (size_t k = 0; k < n; k++) {
-		for (size_t i = 0; i < mv->nmsgs; i++) {
-			if (mv->msgs[i].uid != uids[k])
-				continue;
-			if (sb.len > 0)
-				sb_addc (&sb, '\n');
-			const char *who = mv->msgs[i].from_name[0] != '\0'
-				? mv->msgs[i].from_name : mv->msgs[i].from_addr;
-			sb_addf (&sb, "%s — %s", who, mv->msgs[i].subject);
-			break;
-		}
+	for (size_t i = 0, k = 0; i < mv->nmsgs && k < t.n; i++) {
+		const MailSummary *ms = &mv->msgs[i];
+		if (ms->uid != t.uids[k])
+			continue;
+		if (k++ > 0)
+			sb_addc (&sb, '\n');
+		const char *who = ms->from_name[0] != '\0' ? ms->from_name : ms->from_addr;
+		sb_addf (&sb, "%s — %s", who, ms->subject);
 	}
-	free (uids);
+	free (t.uids);
 	if (sb.len > 0) {
 		kill_ring_set (sb.s, sb.len);
 		clipboard_changed ();
-		minibuf_write ("Copied %zu message%s to kill ring", n, n == 1 ? "" : "s");
+		minibuf_write ("Copied %zu message%s to kill ring", t.n, t.n == 1 ? "" : "s");
 	}
 	sb_free (&sb);
 	return true;
@@ -4347,8 +3631,8 @@ mail_open_at_point (enum MailOpenMode mode)
 	if (cur_bp->mail == NULL || cur_bp->mail->kind != MB_INDEX)
 		return false;
 	Mail *mv = cur_bp->mail;
-	size_t idx = index_line_at (mv, buffer_pt (cur_bp));
-	if (mode == MO_SAME_WINDOW && idx < mv->nilines && mv->ilines[idx].kind == IL_TOOLBAR)
+	size_t idx = offset_index_at (&mv->rows, buffer_pt (cur_bp));
+	if (mode == MO_SAME_WINDOW && idx < mv->rows.n && mv->ilines[idx].kind == IL_TOOLBAR)
 		return mail_follow_link (buffer_pt (cur_bp));
 	MailSummary *ms = index_current_msg (mv);
 	if (ms == NULL) {
@@ -4411,21 +3695,12 @@ static bool
 F_mail_toggle_star (long uniarg, Args *args)
 {
 	(void) uniarg; (void) args;
-	if (cur_bp->mail == NULL || cur_bp->mail->kind != MB_INDEX)
-		return false;
 	Mail *mv = cur_bp->mail;
-	long *uids = NULL;
-	size_t n = collect_target_uids (mv, &uids);
-	if (n == 0)
+	MailTargets t = mail_targets (mv, '*');
+	if (t.n == 0)
 		return false;
-	/* If any target is unstarred, star all; otherwise unstar all. */
-	bool any_unstarred = false;
-	for (size_t k = 0; k < n && !any_unstarred; k++)
-		for (size_t i = 0; i < mv->nmsgs; i++)
-			if (mv->msgs[i].uid == uids[k] && !mv->msgs[i].flagged)
-				any_unstarred = true;
-	bool ok = mail_flag_uids (mv->folder, uids, n, "flagged", any_unstarred);
-	free (uids);
+	bool ok = mail_flag_uids (mv->folder, t.uids, t.n, "flagged", t.any_unstarred);
+	free (t.uids);
 	return ok;
 }
 
@@ -4433,67 +3708,44 @@ static bool
 F_mail_toggle_unread (long uniarg, Args *args)
 {
 	(void) uniarg; (void) args;
+	Mail *mv = cur_bp->mail;
+	MailTargets t = mail_targets (mv, '*');
+	if (t.n == 0)
+		return false;
+	bool ok = mail_flag_uids (mv->folder, t.uids, t.n, "seen", t.any_unread);
+	free (t.uids);
+	return ok;
+}
+
+static bool
+index_reply (bool reply_all, bool forward)
+{
 	if (cur_bp->mail == NULL || cur_bp->mail->kind != MB_INDEX)
 		return false;
-	Mail *mv = cur_bp->mail;
-	long *uids = NULL;
-	size_t n = collect_target_uids (mv, &uids);
-	if (n == 0)
+	MailSummary *ms = index_current_msg (cur_bp->mail);
+	if (ms == NULL)
 		return false;
-	/* If any target is unread, mark all read (\Seen); else mark all unread. */
-	bool any_unread = false;
-	for (size_t k = 0; k < n && !any_unread; k++)
-		for (size_t i = 0; i < mv->nmsgs; i++)
-			if (mv->msgs[i].uid == uids[k] && !mv->msgs[i].seen)
-				any_unread = true;
-	bool ok = mail_flag_uids (mv->folder, uids, n, "seen", any_unread);
-	free (uids);
-	return ok;
+	const MailDetail *d = (mail_reader_view != NULL && mail_reader_view->detail != NULL &&
+			       mail_reader_view->detail->uid == ms->uid) ? mail_reader_view->detail : NULL;
+	return mail_reply_message (d, ms, reply_all, forward);
 }
 
 static bool
 F_mail_reply (long uniarg, Args *args)
 {
-	(void) uniarg;
-	(void) args;
-	if (cur_bp->mail == NULL || cur_bp->mail->kind != MB_INDEX)
-		return false;
-	MailSummary *ms = index_current_msg (cur_bp->mail);
-	if (ms == NULL)
-		return false;
-	const MailDetail *d = (mail_reader_view != NULL && mail_reader_view->detail != NULL &&
-			       mail_reader_view->detail->uid == ms->uid) ? mail_reader_view->detail : NULL;
-	return mail_reply_message (d, ms, false, false);
+	return index_reply (false, false);
 }
 
 static bool
 F_mail_reply_all (long uniarg, Args *args)
 {
-	(void) uniarg;
-	(void) args;
-	if (cur_bp->mail == NULL || cur_bp->mail->kind != MB_INDEX)
-		return false;
-	MailSummary *ms = index_current_msg (cur_bp->mail);
-	if (ms == NULL)
-		return false;
-	const MailDetail *d = (mail_reader_view != NULL && mail_reader_view->detail != NULL &&
-			       mail_reader_view->detail->uid == ms->uid) ? mail_reader_view->detail : NULL;
-	return mail_reply_message (d, ms, true, false);
+	return index_reply (true, false);
 }
 
 static bool
 F_mail_forward (long uniarg, Args *args)
 {
-	(void) uniarg;
-	(void) args;
-	if (cur_bp->mail == NULL || cur_bp->mail->kind != MB_INDEX)
-		return false;
-	MailSummary *ms = index_current_msg (cur_bp->mail);
-	if (ms == NULL)
-		return false;
-	const MailDetail *d = (mail_reader_view != NULL && mail_reader_view->detail != NULL &&
-			       mail_reader_view->detail->uid == ms->uid) ? mail_reader_view->detail : NULL;
-	return mail_reply_message (d, ms, false, true);
+	return index_reply (false, true);
 }
 
 static bool
@@ -4511,6 +3763,18 @@ F_mail_search (long uniarg, Args *args)
 	mail_index_view->query = q[0] != '\0' ? q : NULL;
 	if (q[0] == '\0')
 		free (q);
+	mail_index_load_local (mail_index_view, false);
+	return true;
+}
+
+static bool
+F_mail_clear_search (long uniarg, Args *args)
+{
+	(void) uniarg; (void) args;
+	if (mail_index_view == NULL)
+		return false;
+	free (mail_index_view->query);
+	mail_index_view->query = NULL;
 	mail_index_load_local (mail_index_view, false);
 	return true;
 }
@@ -4842,6 +4106,7 @@ mail_mode_init (void)
 	lisp_func_new ("mail-reply-all", F_mail_reply_all, true, "Reply to all recipients of the email at point.");
 	lisp_func_new ("mail-forward", F_mail_forward, true, "Forward the email at point.");
 	lisp_func_new ("mail-search", F_mail_search, true, "Search / limit displayed emails.");
+	lisp_func_new ("mail-clear-search", F_mail_clear_search, true, "Clear the mail search.");
 	lisp_func_new ("mail-filter-all", F_mail_filter_all, true, "Show all cached emails.");
 	lisp_func_new ("mail-filter-unread", F_mail_filter_unread, true, "Show only unread emails.");
 	lisp_func_new ("mail-filter-starred", F_mail_filter_starred, true, "Show only starred emails.");
