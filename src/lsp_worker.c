@@ -43,7 +43,6 @@
 #include "lsp.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -139,13 +138,6 @@ start_thread (pthread_t *t, void *(*fn) (void *), void *arg, bool detach)
 	pthread_attr_destroy (&attr);
 	pthread_sigmask (SIG_SETMASK, &old, NULL);
 	return ok;
-}
-
-static void
-set_nonblock_cloexec (int fd)
-{
-	fcntl (fd, F_SETFL, fcntl (fd, F_GETFL) | O_NONBLOCK);
-	fcntl (fd, F_SETFD, FD_CLOEXEC);
 }
 
 static void
@@ -1478,22 +1470,10 @@ last_error_line (Worker *w)
  *--------------------------------------------------------------------------*/
 
 static bool
-make_pipe (int fds[2])
-{
-	if (pipe (fds) != 0) {
-		fds[0] = fds[1] = -1;
-		return false;
-	}
-	fcntl (fds[0], F_SETFD, FD_CLOEXEC);
-	fcntl (fds[1], F_SETFD, FD_CLOEXEC);
-	return true;
-}
-
-static bool
 spawn (Worker *w, char **why)
 {
 	int in[2] = { -1, -1 }, out[2] = { -1, -1 }, err[2] = { -1, -1 };
-	if (!make_pipe (in) || !make_pipe (out) || !make_pipe (err)) {
+	if (!cloexec_pipe (in, false) || !cloexec_pipe (out, false) || !cloexec_pipe (err, false)) {
 		*why = xasprintf ("cannot make pipes: %s", strerror (errno));
 		for (int i = 0; i < 2; i++) {
 			close_fd (&in[i]);
@@ -1735,6 +1715,10 @@ reap (Worker *w, int ms, int *status)
 static char *
 describe_exit (Worker *w, int status, bool exited)
 {
+	/* stdout EOF can end the poll loop before it handles stderr, and
+	   waitpid may reap the server without polling again. */
+	if (w->err >= 0)
+		read_error (w);
 	char *how = !exited ? xstrdup ("did not exit, and was killed")
 		: WIFEXITED (status) ? xasprintf ("exited with code %d", WEXITSTATUS (status))
 		: WIFSIGNALED (status) ? xasprintf ("was killed by signal %d", WTERMSIG (status))
@@ -1862,10 +1846,8 @@ run (void *arg)
 bool
 lsp_server_start (LspServer *srv)
 {
-	if (!make_pipe (srv->wake))
+	if (!cloexec_pipe (srv->wake, true))
 		return false;
-	set_nonblock_cloexec (srv->wake[0]);
-	set_nonblock_cloexec (srv->wake[1]);
 	pthread_mutex_init (&srv->lock, NULL);
 	srv->jobs = NULL;
 	srv->jobs_tail = &srv->jobs;

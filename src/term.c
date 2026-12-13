@@ -23,7 +23,6 @@
 #include "tui.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <termios.h>
@@ -399,13 +398,7 @@ term_init (void)
 {
 	tty_in = isatty (TERM_IN) && tcgetattr (TERM_IN, &orig_termios) == 0;
 
-	if (pipe (signal_pipe) == 0) {
-		for (int i = 0; i < 2; i++) {
-			fcntl (signal_pipe[i], F_SETFL, fcntl (signal_pipe[i], F_GETFL) | O_NONBLOCK);
-			fcntl (signal_pipe[i], F_SETFD, FD_CLOEXEC);
-		}
-	} else
-		signal_pipe[0] = signal_pipe[1] = -1;
+	cloexec_pipe (signal_pipe, true);
 
 	struct sigaction sa;
 	memset (&sa, 0, sizeof sa);

@@ -49,7 +49,6 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <strings.h>
@@ -2080,11 +2079,7 @@ lsp_shutdown (bool graceful)
 void
 lsp_init (void)
 {
-	if (pipe (event_pipe) == 0) {
-		for (int i = 0; i < 2; i++) {
-			fcntl (event_pipe[i], F_SETFL, fcntl (event_pipe[i], F_GETFL) | O_NONBLOCK);
-			fcntl (event_pipe[i], F_SETFD, FD_CLOEXEC);
-		}
+	if (cloexec_pipe (event_pipe, true)) {
 		process_watch_fd (event_pipe[0], on_wake);
 		started = true;
 	}

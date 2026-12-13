@@ -46,25 +46,18 @@ struct Process {
 	pid_t pid;
 	int fd;			/* pty master or pipe; -1 at EOF. */
 	bool exited;
-	int status;
 	ProcessOutputFn on_output;
+	StrBuf *capture;
+	size_t capture_limit;
 	ProcessExitFn on_exit;
 	void *data;
-	bool detached;		/* Freed by its owner: reap silently. */
+	bool detached;		/* No owner: reap silently. */
 	bool background;	/* Not counted by process_any_alive. */
-	bool finished;		/* The exit callback has run. */
 };
 
 static Process *processes;
 
 extern char **environ;
-
-static void
-set_nonblock_cloexec (int fd)
-{
-	fcntl (fd, F_SETFL, fcntl (fd, F_GETFL) | O_NONBLOCK);
-	fcntl (fd, F_SETFD, FD_CLOEXEC);
-}
 
 static NORETURN void
 exec_child (const char *const *argv, const char *exec_path, const char *dir, const char *const *env)
@@ -196,6 +189,27 @@ process_start (const char *const *argv, const char *exec_path, const char *dir, 
 	p->next = processes;
 	processes = p;
 	return p;
+}
+
+Process *
+process_capture (const char *const *argv, const char *dir, const char *const *env,
+		 StrBuf *out, size_t limit, bool background, ProcessExitFn on_exit, void *owner)
+{
+	Process *p = process_start (argv, NULL, dir, false, 0, 0, env, NULL, on_exit, owner);
+	if (p != NULL) {
+		p->capture = out;
+		p->capture_limit = limit;
+		p->background = background;
+	}
+	return p;
+}
+
+void
+process_launch (const char *const *argv, const char *dir)
+{
+	Process *p = process_start (argv, NULL, dir, false, 0, 0, NULL, NULL, NULL, NULL);
+	if (p != NULL)
+		p->detached = true;
 }
 
 bool
@@ -380,21 +394,6 @@ process_poll_fds (struct pollfd *fds, size_t max)
 	return n;
 }
 
-/* Once the process has exited and its output is read, tell the owner
-   (or free a detached process). */
-static void
-finish (Process *p)
-{
-	if (!p->exited || p->fd >= 0 || p->finished)
-		return;
-	p->finished = true;
-	if (p->detached) {
-		unlink_process (p);
-		free (p);
-	} else if (p->on_exit != NULL)
-		p->on_exit (p, p->status, p->data);
-}
-
 /* Read available output, up to `limit' bytes; close the descriptor at EOF. */
 static void
 drain (Process *p, size_t limit)
@@ -407,6 +406,8 @@ drain (Process *p, size_t limit)
 			total += (size_t) r;
 			if (p->on_output != NULL)
 				p->on_output (p, buf, (size_t) r, p->data);
+			else if (p->capture != NULL && p->capture->len < p->capture_limit)
+				sb_addn (p->capture, buf, MIN ((size_t) r, p->capture_limit - p->capture->len));
 			continue;
 		}
 		if (r < 0 && errno == EINTR)
@@ -416,6 +417,25 @@ drain (Process *p, size_t limit)
 		/* EOF, or EIO on a pty whose other side is closed. */
 		close_fd (p);
 	}
+}
+
+/* EOF and child exit can arrive in either order. Only the successful
+   wait owns completion; the exit callback may free p. */
+static bool
+reap_child (Process *p)
+{
+	int status;
+	if (p->exited || waitpid (p->pid, &status, WNOHANG) != p->pid)
+		return false;
+	p->exited = true;
+	/* A grandchild may hold the pipe open. Read what's available, then stop. */
+	drain (p, SIZE_MAX);
+	close_fd (p);
+	if (p->detached)
+		process_free (p);
+	else if (p->on_exit != NULL)
+		p->on_exit (p, status, p->data);
+	return true;
 }
 
 /* Handle ready descriptors; returns true if anything was read. */
@@ -443,15 +463,8 @@ process_handle_events (const struct pollfd *fds, size_t n)
 
 		drain (p, MAX_READ_PER_EVENT);
 		any = true;
-		if (p->fd < 0) {
-			/* Catch an exit that happened before the output was read. */
-			int status;
-			if (!p->exited && waitpid (p->pid, &status, WNOHANG) == p->pid) {
-				p->exited = true;
-				p->status = status;
-			}
-			finish (p);
-		}
+		if (p->fd < 0)
+			reap_child (p);
 	}
 	return any;
 }
@@ -463,17 +476,8 @@ process_reap (void)
 	bool any = false;
 	for (Process *p = processes, *next; p != NULL; p = next) {
 		next = p->next;
-		int status;
-		if (!p->exited && waitpid (p->pid, &status, WNOHANG) == p->pid) {
-			p->exited = true;
-			p->status = status;
+		if (reap_child (p))
 			any = true;
-			/* Collect remaining output; a grandchild may hold the
-			   descriptor open, so stop reading after that. */
-			drain (p, SIZE_MAX);
-			close_fd (p);
-			finish (p);
-		}
 	}
 	return any;
 }
@@ -513,18 +517,6 @@ close_pair (int fds[2])
 			close (fds[i]);
 			fds[i] = -1;
 		}
-}
-
-static bool
-cloexec_pipe (int fds[2])
-{
-	if (pipe (fds) != 0) {
-		fds[0] = fds[1] = -1;
-		return false;
-	}
-	fcntl (fds[0], F_SETFD, FD_CLOEXEC);
-	fcntl (fds[1], F_SETFD, FD_CLOEXEC);
-	return true;
 }
 
 /* The signals that programs run by process_run start with by default. */
@@ -590,9 +582,9 @@ process_run_in (const char *dir, const char *const *argv, const char *const *env
 		const char *input, size_t input_len, StrBuf *out, StrBuf *err)
 {
 	int in_pipe[2] = { -1, -1 }, out_pipe[2] = { -1, -1 }, err_pipe[2] = { -1, -1 };
-	if ((out != NULL && !cloexec_pipe (out_pipe)) ||
-	    (err != NULL && !cloexec_pipe (err_pipe)) ||
-	    (input != NULL && !cloexec_pipe (in_pipe))) {
+	if ((out != NULL && !cloexec_pipe (out_pipe, false)) ||
+	    (err != NULL && !cloexec_pipe (err_pipe, false)) ||
+	    (input != NULL && !cloexec_pipe (in_pipe, false))) {
 		close_pair (out_pipe);
 		close_pair (err_pipe);
 		close_pair (in_pipe);

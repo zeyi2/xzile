@@ -103,6 +103,8 @@ char *get_home_dir (void);
 bool file_exists (const char *path);
 bool file_is_regular (const char *path);
 bool file_is_dir (const char *path);
+void set_nonblock_cloexec (int fd);
+bool cloexec_pipe (int fds[2], bool nonblocking);
 bool read_file (const char *path, char **out, size_t *len);
 /* `n' bytes as ls -h shows them, such as "980", "1.5K" or "12M". */
 void format_size (unsigned long long n, char *buf, size_t size);
@@ -556,6 +558,12 @@ typedef void (*ProcessExitFn) (Process *p, int status, void *owner);
 Process *process_start (const char *const *argv, const char *exec_path, const char *dir,
 			bool use_pty, int rows, int cols, const char *const *env,
 			ProcessOutputFn on_output, ProcessExitFn on_exit, void *owner);
+/* Keep the first limit bytes in the caller's buffer, draining the rest.
+   The buffer must live until the exit callback or process_free. */
+Process *process_capture (const char *const *argv, const char *dir, const char *const *env,
+			  StrBuf *out, size_t limit, bool background, ProcessExitFn on_exit, void *owner);
+/* Launch without an owner. The reaper discards output and frees the process. */
+void process_launch (const char *const *argv, const char *dir);
 bool process_alive (const Process *p);
 pid_t process_pid (const Process *p);
 /* The name of the program in the foreground of the pseudo-terminal of

@@ -32,7 +32,6 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <langinfo.h>
 #include <locale.h>
 #include <math.h>
@@ -1178,11 +1177,7 @@ term_init (void)
 	}
 	free (cwd);
 
-	if (pipe (signal_pipe) == 0)
-		for (int i = 0; i < 2; i++) {
-			fcntl (signal_pipe[i], F_SETFL, fcntl (signal_pipe[i], F_GETFL) | O_NONBLOCK);
-			fcntl (signal_pipe[i], F_SETFD, FD_CLOEXEC);
-		}
+	cloexec_pipe (signal_pipe, true);
 	struct sigaction sa;
 	memset (&sa, 0, sizeof sa);
 	sa.sa_handler = chld_handler;

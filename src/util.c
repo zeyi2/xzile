@@ -268,6 +268,29 @@ file_is_dir (const char *path)
 	return stat (path, &st) == 0 && S_ISDIR (st.st_mode);
 }
 
+void
+set_nonblock_cloexec (int fd)
+{
+	fcntl (fd, F_SETFL, fcntl (fd, F_GETFL) | O_NONBLOCK);
+	fcntl (fd, F_SETFD, FD_CLOEXEC);
+}
+
+bool
+cloexec_pipe (int fds[2], bool nonblocking)
+{
+	if (pipe (fds) != 0) {
+		fds[0] = fds[1] = -1;
+		return false;
+	}
+	for (int i = 0; i < 2; i++) {
+		if (nonblocking)
+			set_nonblock_cloexec (fds[i]);
+		else
+			fcntl (fds[i], F_SETFD, FD_CLOEXEC);
+	}
+	return true;
+}
+
 /* Read a whole file. The result is NUL-terminated. Sets errno on failure. */
 bool
 read_file (const char *path, char **out, size_t *len)

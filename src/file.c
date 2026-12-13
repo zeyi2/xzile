@@ -288,7 +288,6 @@ struct OrbWatch {
 	Remote *r;
 	Process *proc;		/* The check running, or NULL. */
 	StrBuf out;
-	bool too_big;
 	StrVec paths;		/* The files it checks. */
 	bool done;		/* It has finished, */
 	int status;		/* with this status, not yet acted on. */
@@ -312,17 +311,6 @@ orb_watch (Remote *r)
 	w->next = orb_watches;
 	orb_watches = w;
 	return w;
-}
-
-static void
-orb_check_output (Process *p, const char *data, size_t len, void *owner)
-{
-	(void) p;
-	OrbWatch *w = owner;
-	if (w->out.len + len > ORB_MAX_ANSWER)
-		w->too_big = true;
-	else
-		sb_addn (&w->out, data, len);
 }
 
 static void
@@ -364,11 +352,9 @@ orb_check_start (OrbWatch *w)
 		sv_push (&w->paths, paths[i]);
 	sb_free (&w->out);
 	sb_init (&w->out);
-	w->too_big = false;
-	w->proc = process_start (argv, NULL, NULL, false, 0, 0, NULL, orb_check_output, orb_check_exit, w);
-	if (w->proc != NULL)
-		process_set_background (w->proc);
-	else
+	/* Capture one extra byte to distinguish an oversized reply from an exact fit. */
+	w->proc = process_capture (argv, NULL, NULL, &w->out, ORB_MAX_ANSWER + 1, true, orb_check_exit, w);
+	if (w->proc == NULL)
 		w->next_check = monotonic_ms () + ORB_RETRY_MS;
 	debug_log ("remote", "checking %zu file%s on %s", n, n == 1 ? "" : "s", remote_label (w->r));
 	free (argv);
@@ -394,7 +380,7 @@ orb_check_done (OrbWatch *w, size_t *reverted, Buffer **last, Buffer **warned)
 	w->done = false;
 	size_t n = w->paths.n;
 	RemoteCheck *v = xzalloc ((n + 1) * sizeof (RemoteCheck));
-	bool ok = !w->too_big && WIFEXITED (w->status) && WEXITSTATUS (w->status) == 0 &&
+	bool ok = w->out.len <= ORB_MAX_ANSWER && WIFEXITED (w->status) && WEXITSTATUS (w->status) == 0 &&
 		remote_check_parse (w->out.s != NULL ? w->out.s : "", w->out.len, n, v);
 	w->next_check = monotonic_ms () + (ok ? ORB_CHECK_MS : ORB_RETRY_MS);
 	if (!ok)
