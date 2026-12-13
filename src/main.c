@@ -205,7 +205,7 @@ print_version (void)
 		PACKAGE_NAME " comes with ABSOLUTELY NO WARRANTY.\n"
 		"You may redistribute copies of " PACKAGE_NAME "\n"
 		"under the terms of the GNU General Public License.\n"
-		"For more information about these matters, see the file named COPYING.\n");
+		"For more information about these matters, see the file named LICENSE.\n");
 	exit (EXIT_SUCCESS);
 }
 
@@ -354,7 +354,7 @@ static const char splash_str[] =
 	"\n"
 	PACKAGE_NAME " comes with ABSOLUTELY NO WARRANTY.\n"
 	PACKAGE_NAME " is Free Software--Free as in Freedom--so you can redistribute copies\n"
-	"of " PACKAGE_NAME " and modify it; see the file COPYING.  Otherwise, a copy can be\n"
+	"of " PACKAGE_NAME " and modify it; see the file LICENSE.  Otherwise, a copy can be\n"
 	"downloaded from https://www.gnu.org/licenses/gpl.html.\n";
 
 int

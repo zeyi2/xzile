@@ -184,7 +184,7 @@ LSP_TEST_OBJS = src/lsp-test.o src/lsp_json.o src/lsp_worker.o src/utf8.o src/ut
 VTERM_TEST_OBJS = src/vterm-test.o src/vterm.o modes/image_probe.o src/utf8.o src/util.o
 AMP_TEST_OBJS = modes/amp-test.o modes/amp_dial.o src/utf8.o src/util.o
 
-DOCS = AUTHORS FAQ README.md src/dotzile.sample
+DOCS = AUTHORS FAQ LICENSE README.md src/dotzile.sample
 
 all: src/xzile src/xzile-orb-tunnel src/dotzile.sample
 
