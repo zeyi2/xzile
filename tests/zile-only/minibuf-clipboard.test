@@ -53,9 +53,10 @@ EOF
 done
 
 cat > "$work/drive.py" <<'PY'
-import fcntl, os, pty, select, signal, struct, sys, termios, time
+import fcntl, os, pty, select, signal, socket, struct, subprocess, sys, termios, time
 
 editor, work = sys.argv[1:3]
+work = os.path.normpath(work)
 clip_path = os.path.join(work, 'clip.txt')
 search_path = os.path.join(work, 'search.txt')
 pasted_path = os.path.join(work, 'pasted-file.txt')
@@ -232,6 +233,49 @@ try:
     got_search = read_file(search_path)
     if got_search != expected_search:
         raise AssertionError('search.txt mismatch:\nexpected: %r\ngot:      %r' % (expected_search, got_search))
+
+    # The local service alone can run the clipboard programs. Over SSH
+    # a second editor copies to it and reads the next external change.
+    path = os.path.join(work, 'clip.sock')
+    server = subprocess.Popen([editor, '--clipboard-serve', path])
+    try:
+        deadline = time.monotonic() + 3
+        while not os.path.exists(path):
+            assert server.poll() is None and time.monotonic() < deadline
+            time.sleep(.01)
+        for frame in (struct.pack('!I', 10) + b'short', struct.pack('!I', 1048577)):
+            with socket.socket(socket.AF_UNIX) as peer:
+                peer.settimeout(3)
+                peer.connect(path)
+                peer.sendall(frame)
+                peer.shutdown(socket.SHUT_WR)
+                assert not peer.recv(1)
+        wait_clip(b'first', 'partial and oversized copies rejected')
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.environ.update(SSH_TTY='/dev/pts/1', XZILE_CLIPBOARD_SOCKET=path)
+            os.execv(editor, [editor, search_path])
+        pump(.4)
+        for _ in range(2):
+            set_clip(b'changed elsewhere')
+            keys(b'\x01\x00\x05\x1bw')  # C-a, mark, C-e, M-w
+            wait_clip(b'first line!', 'forwarded M-w')
+        text = '你好\n\tsecond line\n'.encode()
+        set_clip(text)
+        keys(b'\x01\x19\x18\x13')
+        wait_file(search_path, text + expected_search, 'forwarded C-y')
+        server.terminate()
+        server.wait()
+        keys(b'\x0b!\x19\x18\x13')  # Offline C-k and C-y use the kill ring.
+        wait_file(search_path, text + b'!' + expected_search, 'disconnected kill ring')
+        keys(b'\x18\x03')
+        deadline = time.monotonic() + 5
+        while pump(.2) and time.monotonic() < deadline:
+            pass
+        assert os.waitpid(pid, os.WNOHANG) == (pid, 0)
+    finally:
+        server.terminate()
+        server.wait()
 except Exception as e:
     try:
         os.kill(pid, signal.SIGKILL)

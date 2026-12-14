@@ -19,10 +19,18 @@
 
 #include "xzile.h"
 
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
-/* Terminals limit OSC 52 payloads; skip copies too big to be useful. */
-#define MAX_OSC52_BYTES (1024 * 1024)
+/* Bound both terminal escapes and forwarded text. */
+#define MAX_CLIP_BYTES (1024 * 1024)
 
 /* The text last put on or taken from the clipboard, to tell whether
    another program has changed it since. */
@@ -93,6 +101,146 @@ local_command (bool paste)
 #endif
 }
 
+/* One request per forwarded Unix connection. A network-order uint32
+   gives the byte length, or UINT32_MAX to fetch. A successful copy
+   gets a zero-length reply. EOF is never a complete message. */
+static bool
+transfer (int fd, int event, void *data, size_t len, int64_t deadline)
+{
+	struct pollfd p = { fd, event, 0 };
+	char *s = data;
+	while (len > 0) {
+		int64_t left = deadline - monotonic_ms ();
+		if (left <= 0)
+			return false;
+		int rc = poll (&p, 1, (int) left);
+		if (rc < 0 && errno == EINTR)
+			continue;
+		if (rc <= 0)
+			return false;
+		ssize_t n = event == POLLIN ? read (fd, s, len) : write (fd, s, len);
+		if (n < 0 && (errno == EAGAIN || errno == EINTR))
+			continue;
+		if (n <= 0)
+			return false;
+		s += n;
+		len -= (size_t) n;
+	}
+	return true;
+}
+
+static char *
+read_text (int fd, size_t len, int64_t deadline)
+{
+	if (len > MAX_CLIP_BYTES)
+		return NULL;
+	char *s = xmalloc (len + 1);
+	if (!transfer (fd, POLLIN, s, len, deadline) || memchr (s, 0, len) != NULL) {
+		free (s);
+		return NULL;
+	}
+	s[len] = '\0';
+	return s;
+}
+
+static void
+serve_request (int fd)
+{
+	int64_t deadline = monotonic_ms () + 2000;
+	uint32_t header;
+	if (!transfer (fd, POLLIN, &header, sizeof header, deadline))
+		return;
+	size_t len = ntohl (header);
+	bool paste = len == UINT32_MAX;
+	const char *const *argv = local_command (paste);
+	if (argv == NULL)
+		return;
+	char *text = paste ? NULL : read_text (fd, len, deadline);
+	if (!paste && text == NULL)
+		return;
+	StrBuf out;
+	sb_init (&out);
+	int rc = process_run (argv, NULL, text, paste ? 0 : len, paste ? &out : NULL, NULL);
+	free (text);
+	if (rc == 0 && out.len <= MAX_CLIP_BYTES) {
+		header = htonl ((uint32_t) out.len);
+		if (transfer (fd, POLLOUT, &header, sizeof header, deadline))
+			transfer (fd, POLLOUT, out.s, out.len, deadline);
+	}
+	sb_free (&out);
+}
+
+/* Run in the foreground for the lifetime of the trusted SSH session.
+   The caller owns the directory and removes the socket on exit. */
+int
+clipboard_serve (const char *path)
+{
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	char *dir = path_dirname (path);
+	struct stat st;
+	bool private = stat (dir, &st) == 0 && st.st_uid == getuid () && !(st.st_mode & 0077);
+	free (dir);
+	if (!private || strlen (path) >= sizeof addr.sun_path || local_command (true) == NULL) {
+		fprintf (stderr, "Clipboard forwarding needs a local clipboard and a short socket path in a private directory\n");
+		return 1;
+	}
+	strcpy (addr.sun_path, path);
+	signal (SIGPIPE, SIG_IGN);
+	umask (0077);
+	int server = socket (AF_UNIX, SOCK_STREAM, 0);
+	if (server < 0 || bind (server, (struct sockaddr *) &addr, sizeof addr) != 0 || listen (server, 8) != 0) {
+		perror (path);
+		return 1;
+	}
+	fcntl (server, F_SETFD, FD_CLOEXEC);
+	for (;;) {
+		int fd = accept (server, NULL, NULL);
+		if (fd < 0) {
+			if (errno == EINTR)
+				continue;
+			perror ("accept");
+			return 1;
+		}
+		set_nonblock_cloexec (fd);
+		serve_request (fd);
+		close (fd);
+	}
+}
+
+static const char *
+forwarded_socket (void)
+{
+	const char *path = getenv ("XZILE_CLIPBOARD_SOCKET");
+	return remote () && path != NULL && *path != '\0' ? path : NULL;
+}
+
+static bool
+forward (const char *path, const char *text, size_t len, char **result, size_t *size)
+{
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	if (strlen (path) >= sizeof addr.sun_path || len > MAX_CLIP_BYTES)
+		return false;
+	strcpy (addr.sun_path, path);
+	int fd = socket (AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0)
+		return false;
+	set_nonblock_cloexec (fd);
+	int64_t deadline = monotonic_ms () + 2000;
+	uint32_t header = htonl (result != NULL ? UINT32_MAX : (uint32_t) len);
+	bool ok = connect (fd, (struct sockaddr *) &addr, sizeof addr) == 0 &&
+		transfer (fd, POLLOUT, &header, sizeof header, deadline) &&
+		transfer (fd, POLLOUT, (void *) text, len, deadline) &&
+		transfer (fd, POLLIN, &header, sizeof header, deadline);
+	if (ok && result != NULL) {
+		*size = ntohl (header);
+		*result = read_text (fd, *size, deadline);
+		ok = *result != NULL;
+	} else if (ok)
+		ok = header == 0;
+	close (fd);
+	return ok;
+}
+
 static void
 remember (const char *text, size_t len)
 {
@@ -107,7 +255,7 @@ static void
 send_osc52 (const char *text, size_t len)
 {
 	static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-	if (len > MAX_OSC52_BYTES)
+	if (len > MAX_CLIP_BYTES)
 		return;
 	StrBuf sb;
 	sb_init (&sb);
@@ -145,6 +293,13 @@ clipboard_flush (void)
 	if (kill_ring_text == NULL || !enabled ())
 		return;
 	EstrView es = estr_view (kill_ring_text);
+	const char *path = forwarded_socket ();
+	if (path != NULL) {
+		/* The Mac may have copied something else even if we repeat a copy. */
+		if (!forward (path, es.text, es.len, NULL, NULL))
+			minibuf_write ("Clipboard copy failed; text kept in kill ring");
+		return;
+	}
 	if (last_text != NULL && last_len == es.len && memcmp (last_text, es.text, es.len) == 0)
 		return;
 	remember (es.text, es.len);
@@ -156,13 +311,25 @@ clipboard_flush (void)
 }
 
 /* Text another program has put on the clipboard since we last looked,
-   or NULL. Only local clipboards can be read. */
+   or NULL. */
 char *
 clipboard_fetch (size_t *len)
 {
 	clipboard_flush ();
 	if (!enabled ())
 		return NULL;
+	const char *path = forwarded_socket ();
+	if (path != NULL) {
+		char *copy;
+		if (!forward (path, NULL, 0, &copy, len)) {
+			minibuf_write ("Clipboard unavailable; using kill ring");
+			return NULL;
+		}
+		if (*len != 0)
+			return copy;
+		free (copy);
+		return NULL;
+	}
 	size_t n;
 	char *text = term_clipboard_get (&n);
 	if (text == NULL) {

@@ -362,6 +362,8 @@ main (int argc, char **argv)
 {
 	if (argc == 3 && strcmp (argv[1], "--speech-connect") == 0)
 		return speech_connect (argv[2]);
+	if (argc == 3 && strcmp (argv[1], "--clipboard-serve") == 0)
+		return clipboard_serve (argv[2]);
 	program_name = path_basename (argv[0]);
 	debug_init_from_env ();
 

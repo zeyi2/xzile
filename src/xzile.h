@@ -1354,6 +1354,7 @@ void kill_ring_take_clipboard (void);
 bool paren_match (Buffer *bp, size_t pt, size_t *here, size_t *there, bool *mismatch);
 
 /* clipboard.c */
+int clipboard_serve (const char *path);
 void clipboard_changed (void);
 void clipboard_flush (void);
 char *clipboard_fetch (size_t *len);

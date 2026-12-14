@@ -114,6 +114,27 @@ Audio stays on the Mac. Closing the connection cancels its recording.
 OpenSSH may leave a socket file after logout; the example uses a new
 name for each session.
 .PP
+To share the Mac's text clipboard over SSH, run this as a shell script
+on the Mac. Use a private remote directory and a trusted host: any
+process with access to the forwarded socket can read or replace the
+clipboard, including passwords. Speech forwarding alone grants no
+clipboard access.
+.PP
+.nf
+dir=$(mktemp -d /tmp/xzile.XXXXXXXX) || exit 1
+xzile --clipboard-serve "$dir/clip" &
+pid=$!
+trap 'kill "$pid"; rm -f "$dir/clip"; rmdir "$dir"' EXIT
+clip=/home/me/.ssh/clip-$(uuidgen).sock
+ssh -t -o ExitOnForwardFailure=yes -R "$clip:$dir/clip" thinkpad \e
+  "export XZILE_CLIPBOARD_SOCKET=$clip; exec \e$SHELL -l"
+.fi
+.PP
+To use both services, pass both -R options to the same ssh command
+and export both variables in the remote shell. M-w, C-w and C-k copy
+to the Mac; C-y reads its clipboard on demand. The limit is 1 MiB of
+text per transfer. If the connection fails, the kill ring still works.
+.PP
 C, C++, Objective-C and Python files get completion, definitions,
 references and renames from
 .BR clangd (1)
@@ -212,6 +233,11 @@ If set, override the size of the terminal.
 .TP
 .BR XZILE_DEBUG ", " XZILE_DEBUG_LOG
 Debug categories and log file, as for the debug options.
+.TP
+.B XZILE_CLIPBOARD_SOCKET
+Unix socket for two-way text clipboard access over SSH when
+\fBselect-enable-clipboard\fR is enabled. Without it, the terminal
+receives copies via OSC 52 and yank uses the editor's kill ring.
 .TP
 .B XZILE_SPEECH_FILE
 A WAV file that \fBspeech-input\fR hears instead of the microphone.
