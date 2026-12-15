@@ -291,12 +291,12 @@ def handle_smtp_client(conn: socket.socket):
             line = raw_line.decode("latin-1").rstrip("\r\n")
             if in_data:
                 if line == ".":
-                    smtp_received.append("\n".join(buf))
+                    smtp_received.append(b"".join(buf))
                     buf = []
                     in_data = False
                     f.write(b"250 OK queued\r\n")
                 else:
-                    buf.append(line)
+                    buf.append(raw_line)
                 continue
             up = line.upper()
             if up.startswith(("EHLO", "HELO")):
@@ -438,7 +438,8 @@ try:
     pf.write_text(json.dumps(send_payload), encoding="utf-8")
     sres = run_cli("send", "--payload-file", str(pf), "--unlink")
     assert sres["ok"] and not pf.exists()
-    assert len(smtp_received) == 1 and "Looks good to me!" in smtp_received[0]
+    assert len(smtp_received) == 1 and b"Looks good to me!" in smtp_received[0]
+    assert all(line.endswith(b"\r\n") for line in smtp_received[0].splitlines(keepends=True)), "SMTP DATA must use CRLF"
     assert len(imap_state["appended"]) == 1
     assert "\\Answered" in MAILBOX[6]["flags"]
 finally:

@@ -1761,7 +1761,7 @@ def cmd_send(args: argparse.Namespace) -> None:
     if not all_rcpts:
         jout({"ok": False, "error": "No valid recipient email address"}, 1)
 
-    raw_bytes = msg.as_bytes()
+    raw_bytes = msg.as_bytes(policy=email.policy.SMTP)
     try:
         if smtp_ssl:
             ctx = ssl.create_default_context()
