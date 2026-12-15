@@ -90,6 +90,7 @@ typedef struct {
 	enum TodoStatus status;
 	char *date;		/* "YYYY-MM-DD", or "" for unscheduled backlog */
 	char *title;
+	char *goal;
 	char *body;
 	char *dir;
 	TodoRef *refs;
@@ -117,6 +118,7 @@ enum TodoLineKind {
 	TL_DAYNAV,
 	TL_FILTER,
 	TL_SECTION,
+	TL_GOAL,
 	TL_ISSUE,
 	TL_BODY,
 	TL_DIR,
@@ -127,6 +129,7 @@ enum TodoLineKind {
 typedef struct {
 	enum TodoLineKind kind;
 	long todo_id;
+	bool in_goal;
 	size_t sub_idx;		/* Ref or session index, when applicable. */
 	char section_date[12];	/* For TL_SECTION: "YYYY-MM-DD", "" (backlog), or "overdue". */
 	bool is_overdue;	/* For TL_SECTION / TL_ISSUE styling. */
@@ -183,7 +186,7 @@ static DrWatch *dr_watches = NULL;
 static void todo_render (Todo *tv, bool keep_id);
 static bool todo_dispatch_amp (long todo_id, bool orb);
 static bool todo_dispatch_dr (long todo_id);
-static bool todo_open_modal (TodoItem *edit_item, const char *default_dir, const char *default_date);
+static bool todo_open_modal (TodoItem *edit_item, const char *default_dir, const char *default_date, const char *goal);
 
 /*--------------------------------------------------------------------------
  * Date helpers (YYYY-MM-DD local calendar)
@@ -442,6 +445,7 @@ todo_item_free (TodoItem *it)
 {
 	free (it->date);
 	free (it->title);
+	free (it->goal);
 	free (it->body);
 	free (it->dir);
 	for (size_t i = 0; i < it->nrefs; i++) {
@@ -611,6 +615,7 @@ store_load (void)
 			const char *b = json_string (json_get (obj, "body"));
 			const char *d = json_string (json_get (obj, "dir"));
 			it.title = xstrdup (t != NULL ? t : "(untitled)");
+			it.goal = xstrdup ("");
 			it.body = xstrdup (b != NULL ? b : "");
 			it.dir = xstrdup (d != NULL ? d : "");
 			json_long (json_get (obj, "created"), &it.created);
@@ -635,6 +640,12 @@ store_load (void)
 					if (rv == NULL || *rv == '\0')
 						continue;
 					const char *rk = json_string (json_get (ro, "kind"));
+					/* Older editors preserve typed refs but discard unknown item fields. */
+					if (rk && !strcmp (rk, "goal")) {
+						free (it.goal);
+						it.goal = xstrdup (rv);
+						continue;
+					}
 					const char *rl = json_string (json_get (ro, "label"));
 					it.refs = xrealloc (it.refs, (it.nrefs + 1) * sizeof *it.refs);
 					it.refs[it.nrefs].kind = xstrdup (rk != NULL ? rk : guess_ref_kind (rv));
@@ -716,7 +727,14 @@ store_save (void)
 			sb_add_json_str (&sb, it->refs[j].label);
 			sb_addc (&sb, '}');
 		}
-		sb_add (&sb, it->nrefs > 0 ? "\n      ],\n" : "],\n");
+		if (it->goal[0]) {
+			if (it->nrefs)
+				sb_addc (&sb, ',');
+			sb_add (&sb, "\n        {\"kind\": \"goal\", \"value\": ");
+			sb_add_json_str (&sb, it->goal);
+			sb_add (&sb, ", \"label\": \"\"}");
+		}
+		sb_add (&sb, it->nrefs || it->goal[0] ? "\n      ],\n" : "],\n");
 		sb_add (&sb, "      \"sessions\": [");
 		for (size_t j = 0; j < it->nsessions; j++) {
 			sb_add (&sb, j == 0 ? "\n        {" : ",\n        {");
@@ -745,7 +763,7 @@ store_save (void)
 
 static TodoItem *
 store_create (const char *title, const char *body, enum TodoStatus status,
-	      const char *date, const char *dir, const char *initial_ref)
+	      const char *date, const char *dir, const char *initial_ref, const char *goal)
 {
 	if (!store.loaded)
 		store_load ();
@@ -753,6 +771,7 @@ store_create (const char *title, const char *body, enum TodoStatus status,
 	memset (&it, 0, sizeof it);
 	it.id = store.next_id++;
 	it.status = status;
+	it.goal = xstrdup (goal);
 	if (date != NULL)
 		it.date = xstrdup (date);
 	else {
@@ -917,6 +936,8 @@ format_todo_prompt (const TodoItem *it)
 	StrBuf sb;
 	sb_init (&sb);
 	sb_addf (&sb, "Please work on TODO #%ld: %s\n", it->id, it->title);
+	if (it->goal[0])
+		sb_addf (&sb, "Goal: %s\n", it->goal);
 	if (it->date != NULL && it->date[0] != '\0')
 		sb_addf (&sb, "Scheduled date: %s\n", it->date);
 	if (it->body != NULL && it->body[0] != '\0') {
@@ -1304,10 +1325,10 @@ matches_search_ci (const char *hay, const char *needle)
 }
 
 static bool
-item_matches_view (const Todo *tv, const TodoItem *it)
+item_matches_view (const Todo *tv, const TodoItem *it, bool in_goal)
 {
 	if (tv->filter == FILTER_ALL) {
-		if (it->status == TODO_POSTPONED)
+		if (!in_goal && it->status == TODO_POSTPONED)
 			return false;
 	} else if (tv->filter == FILTER_OPEN && it->status != TODO_OPEN)
 		return false;
@@ -1320,7 +1341,8 @@ item_matches_view (const Todo *tv, const TodoItem *it)
 	else if (tv->filter == FILTER_POSTPONED && it->status != TODO_POSTPONED)
 		return false;
 	if (tv->search != NULL && tv->search[0] != '\0') {
-		if (matches_search_ci (it->title, tv->search) ||
+		if (matches_search_ci (it->goal, tv->search) ||
+		    matches_search_ci (it->title, tv->search) ||
 		    matches_search_ci (it->body, tv->search) ||
 		    matches_search_ci (it->dir, tv->search))
 			return true;
@@ -1385,7 +1407,7 @@ render_section_header (Todo *tv, StrBuf *sb, const char *title, const char *sect
 
 static void
 render_issue_entry (Todo *tv, StrBuf *sb, const TodoItem *it, size_t width,
-		    bool show_date_tag, bool overdue, long prev_id, size_t *target_line)
+		    bool show_date_tag, bool overdue, bool in_goal, long prev_id, size_t *target_line)
 {
 	bool exp = is_expanded (tv, it->id);
 	if (it->id == prev_id && *target_line == 0)
@@ -1402,6 +1424,8 @@ render_issue_entry (Todo *tv, StrBuf *sb, const TodoItem *it, size_t width,
 
 		StrBuf lb;
 		sb_init (&lb);
+		if (in_goal)
+			sb_add (&lb, "    ");
 		sb_add (&lb, exp ? (tui_unicode () ? " \xe2\x96\xbe " : " v ")
 				 : (tui_unicode () ? " \xe2\x96\xb8 " : " > "));
 		m.icon_start = lb.len;
@@ -1413,13 +1437,17 @@ render_issue_entry (Todo *tv, StrBuf *sb, const TodoItem *it, size_t width,
 		m.id_end = lb.len;
 		sb_addc (&lb, ' ');
 		m.status_start = lb.len;
-		if (show_date_tag && it->date != NULL && strlen (it->date) == 10)
+		if (in_goal)
+			sb_addf (&lb, "[%-10s %s]", it->date[0] ? it->date : "Backlog", status_badge (it->status));
+		else if (show_date_tag && it->date != NULL && strlen (it->date) == 10)
 			sb_addf (&lb, "[%s %s]", it->date + 5, status_badge (it->status));
 		else
 			sb_addf (&lb, "[%-4s]", status_badge (it->status));
 		m.status_end = lb.len;
 		sb_add (&lb, "  ");
 		m.link_start = lb.len;
+		if (!in_goal && it->goal[0])
+			sb_addf (&lb, "[%s] ", it->goal);
 		sb_add (&lb, it->title);
 		m.link_end = lb.len;
 
@@ -1569,7 +1597,64 @@ render_group (Todo *tv, StrBuf *sb, enum SectionKind kind, const char *date, con
 	free (title);
 	for (size_t i = 0; i < n; i++)
 		render_issue_entry (tv, sb, items[i], tv->width, kind == POSTPONED || kind == OVERDUE,
-				    overdue && items[i]->status != TODO_DONE, prev_id, target);
+				    overdue && items[i]->status != TODO_DONE, false, prev_id, target);
+}
+
+static int
+goal_order (const void *a, const void *b)
+{
+	const TodoItem *l = *(const TodoItem *const *) a;
+	const TodoItem *r = *(const TodoItem *const *) b;
+	int cmp = strcmp (l->goal, r->goal);
+	if (cmp)
+		return cmp;
+	if ((l->date[0] == 0) != (r->date[0] == 0))
+		return l->date[0] ? -1 : 1;
+	cmp = strcmp (l->date, r->date);
+	return cmp ? cmp : (l->id > r->id) - (l->id < r->id);
+}
+
+static void
+render_goals (Todo *tv, StrBuf *sb, long prev_id, size_t *target)
+{
+	const TodoItem **items = xmalloc ((store.nitems + 1) * sizeof *items);
+	size_t n = 0;
+	for (size_t i = 0; i < store.nitems; i++)
+		if (store.items[i].goal[0])
+			items[n++] = &store.items[i];
+	qsort (items, n, sizeof *items, goal_order);
+	push_line (tv, sb, "", &(TodoLine) { .kind = TL_TEXT });
+	render_section_header (tv, sb, "Goals · G assign/rename · TAB expand · c subtask", "", false, tv->width);
+	for (size_t first = 0, end; first < n; first = end) {
+		const char *name = items[first]->goal;
+		size_t done = 0, visible = 0;
+		/* Negative IDs keep goal headings separate from actionable issue IDs. */
+		long id = -items[first]->id;
+		for (end = first; end < n && !strcmp (name, items[end]->goal); end++) {
+			const TodoItem *it = items[end];
+			if (-it->id > id)
+				id = -it->id;
+			done += it->status == TODO_DONE;
+			if (item_matches_view (tv, it, true))
+				items[first + visible++] = it;
+		}
+		if (!visible)
+			continue;
+		bool open = is_expanded (tv, id);
+		char *label = xasprintf (" %s [%zu/%zu] %s", open ? "v" : ">", done, end - first, name);
+		if (id == prev_id)
+			*target = tv->rows.n;
+		push_line (tv, sb, label, &(TodoLine) { .kind = TL_GOAL, .todo_id = id, .link_end = strlen (label) });
+		free (label);
+		if (open)
+			for (size_t j = first; j < first + visible; j++) {
+				size_t row = tv->rows.n;
+				render_issue_entry (tv, sb, items[j], tv->width, true, false, true, prev_id, target);
+				for (; row < tv->rows.n; row++)
+					tv->lines[row].in_goal = true;
+			}
+	}
+	free (items);
 }
 
 static size_t
@@ -1592,7 +1677,7 @@ render_sections (Todo *tv, StrBuf *sb, const char *today, long prev_id)
 			else
 				continue;
 		}
-		if (!item_matches_view (tv, it))
+		if (!item_matches_view (tv, it, false))
 			continue;
 		if (group->n == group->cap) {
 			group->cap = group->cap ? 2 * group->cap : 16;
@@ -1631,6 +1716,8 @@ render_sections (Todo *tv, StrBuf *sb, const char *today, long prev_id)
 			push_line (tv, sb, empty, &text);
 			free (empty);
 		}
+		if (agenda_today)
+			render_goals (tv, sb, prev_id, &target);
 		if (backlog.n) {
 			push_line (tv, sb, "", &text);
 			render_group (tv, sb, BACKLOG, "", today, backlog.items, backlog.n, prev_id, &target);
@@ -1650,6 +1737,7 @@ todo_render (Todo *tv, bool keep_id)
 
 	long prev_id = keep_id ? current_todo_id (tv) : 0;
 	size_t prev_line = keep_id ? offset_index_at (&tv->rows, buffer_pt (tv->bp)) : 0;
+	bool in_goal = prev_line < tv->rows.n && tv->lines[prev_line].in_goal;
 
 	Window *wp = window_showing (tv->bp);
 	tv->width = wp != NULL && wp->ewidth >= MIN_WIDTH ? wp->ewidth : 80;
@@ -1744,17 +1832,24 @@ todo_render (Todo *tv, bool keep_id)
 	sb_free (&sb);
 
 	size_t goto_idx = 0;
-	if (keep_id && prev_line < tv->rows.n && tv->lines[prev_line].todo_id == prev_id && prev_id > 0)
+	if (keep_id && prev_line < tv->rows.n && tv->lines[prev_line].todo_id == prev_id &&
+	    prev_id != 0 && tv->lines[prev_line].in_goal == in_goal)
 		goto_idx = prev_line;
 	else if (target_line > 0 && target_line < tv->rows.n)
 		goto_idx = target_line;
 	else {
 		for (size_t i = 0; i < tv->rows.n; i++)
-			if (tv->lines[i].kind == TL_ISSUE) {
+			if (tv->lines[i].kind == TL_ISSUE || tv->lines[i].kind == TL_GOAL) {
 				goto_idx = i;
 				break;
 			}
 	}
+	if (prev_id > 0 && tv->lines[goto_idx].in_goal != in_goal)
+		for (size_t i = 0; i < tv->rows.n; i++)
+			if (tv->lines[i].todo_id == prev_id && tv->lines[i].in_goal == in_goal) {
+				goto_idx = i;
+				break;
+			}
 	if (goto_idx < tv->rows.n)
 		buffer_goto_offset (bp, tv->rows.starts[goto_idx]);
 	thisflag |= FLAG_NEED_RESYNC;
@@ -1777,6 +1872,7 @@ todo_scan_line (const Mode *mode, Buffer *bp, size_t line_idx, size_t start_o,
 		syntax_paint_span (face_names, len, 0, len, FACE_TUI_MUTED);
 		listing_paint_links (ln->kind == TL_DAYNAV ? &tv->nav : &tv->filters, face_names, len);
 		break;
+	case TL_GOAL:
 	case TL_SECTION:
 		syntax_paint_span (face_names, len, 0, len, FACE_TUI_MUTED);
 		syntax_paint_span (face_names, len, ln->link_start, ln->link_end,
@@ -1864,6 +1960,13 @@ todo_link_at (Buffer *bp, size_t lo, size_t i, LinkSpan *span, char **target, en
 	}
 	if (ln->link_end <= ln->link_start || i < ln->link_start || i >= ln->link_end)
 		return false;
+	if (ln->kind == TL_GOAL) {
+		span->start = ln->link_start;
+		span->end = ln->link_end;
+		*target = xstrdup ("Toggle goal");
+		*kind = LINK_ACTION;
+		return true;
+	}
 
 	TodoItem *it = store_find (ln->todo_id);
 	if (it == NULL)
@@ -1909,7 +2012,13 @@ todo_follow_link (size_t o)
 
 	const ListingLink *link = todo_button_at (tv, ln, col);
 	if (link != NULL)
-		return link->command != NULL ? funcall (link->command) : todo_open_modal (NULL, cur_bp->dir, tv->day);
+		return link->command != NULL ? funcall (link->command) : todo_open_modal (NULL, cur_bp->dir, tv->day, "");
+	if (ln->kind == TL_GOAL) {
+		set_expanded (tv, ln->todo_id, !is_expanded (tv, ln->todo_id));
+		buffer_goto_offset (tv->bp, tv->rows.starts[idx]);
+		todo_render (tv, true);
+		return true;
+	}
 	if (ln->kind == TL_SECTION) {
 		if (tv->all_days && ln->section_date[0] != '\0' && strcmp (ln->section_date, "overdue") != 0) {
 			tv->all_days = false;
@@ -2194,7 +2303,7 @@ modal_validate (TodoModal *m, char norm_date[12])
 }
 
 static bool
-todo_open_modal (TodoItem *edit_item, const char *default_dir, const char *default_date)
+todo_open_modal (TodoItem *edit_item, const char *default_dir, const char *default_date, const char *goal)
 {
 	TodoModal m;
 	memset (&m, 0, sizeof m);
@@ -2362,11 +2471,11 @@ todo_open_modal (TodoItem *edit_item, const char *default_dir, const char *defau
 				saved_id = it->id;
 			}
 		} else {
-			TodoItem *it = store_create (m.title.s, m.body.s, m.status, norm_date, m.dir.s, m.ref.s);
+			TodoItem *it = store_create (m.title.s, m.body.s, m.status, norm_date, m.dir.s, m.ref.s, goal);
 			saved_id = it->id;
 			if (todo_view != NULL) {
-				set_expanded (todo_view, saved_id, true);
-				if (!todo_view->all_days && norm_date[0] != '\0')
+				set_expanded (todo_view, goal[0] ? current_todo_id (todo_view) : saved_id, true);
+				if (!goal[0] && !todo_view->all_days && norm_date[0] != '\0')
 					snprintf (todo_view->day, sizeof todo_view->day, "%s", norm_date);
 			}
 		}
@@ -2441,7 +2550,54 @@ F_todo_new (long uniarg, Args *args)
 	const char *dir = cur_bp != NULL ? cur_bp->dir : NULL;
 	const char *day = (cur_bp != NULL && cur_bp->todo != NULL && !cur_bp->todo->all_days)
 		? cur_bp->todo->day : NULL;
-	return todo_open_modal (NULL, dir, day);
+	long id = current_todo_id (cur_bp ? cur_bp->todo : NULL);
+	TodoItem *parent = id < 0 ? store_find (-id) : NULL;
+	char *goal = xstrdup (parent ? parent->goal : "");
+	bool ok = todo_open_modal (NULL, dir, day, goal);
+	free (goal);
+	return ok;
+}
+
+static bool
+F_todo_goal (long uniarg, Args *args)
+{
+	(void) uniarg;
+	(void) args;
+	Todo *tv = cur_bp->todo;
+	long id = current_todo_id (tv);
+	TodoItem *it = store_find (id < 0 ? -id : id);
+	if (!it) {
+		minibuf_error ("Select a TODO or a goal");
+		return false;
+	}
+	char *old = xstrdup (it->goal);
+	Completion *cp = completion_new (false);
+	for (size_t i = 0; i < store.nitems; i++)
+		if (store.items[i].goal[0])
+			sv_add_sorted (&cp->completions, store.items[i].goal);
+	char *name = id < 0 ? minibuf_read ("Rename goal: ", old)
+		: minibuf_read_completion ("Goal (C-j uses input, empty C-j detaches): ", "", cp, NULL);
+	completion_free (cp);
+	if (!name || !strcmp (old, name) || (id < 0 && !*name) || strpbrk (name, "\r\n")) {
+		free (old);
+		free (name);
+		return false;
+	}
+	if (store_changed_on_disk ())
+		store_load ();
+	for (size_t i = 0; i < store.nitems; i++) {
+		TodoItem *task = &store.items[i];
+		if (id < 0 ? !strcmp (task->goal, old) : task->id == id) {
+			free (task->goal);
+			task->goal = xstrdup (name);
+			task->updated = (long) time (NULL);
+		}
+	}
+	free (old);
+	free (name);
+	bool ok = store_save ();
+	todo_render (tv, true);
+	return ok;
 }
 
 static TodoItem *
@@ -2461,7 +2617,7 @@ F_todo_edit (long uniarg, Args *args)
 	(void) uniarg;
 	(void) args;
 	TodoItem *it = require_todo (cur_bp->todo);
-	return it != NULL && todo_open_modal (it, it->dir, it->date);
+	return it != NULL && todo_open_modal (it, it->dir, it->date, "");
 }
 
 static bool
@@ -2473,7 +2629,7 @@ F_todo_toggle_detail (long uniarg, Args *args)
 	if (tv == NULL)
 		return false;
 	long id = current_todo_id (tv);
-	if (id <= 0)
+	if (id == 0)
 		return false;
 	set_expanded (tv, id, !is_expanded (tv, id));
 	todo_render (tv, true);
@@ -2492,7 +2648,7 @@ F_todo_activate (long uniarg, Args *args)
 	const TodoLine *ln = &tv->lines[idx];
 	if (ln->kind == TL_DAYNAV || ln->kind == TL_FILTER)
 		return todo_follow_link (buffer_pt (cur_bp));
-	if (ln->kind == TL_SECTION)
+	if (ln->kind == TL_SECTION || ln->kind == TL_GOAL)
 		return todo_follow_link (tv->rows.starts[idx] + ln->link_start);
 	if (ln->kind == TL_ISSUE) {
 		set_expanded (tv, ln->todo_id, !is_expanded (tv, ln->todo_id));
@@ -2740,7 +2896,7 @@ F_todo_move (long dir)
 	long i = (long) idx + dir;
 	while (i >= 0 && (size_t) i < tv->rows.n) {
 		enum TodoLineKind k = tv->lines[i].kind;
-		if (k == TL_ISSUE || k == TL_DIR || k == TL_REF || k == TL_SESSION) {
+		if (k == TL_GOAL || k == TL_ISSUE || k == TL_DIR || k == TL_REF || k == TL_SESSION) {
 			buffer_goto_offset (cur_bp, tv->rows.starts[i]);
 			thisflag |= FLAG_NEED_RESYNC;
 			return true;
@@ -2882,7 +3038,7 @@ pull_overdue_to_today (Todo *tv, const char *only_date)
 			continue;
 		if (only_date != NULL && only_date[0] != '\0' && strcmp (it->date, only_date) != 0)
 			continue;
-		if (!item_matches_view (tv, it))
+		if (!item_matches_view (tv, it, false))
 			continue;
 		free (it->date);
 		it->date = xstrdup (today);
@@ -3067,6 +3223,7 @@ todo_mode_init (void)
 {
 	lisp_func_new ("todo", F_todo, true,
 		       "Open the *TODO* issue tracker buffer.");
+	lisp_func_new ("todo-goal", F_todo_goal, true, "Assign a TODO to a goal or rename the goal at point.");
 	lisp_func_new ("todo-new", F_todo_new, true,
 		       "Create a new TODO issue via the TUI dialog (supports C-x C-d voice input).");
 	lisp_func_new ("todo-edit", F_todo_edit, true, "Edit the TODO at point.");
@@ -3129,6 +3286,7 @@ todo_mode_init (void)
 	keymap_bind (todo_map, "o", "todo-activate");
 	keymap_bind (todo_map, "\\TAB", "todo-toggle-detail");
 	keymap_bind (todo_map, "c", "todo-new");
+	keymap_bind (todo_map, "G", "todo-goal");
 	keymap_bind (todo_map, "+", "todo-new");
 	keymap_bind (todo_map, "e", "todo-edit");
 	keymap_bind (todo_map, "x", "todo-cycle-status");

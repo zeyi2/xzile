@@ -17,4 +17,16 @@ make        # terminal editor
 make gui    # (buggy) SDL2 graphical frontend
 ```
 
+### TODO goals
+
+Open `C-x t`. On a task, press `G` to pick a goal or type a new name and
+press `C-j`. Empty `C-j` detaches the task. Goals appear between Today and
+Backlog. On a goal, `TAB` or `RET` toggles its subtasks, `c` adds a subtask
+and `G` renames the whole group. Identical names share a goal. Removing the
+last subtask removes the heading.
+
+Progress counts all subtasks, including postponed ones. Day views and Goals
+edit the same tasks. Use `xzile-todo goals --full` for the dated breakdown,
+`add` or `edit` with `--goal NAME` to assign, and `list --goal NAME` to filter.
+
 Licensed under the GNU GPL (forked from GNU Zile).

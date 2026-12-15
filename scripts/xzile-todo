@@ -113,6 +113,11 @@ def load_store_unlocked() -> dict[str, Any]:
             data.setdefault("next_id", max((int(it.get("id", 0)) for it in data["items"]), default=0) + 1)
             for it in data["items"]:
                 it["date"] = item_date(it)
+                for ref in it.get("refs") or []:
+                    if ref.get("kind") == "goal":
+                        it["goal"] = ref["value"]
+                        it["refs"].remove(ref)
+                        break
             return data
     except (OSError, json.JSONDecodeError, ValueError):
         pass
@@ -124,7 +129,15 @@ def save_store_unlocked(data: dict[str, Any]) -> None:
     tmp = STORE_FILE.with_suffix(".json.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+        # Typed references survive saves from editors predating Goals.
+        items = []
+        for it in data["items"]:
+            row = it.copy()
+            goal = row.pop("goal", "")
+            if goal:
+                row["refs"] = [*row.get("refs", []), {"kind": "goal", "value": goal, "label": ""}]
+            items.append(row)
+        json.dump({**data, "items": items}, f, indent=2, ensure_ascii=False)
         f.write("\n")
     os.replace(tmp, STORE_FILE)
 
@@ -150,13 +163,21 @@ def find_item(data: dict[str, Any], todo_id: int) -> dict[str, Any]:
     raise SystemExit(f"TODO #{todo_id} not found")
 
 
-def format_item_short(it: dict[str, Any], show_date: bool = True) -> str:
+def goal_name(raw: str) -> str:
+    if "\n" in raw or "\r" in raw:
+        raise argparse.ArgumentTypeError("Goal must fit on one line")
+    return raw.strip()
+
+
+def format_item_short(it: dict[str, Any], show_date: bool = True, show_goal: bool = True) -> str:
     st = it.get("status", "open")
     icon = {"open": "○", "in_progress": "◐", "blocked": "⊘", "postponed": "»", "done": "✓"}.get(st, "○")
     badge = {"open": "open", "in_progress": "wip", "blocked": "blocked", "postponed": "postponed", "done": "done"}.get(st, st)
     d = item_date(it)
     dpart = f" [{d}]" if (show_date and d) else (" [backlog]" if show_date else "")
     meta = []
+    if show_goal and it.get("goal"):
+        dpart += f" [{it['goal']}]"
     nrefs = len(it.get("refs") or [])
     if nrefs:
         meta.append(f"{nrefs} ref" + ("s" if nrefs != 1 else ""))
@@ -186,6 +207,8 @@ def format_item_detail(it: dict[str, Any]) -> str:
 def cmd_list(args: argparse.Namespace) -> int:
     data = load_store_unlocked()
     items = data["items"]
+    if args.goal is not None:
+        items = [it for it in items if it.get("goal", "") == args.goal]
     today = dt.date.today().isoformat()
 
     if args.date and args.date.strip().lower() != "all":
@@ -209,6 +232,7 @@ def cmd_list(args: argparse.Namespace) -> int:
         items = [
             it for it in items
             if q in str(it.get("title", "")).lower()
+            or q in it.get("goal", "").lower()
             or q in str(it.get("body", "")).lower()
             or q in str(it.get("dir", "")).lower()
         ]
@@ -236,6 +260,20 @@ def cmd_list(args: argparse.Namespace) -> int:
         print(f"── {hdr} ({len(groups[day])}) ──")
         for it in groups[day]:
             print("  " + format_item_short(it, show_date=False))
+    return 0
+
+
+def cmd_goals(args: argparse.Namespace) -> int:
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for it in load_store_unlocked()["items"]:
+        if it.get("goal"):
+            groups.setdefault(it["goal"], []).append(it)
+    for goal, tasks in sorted(groups.items()):
+        done = sum(t.get("status") == "done" for t in tasks)
+        print(f"[{done}/{len(tasks)}] {goal}")
+        if args.full:
+            for task in sorted(tasks, key=lambda t: (item_date(t) or "z", t["id"])):
+                print("  " + format_item_short(task, show_goal=False))
     return 0
 
 
@@ -283,6 +321,8 @@ def cmd_add(args: argparse.Namespace) -> int:
             "created": now,
             "updated": now,
         }
+        if args.goal:
+            item["goal"] = args.goal
         data["items"].insert(0, item)
         save_store_unlocked(data)
 
@@ -300,6 +340,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
         it = find_item(data, args.id)
         if args.title is not None:
             it["title"] = args.title
+        if args.goal is not None:
+            if args.goal:
+                it["goal"] = args.goal
+            else:
+                it.pop("goal", None)
         if args.body is not None:
             it["body"] = args.body
         if args.status is not None:
@@ -395,6 +440,11 @@ def main() -> int:
     p_list.add_argument("-q", "--query", help="Filter by substring")
     p_list.add_argument("--json", action="store_true", help="Output JSON")
     p_list.set_defaults(func=cmd_list)
+    p_list.add_argument("--goal", type=goal_name, help="Filter by goal name")
+
+    p_goals = sub.add_parser("goals", help="Show progress across days")
+    p_goals.add_argument("--full", action="store_true", help="Include dated subtasks")
+    p_goals.set_defaults(func=cmd_goals)
 
     p_show = sub.add_parser("show", help="Show full details of a TODO")
     p_show.add_argument("id", type=int)
@@ -413,6 +463,7 @@ def main() -> int:
     p_add.add_argument("--no-auto-link", action="store_true", help="Do not auto-link AMP_CURRENT_THREAD_ID")
     p_add.add_argument("--json", action="store_true")
     p_add.set_defaults(func=cmd_add)
+    p_add.add_argument("--goal", type=goal_name, help="Goal for this subtask")
 
     p_edit = sub.add_parser("edit", help="Edit fields of a TODO")
     p_edit.add_argument("id", type=int)
@@ -422,6 +473,7 @@ def main() -> int:
     p_edit.add_argument("--date")
     p_edit.add_argument("--dir")
     p_edit.set_defaults(func=cmd_edit)
+    p_edit.add_argument("--goal", type=goal_name, help="Assign to a goal (empty string detaches)")
 
     p_sched = sub.add_parser("schedule", aliases=["date"], help="Reschedule a TODO to a date or backlog")
     p_sched.add_argument("id", type=int)

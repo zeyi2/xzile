@@ -198,4 +198,27 @@ import json, sys
 assert json.load(sys.stdin)["status"] == "in_progress"
 ' || exit 1
 
+# Goals share their subtasks with day views. Edit tomorrow from the goal,
+# then create a sibling and change it on Today.
+home="$work/goals"
+mkdir -p "$home"
+HOME="$home" "$cli" add First --goal Release --date today >/dev/null || exit 1
+HOME="$home" "$cli" add Later --goal Release --date tomorrow >/dev/null || exit 1
+HOME="$home" "$cli" add Pending --date none >/dev/null || exit 1
+cat > "$work/goals.el" <<'EOF'
+(execute-kbd-macro "\C-xtn\tnnxxppcSibling\M-\r.x\C-x\C-c")
+EOF
+HOME="$home" "$XZILE" -q --load "$work/goals.el" </dev/null >/dev/null || exit 1
+HOME="$home" "$cli" list --goal Release --json | python3 -c '
+import json, sys
+tasks = json.load(sys.stdin)
+assert [(t["title"], t["status"], t["date"]) for t in tasks] == [
+    ("Sibling", "in_progress", sys.argv[1]), ("Later", "done", sys.argv[2]),
+    ("First", "open", sys.argv[1])]
+' "$today" "$tomorrow" || exit 1
+HOME="$home" "$cli" edit 3 --goal Release >/dev/null || exit 1
+[ "$(HOME="$home" "$cli" goals)" = "[1/4] Release" ] || exit 1
+HOME="$home" "$cli" edit 3 --goal "" >/dev/null || exit 1
+[ "$(HOME="$home" "$cli" goals)" = "[1/3] Release" ] || exit 1
+
 exit 0
