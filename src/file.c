@@ -562,6 +562,8 @@ find_file (const char *filename)
 
 		bp = preview_visit (filename);
 		if (bp == NULL)
+			bp = terminal_media_visit (filename);
+		if (bp == NULL)
 			bp = archive_visit (filename);
 		if (bp == NULL)
 			bp = visit_new (filename, estr_from_file (filename));

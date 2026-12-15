@@ -1388,6 +1388,7 @@ unsigned long shell_session (const Buffer *bp);
    having said why, if `argv' cannot be started. */
 Buffer *terminal_start (Buffer *bp, const char *name, const char *const *argv, const char *program,
 			const char *dir);
+Buffer *terminal_media_visit (const char *filename);
 Buffer *terminal_restore_shell (const char *name, const char *dir);
 bool shell_draw (Window *wp, size_t topline, size_t leftcol);
 bool shell_cursor (Window *wp, size_t *y, size_t *x);

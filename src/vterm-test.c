@@ -259,6 +259,16 @@ test_kitty_query (void)
 	kitty (t, "a=T,i=35,f=24,s=2,v=1", "AAAA");
 	CHECK (strstr (reply_text (), "i=35;ENODATA") != NULL, "short pixels reply: %s", reply_text () + 1);
 	CHECK (image_cells (t) == 0, "bad data showed a picture");
+
+	/* Placement IDs must be echoed in replies (required by viewers like tdf). */
+	clear_replies ();
+	char *png = png_b64 ();
+	kitty (t, "a=t,i=36,f=100", png);
+	free (png);
+	CHECK (strcmp (reply_text (), "\033_Gi=36;OK\033\\") == 0, "upload reply: %s", reply_text () + 1);
+	clear_replies ();
+	kitty (t, "a=p,i=36,p=9,C=1", NULL);
+	CHECK (strcmp (reply_text (), "\033_Gi=36,p=9;OK\033\\") == 0, "placement reply: %s", reply_text () + 1);
 	vterm_free (t);
 }
 

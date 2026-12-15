@@ -1,0 +1,181 @@
+#!/bin/sh
+# Media files (image, PDF, video) opened via Kitty-graphics terminal buffers in TUI
+#
+# Copyright (c) 2026 Zeyi2 <zeyi2@nekoarch.cc>
+#
+# This file is part of XZile.
+#
+# XZile is free software; you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 3, or (at your option)
+# any later version.
+
+set -u
+
+command -v python3 >/dev/null 2>&1 || exit 0
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/xzile-media.XXXXXX") || exit 1
+trap 'rm -rf "$work"' EXIT
+H=$work/home
+B=$work/bin
+D=$work/dir
+mkdir -p "$H" "$B" "$D"
+: > "$H/.xzile"
+
+fail () {
+	printf '%s\n' "$*"
+	exit 1
+}
+
+# Create a valid 2x2 PNG, minimal PDF, dummy MP4, and TypeScript .ts file.
+python3 - "$D" <<'PY'
+import os, struct, sys, zlib
+d = sys.argv[1]
+def chunk(kind, data):
+    body = kind + data
+    return struct.pack('>I', len(data)) + body + struct.pack('>I', zlib.crc32(body))
+rows = b''.join(b'\0' + b'\xff\0\0' * 2 for _ in range(2))
+png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 2, 2, 8, 2, 0, 0, 0))
+       + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))
+open(os.path.join(d, 'pic.png'), 'wb').write(png)
+open(os.path.join(d, 'doc.pdf'), 'wb').write(b'%PDF-1.4\n%%EOF\n')
+open(os.path.join(d, 'clip.mp4'), 'wb').write(b'\x00\x00\x00\x18ftypmp42')
+open(os.path.join(d, 'app.ts'), 'w').write('export const x = 1;\n')
+PY
+
+# Stub kitten, tdf, and mpv to log argv and exercise stay_char_on_exit / close_on_exit.
+cat > "$B/kitten" <<EOF
+#!/bin/sh
+printf 'kitten:%s\n' "\$*" >> '$work/calls.log'
+python3 - '$D/pic.png' <<'PY'
+import base64, sys
+png = open(sys.argv[1], 'rb').read()
+sys.stdout.write(chr(27) + '[1;1H' + chr(27) + '_Ga=T,f=100,c=10,r=2,C=1,q=2;' + base64.b64encode(png).decode() + chr(27) + chr(92))
+sys.stdout.flush()
+PY
+EOF
+
+cat > "$B/tdf" <<EOF
+#!/bin/sh
+printf 'tdf:%s\n' "\$*" >> '$work/calls.log'
+printf 'PDF_VIEWER_READY\n'
+stty -echo -icanon 2>/dev/null || true
+dd bs=1 count=1 >/dev/null 2>&1
+EOF
+
+cat > "$B/mpv" <<EOF
+#!/bin/sh
+printf 'mpv:%s\n' "\$*" >> '$work/calls.log'
+printf 'MPV_VIEWER_READY\n'
+stty -echo -icanon 2>/dev/null || true
+dd bs=1 count=1 >/dev/null 2>&1
+EOF
+
+chmod +x "$B/kitten" "$B/tdf" "$B/mpv"
+
+python3 - "$XZILE" "$H" "$B" "$D" "$work" <<'PY'
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+
+xzile, home, bindir, ddir, work = sys.argv[1:6]
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 640, 384))
+
+env = os.environ.copy()
+env['HOME'] = home
+env['PATH'] = bindir + ':' + env.get('PATH', '')
+env['TERM'] = 'xterm-kitty'
+env['KITTY_WINDOW_ID'] = '1'
+env.pop('INSIDE_XZILE', None)
+
+p = subprocess.Popen(
+    [xzile, '--no-init-file', ddir],
+    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+)
+os.close(slave)
+
+def drain(wait_for=None, timeout=2.5):
+    buf = b''
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        rem = min(0.08, max(0.01, end - time.monotonic()))
+        r, _, _ = select.select([master], [], [], rem)
+        if r:
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            if wait_for and wait_for in buf:
+                # Drain any trailing frame bytes briefly.
+                end = min(end, time.monotonic() + 0.12)
+        elif wait_for is None and buf:
+            break
+    return buf
+
+def send(data):
+    os.write(master, data)
+
+# Wait for initial Dired listing.
+out = drain(b'pic.png')
+assert b'pic.png' in out, f'dired did not load: {out!r}'
+
+# 1. Open pic.png via C-x C-f -> kitten icat stays in char mode and uploads/places image.
+send(b'\x18\x06' + (ddir + '/pic.png\r').encode())
+img_out = drain(b'\x1b_Ga=p')
+assert b'\x1b_Ga=t' in img_out and b'\x1b_Ga=p' in img_out, f'expected Kitty upload+place: {img_out!r}'
+assert b'Image' in img_out, f'expected Image mode label: {img_out!r}'
+assert b'Process kitten finished' not in img_out, f'should stay in char mode: {img_out!r}'
+
+# Press q to close image buffer -> deletes Kitty placement and returns to Dired.
+send(b'q')
+back1 = drain(b'\x1b_Ga=d')
+assert b'\x1b_Ga=d' in back1, f'expected Kitty delete on q: {back1!r}'
+
+# 2. Open doc.pdf -> launches tdf; q exits tdf and auto-closes buffer.
+send(b'\x18\x06' + (ddir + '/doc.pdf\r').encode())
+pdf_out = drain(b'PDF_VIEWER_READY')
+assert b'PDF_VIEWER_READY' in pdf_out, f'tdf did not launch: {pdf_out!r}'
+send(b'q')
+back2 = drain(b'Dired by name')
+assert b'Process tdf finished' not in back2, f'tdf buffer should close on clean exit: {back2!r}'
+
+# 3. Open clip.mp4 -> launches mpv with --vo=kitty --vo-kitty-use-shm=no; q auto-closes.
+send(b'\x18\x06' + (ddir + '/clip.mp4\r').encode())
+mpv_out = drain(b'MPV_VIEWER_READY')
+assert b'MPV_VIEWER_READY' in mpv_out, f'mpv did not launch: {mpv_out!r}'
+send(b'q')
+back3 = drain(b'Dired by name')
+assert b'Process mpv finished' not in back3, f'mpv buffer should close on clean exit: {back3!r}'
+
+# 4. Open app.ts -> must open as normal text buffer, not mpv.
+send(b'\x18\x06' + (ddir + '/app.ts\r').encode())
+ts_out = drain(b'export const x = 1;')
+assert b'export const x = 1;' in ts_out, f'.ts should open as text: {ts_out!r}'
+
+# Quit XZile cleanly.
+send(b'\x18\x03')
+p.wait(timeout=3)
+os.close(master)
+PY
+
+rc=$?
+[ "$rc" -eq 0 ] || fail "PTY media test failed (rc=$rc)"
+
+calls=$(cat "$work/calls.log" 2>/dev/null || true)
+case "$calls" in
+	*"kitten:icat --align=center --place="*" --transfer-mode=stream $D/pic.png"*) ;;
+	*) fail "unexpected kitten call: $calls" ;;
+esac
+case "$calls" in
+	*"tdf:$D/doc.pdf"*) ;;
+	*) fail "unexpected tdf call: $calls" ;;
+esac
+case "$calls" in
+	*"mpv:--vo=kitty --vo-kitty-use-shm=no $D/clip.mp4"*) ;;
+	*) fail "unexpected mpv call: $calls" ;;
+esac
+case "$calls" in
+	*"app.ts"*) fail "app.ts should not be opened by media viewer: $calls" ;;
+esac

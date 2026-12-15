@@ -35,10 +35,13 @@
    as "[image 1: 640x480 PNG]" otherwise and in line mode. */
 
 #include "xzile.h"
+#include "../modes/preview.h"
 
 #include <errno.h>
 #include <signal.h>
+#include <strings.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
 struct Shell {
 	Buffer *bp;
@@ -51,6 +54,8 @@ struct Shell {
 				   is not the terminal's machine; or NULL. */
 	unsigned long session;	/* See shell_session. */
 	bool line_mode;
+	bool close_on_exit;	/* Kill buffer on clean exit (e.g. tdf, mpv). */
+	bool stay_char_on_exit;	/* Keep graphics in char mode on clean exit (e.g. kitten icat). */
 	/* The cells selected with the mouse, from where the drag started
 	   to where it is, both included. Rows count from the first line
 	   ever shown (see vterm_scrolled), so that the selection moves up
@@ -60,7 +65,7 @@ struct Shell {
 	int sel_col[2];
 };
 
-static Binding *char_map, *line_map;
+static Binding *char_map, *line_map, *media_map;
 
 bool
 shell_char_mode (const Buffer *bp)
@@ -225,6 +230,19 @@ on_process_exit (Process *p, int status, void *owner)
 {
 	(void) p;
 	Shell *sh = owner;
+	bool clean = WIFEXITED (status) && WEXITSTATUS (status) == 0;
+	if (clean && sh->close_on_exit) {
+		buffer_kill (sh->bp);
+		thisflag |= FLAG_NEED_RESYNC;
+		return;
+	}
+	if (clean && sh->stay_char_on_exit) {
+		vterm_end_sync (sh->vt);
+		free (sh->bp->mode_label);
+		sh->bp->mode_label = xstrdup ("Image");
+		thisflag |= FLAG_NEED_RESYNC;
+		return;
+	}
 	char *msg;
 	if (WIFEXITED (status) && WEXITSTATUS (status) == 0)
 		msg = xasprintf ("\r\nProcess %s finished\r\n", sh->program);
@@ -1071,6 +1089,9 @@ init_maps (void)
 	keymap_bind (line_map, "\\C-x\\C-k", "term-char-mode");
 	keymap_bind (line_map, "q", "term-char-mode");
 	keymap_bind (line_map, "\\C-c\\C-c", "term-interrupt");
+
+	media_map = keymap_new ();
+	keymap_bind (media_map, "q", "term-media-quit");
 }
 
 /* Start `argv' in the terminal buffer `bp', whose program has exited,
@@ -1130,6 +1151,111 @@ start_terminal (Buffer *bp, const char *name, const char *const *argv, const cha
 	enter_char_mode (sh);
 	buffer_switch_to (bp, true);
 	return true;
+}
+
+static bool
+F_term_media_quit (long uniarg, Args *args)
+{
+	(void) uniarg;
+	(void) args;
+	if (!check_shell ())
+		return false;
+	buffer_kill (cur_bp);
+	thisflag |= FLAG_NEED_RESYNC;
+	return true;
+}
+
+static bool
+program_in_path (const char *prog)
+{
+	const char *path = getenv ("PATH");
+	if (path == NULL || prog == NULL || prog[0] == '\0')
+		return false;
+	for (const char *p = path;;) {
+		const char *colon = strchr (p, ':');
+		size_t len = colon != NULL ? (size_t) (colon - p) : strlen (p);
+		char *cand = len > 0 ? xasprintf ("%.*s/%s", (int) len, p, prog) : xstrdup (prog);
+		bool ok = access (cand, X_OK) == 0;
+		free (cand);
+		if (ok)
+			return true;
+		if (colon == NULL)
+			return false;
+		p = colon + 1;
+	}
+}
+
+static bool
+is_video_filename (const char *filename)
+{
+	const char *dot = strrchr (filename, '.');
+	if (dot == NULL)
+		return false;
+	static const char *const exts[] = {
+		".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v",
+		".flv", ".wmv", ".mpg", ".mpeg", ".ogv",
+	};
+	for (size_t i = 0; i < sizeof exts / sizeof exts[0]; i++)
+		if (strcasecmp (dot, exts[i]) == 0)
+			return true;
+	return false;
+}
+
+/* Open a local image, PDF, or video in an embedded Kitty-graphics terminal
+   buffer when the terminal (or xzile-gui) can render inline graphics. */
+Buffer *
+terminal_media_visit (const char *filename)
+{
+	if (!get_variable_bool ("preview-binary-files") || !file_is_regular (filename))
+		return NULL;
+	if (termimg_protocol () != TERM_GRAPHICS_KITTY && termimg_backend == NULL)
+		return NULL;
+
+	enum PreviewKind pk = preview_sniff_file (filename);
+	bool is_image = pk == PREVIEW_IMAGE;
+	bool is_pdf = pk == PREVIEW_PDF;
+	bool is_video = !is_image && !is_pdf && is_video_filename (filename);
+	if (!is_image && !is_pdf && !is_video)
+		return NULL;
+
+	const char *prog = is_image ? "kitten" : is_pdf ? "tdf" : "mpv";
+	if (!program_in_path (prog))
+		return NULL;
+
+	char *base = path_basename (filename);
+	char *dir = path_dirname (filename);
+	char *place = NULL;
+	Buffer *bp = NULL;
+
+	if (is_image) {
+		int rows = (int) MAX (cur_wp->eheight, 1), cols = (int) MAX (cur_wp->ewidth, 1);
+		place = xasprintf ("--place=%dx%d@0x0", cols, rows);
+		const char *argv[] = {
+			"kitten", "icat", "--align=center", place, "--transfer-mode=stream", filename, NULL
+		};
+		bp = terminal_start (NULL, base, argv, prog, dir);
+		if (bp != NULL && bp->shell != NULL) {
+			bp->shell->stay_char_on_exit = true;
+			bp->keymap = media_map;
+			free (bp->mode_label);
+			bp->mode_label = xstrdup ("Image");
+		}
+	} else if (is_pdf) {
+		const char *argv[] = { "tdf", filename, NULL };
+		bp = terminal_start (NULL, base, argv, prog, dir);
+		if (bp != NULL && bp->shell != NULL)
+			bp->shell->close_on_exit = true;
+	} else {
+		const char *argv[] = { "mpv", "--vo=kitty", "--vo-kitty-use-shm=no", filename, NULL };
+		bp = terminal_start (NULL, base, argv, prog, dir);
+		if (bp != NULL && bp->shell != NULL)
+			bp->shell->close_on_exit = true;
+	}
+
+	free (place);
+	free (dir);
+	free (base);
+	return bp;
 }
 
 Buffer *
@@ -1374,6 +1500,8 @@ terminal_init (void)
 		       "Show the terminal and send keys to its program.");
 	lisp_func_new ("term-interrupt", F_term_interrupt, true,
 		       "Interrupt the terminal's program.");
+	lisp_func_new ("term-media-quit", F_term_media_quit, true,
+		       "Close the current media viewer terminal buffer.");
 	lisp_func_new ("shell-show-image", F_shell_show_image, true,
 		       "Show the image FILE in the current terminal buffer, in the lines\n"
 		       "above the cursor, scaled down to fit the window if it is larger.\n"

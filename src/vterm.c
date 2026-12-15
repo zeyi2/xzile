@@ -1635,6 +1635,8 @@ kitty_reply (VTerm *t, const KittyCmd *k, uint32_t id, const char *msg)
 		sb_addf (&sb, "i=%lu", (unsigned long) id);
 	if (k->I != 0)
 		sb_addf (&sb, "%sI=%lu", id != 0 ? "," : "", k->I);
+	if (k->p != 0)
+		sb_addf (&sb, ",p=%lu", k->p);
 	sb_addf (&sb, ";%s\033\\", msg);
 	reply (t, sb.s);
 	sb_free (&sb);
