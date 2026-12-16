@@ -156,6 +156,9 @@ struct Magit {
 	Repo repo;
 	char *args;		/* The log, diff or revision arguments. */
 	bool amend, reword, all;	/* For commit messages. */
+	unsigned long preview_id;
+	Marker *preview_diff;
+	WinPlace preview_previous;	/* No marker if the preview created a split. */
 	Status st;
 	FileList files;		/* Diff and revision buffers. */
 	StrVec header;		/* Revision header lines. */
@@ -287,6 +290,8 @@ magit_free (Buffer *bp)
 	sv_clear (&m->log);
 	map_free (m->toggled, NULL);
 	clear_lines (m);
+	marker_free (m->preview_diff);
+	marker_free (m->preview_previous.pt);
 	free (m->lines);
 	free (m->repo.root);
 	free (m->args);
@@ -2689,9 +2694,47 @@ start_commit (const Repo *repo, bool amend, bool reword)
 	Buffer *diff_bp = cur_bp;
 	buffer_switch_to (bp, true);
 	buffer_goto_offset (bp, 0);
+	bool split = head_wp->next == NULL;
 	Window *other = popup_window ();
+	if (other == NULL || other->bp == diff_bp)
+		return true;
+	Magit *m = bp->magit;
+	m->preview_id = other->id;
+	m->preview_diff = xzalloc (sizeof (Marker));
+	marker_move (m->preview_diff, diff_bp, 0);
+	if (!split) {
+		m->preview_previous.pt = xzalloc (sizeof (Marker));
+		marker_move (m->preview_previous.pt, other->bp, window_o (other));
+		m->preview_previous.topdelta = other->topdelta;
+	}
 	window_show_buffer (other, diff_bp, 0);
 	return true;
+}
+
+static void
+finish_commit (const Repo *repo)
+{
+	Buffer *bp = cur_bp;
+	Magit *m = bp->magit;
+	/* The user may have closed or repurposed the preview while editing. */
+	for (Window *wp = head_wp; wp != NULL; wp = wp->next) {
+		if (wp->id != m->preview_id || !m->preview_diff || wp->bp != m->preview_diff->bp)
+			continue;
+		Marker *prev = m->preview_previous.pt;
+		if (prev == NULL)
+			wm_delete (wp);
+		else if (prev->bp != NULL) {
+			window_show_buffer (wp, prev->bp, prev->o);
+			window_set_top (wp, m->preview_previous.topdelta);
+		}
+		break;
+	}
+	for (Buffer *b = head_bp; b != NULL; b = b->next)
+		if (b->magit != NULL && b->magit->kind == MAGIT_STATUS && repo_eq (&b->magit->repo, repo)) {
+			buffer_switch_to (b, true);
+			break;
+		}
+	buffer_kill (bp);
 }
 
 static bool
@@ -2729,16 +2772,8 @@ F_git_commit_commit (long uniarg, Args *args)
 	bool ok = git_run_input (&repo, argv, msg.s, msg.len, &out);
 	sb_free (&msg);
 	if (ok) {
-		Buffer *bp = cur_bp;
 		size_t n = strcspn (out.s, "\n");
-		/* Return to the status buffer. */
-		Buffer *status = NULL;
-		for (Buffer *b = head_bp; b != NULL; b = b->next)
-			if (b->magit != NULL && b->magit->kind == MAGIT_STATUS && repo_eq (&b->magit->repo, &repo))
-				status = b;
-		if (status != NULL)
-			buffer_switch_to (status, true);
-		buffer_kill (bp);
+		finish_commit (&repo);
 		refresh_status_of (&repo);
 		minibuf_write ("%.*s", (int) n, out.s);
 	}
@@ -2755,15 +2790,7 @@ F_git_commit_abort (long uniarg, Args *args)
 	Magit *m = cur_bp->magit;
 	if (m == NULL || m->kind != MAGIT_COMMIT_MESSAGE)
 		return false;
-	Buffer *bp = cur_bp;
-	Repo repo = repo_copy (&m->repo);
-	for (Buffer *b = head_bp; b != NULL; b = b->next)
-		if (b->magit != NULL && b->magit->kind == MAGIT_STATUS && repo_eq (&b->magit->repo, &repo)) {
-			buffer_switch_to (b, true);
-			break;
-		}
-	buffer_kill (bp);
-	repo_clear (&repo);
+	finish_commit (&m->repo);
 	minibuf_write ("Commit aborted");
 	return true;
 }

@@ -4,7 +4,10 @@
 ; C-s modified RET TAB: expand a.txt; n s: stage its hunk
 ; c c first change C-c C-c: commit
 (execute-kbd-macro "\C-smodified\r\tnscc\C-a\C-kfirst change\C-c\C-c")
+; The temporary split is gone: other-window still shows the status header.
+(execute-kbd-macro "\C-xo\M-<\C-@\M-f\M-w")
 (switch-to-buffer "magit-stage-commit.input")
+(execute-kbd-macro "\C-y\r")
 (shell-command "cd magit-tmp1 && git log --format=%s && git status --short && git show --stat --format= HEAD | tail -1; cd .. && rm -rf magit-tmp1" t)
 (save-buffer)
 (save-buffers-kill-emacs)
