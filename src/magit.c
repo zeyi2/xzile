@@ -45,6 +45,7 @@
    directory here and on another machine are different repositories. */
 
 #include "xzile.h"
+#include "tui.h"
 
 #include <ctype.h>
 #include <pthread.h>
@@ -1073,6 +1074,17 @@ render_hunks (Render *r, enum Section sec, int fi, const FileDiff *f)
 	}
 }
 
+/* The colour of what happened to a file: added, removed, or changed. */
+static const char *
+label_face (const char *label)
+{
+	if (strstr (label, "new") != NULL || strstr (label, "added") != NULL)
+		return FACE_SUCCESS;
+	if (strstr (label, "deleted") != NULL)
+		return FACE_ERROR;
+	return FACE_WARNING;
+}
+
 static void
 render_files (Render *r, enum Section sec, const FileList *fl)
 {
@@ -1086,6 +1098,8 @@ render_files (Render *r, enum Section sec, const FileList *fl)
 				       f->label, f->orig_path, f->path);
 		else
 			li = add_line (r, L_FILE, sec, FACE_MAGIT_DIFF_FILE_HEADING, "%-11s%s", f->label, f->path);
+		if (sec != SEC_UNTRACKED)
+			add_span (li, 0, strlen (f->label), label_face (f->label));
 		li->file = (int) i;
 		if (sec != SEC_UNTRACKED && f->has_diff && file_expanded (r->m, sec, f->path)) {
 			if (f->binary && f->nhunks == 0)
@@ -1127,26 +1141,31 @@ render_status (Render *r)
 		size_t hl = strcspn (st->head, " ");
 		if (st->branch != NULL) {
 			li = add_line (r, L_TEXT, SEC_HEADER, NULL, "Head:     %s %s", st->branch, st->head);
+			add_span (li, 0, 5, FACE_TUI_MUTED);
 			add_span (li, 10, strlen (st->branch), FACE_MAGIT_BRANCH_LOCAL);
 			add_span (li, 11 + strlen (st->branch), hl, FACE_MAGIT_HASH);
 		} else {
 			li = add_line (r, L_TEXT, SEC_HEADER, NULL, "Head:     %s", st->head);
+			add_span (li, 0, 5, FACE_TUI_MUTED);
 			add_span (li, 10, hl, FACE_MAGIT_HASH);
 		}
 		li->ref = xstrndup (st->head, hl);
 	} else {
 		li = add_line (r, L_TEXT, SEC_HEADER, NULL, "Head:     %s nothing committed yet",
 			       st->branch != NULL ? st->branch : "HEAD");
+		add_span (li, 0, 5, FACE_TUI_MUTED);
 		add_span (li, 10, st->branch != NULL ? strlen (st->branch) : 4, FACE_MAGIT_BRANCH_LOCAL);
 	}
 	if (st->upstream != NULL) {
 		const char *uh = st->upstream_head != NULL ? st->upstream_head : "";
 		li = add_line (r, L_TEXT, SEC_HEADER, NULL, "Merge:    %s %s", st->upstream, uh);
+		add_span (li, 0, 6, FACE_TUI_MUTED);
 		add_span (li, 10, strlen (st->upstream), FACE_MAGIT_BRANCH_REMOTE);
 		add_span (li, 11 + strlen (st->upstream), strcspn (uh, " "), FACE_MAGIT_HASH);
 	}
 	if (st->merging != NULL) {
 		li = add_line (r, L_TEXT, SEC_HEADER, NULL, "Merging:  %s", st->merging);
+		add_span (li, 0, 8, FACE_TUI_MUTED);
 		add_span (li, 10, strcspn (st->merging, " "), FACE_MAGIT_HASH);
 	}
 	add_line (r, L_TEXT, SEC_HEADER, NULL, "%s", "");
@@ -2416,45 +2435,212 @@ F_magit_discard (long uniarg, Args *args)
 
 typedef struct {
 	char key;
-	const char *desc;
+	const char *desc;	/* With key 0, a heading for the actions after it. */
 } Action;
 
-/* Show a popup of actions in the minibuffer and read the choice. */
+typedef struct {
+	const char *title;
+	const Action *actions;
+	size_t n;
+	int64_t opened_at;
+	TuiRect bounds;
+	Keystroke picked;
+} Popup;
+
+static bool
+popup_event (const TuiEvent *ev, void *data)
+{
+	Popup *p = data;
+	if (ev->kind == TUI_PRESS && ev->b)
+		p->picked = (Keystroke) ev->a;
+	return true;
+}
+
+static int
+action_width (const Action *a)
+{
+	char k[2] = { a->key, 0 };
+	return tui_keycap_width (k) + 1 + tui_width (a->desc, strlen (a->desc));
+}
+
+/* The groups: runs of actions, each after its heading (if any). */
+typedef struct {
+	const char *heading;
+	size_t from, n;
+	int cols, w[8];
+} PopupGroup;
+
+static size_t
+popup_groups (const Popup *p, PopupGroup *g, size_t max)
+{
+	size_t ng = 0;
+	for (size_t i = 0; i < p->n; i++) {
+		if (p->actions[i].key == 0 || ng == 0) {
+			if (ng == max)
+				break;
+			g[ng++] = (PopupGroup) { p->actions[i].key == 0 ? p->actions[i].desc : NULL,
+						 p->actions[i].key == 0 ? i + 1 : i, 0, 0, { 0 } };
+			if (p->actions[i].key == 0)
+				continue;
+		}
+		g[ng - 1].n++;
+	}
+	return ng;
+}
+
+/* Lay `g' out in `rows' rows; returns its width. */
+static int
+popup_group_layout (const Popup *p, PopupGroup *g, int rows)
+{
+	g->cols = MIN ((int) ((g->n + (size_t) rows - 1) / (size_t) rows), 8);
+	int total = g->heading != NULL ? tui_width (g->heading, strlen (g->heading)) : 0, sum = -3;
+	for (int c = 0; c < g->cols; c++) {
+		g->w[c] = 0;
+		for (size_t i = (size_t) c * (size_t) rows; i < g->n && i < (size_t) (c + 1) * (size_t) rows; i++)
+			g->w[c] = MAX (g->w[c], action_width (&p->actions[g->from + i]));
+		sum += g->w[c] + 3;
+	}
+	return MAX (total, sum);
+}
+
+static void
+draw_popup (void *data)
+{
+	Popup *p = data;
+	int w = (int) term_width (), h = (int) term_height ();
+	p->bounds = (TuiRect) { 0, 0, 0, 0 };
+	PopupGroup g[8];
+	size_t ng = popup_groups (p, g, 8);
+	if (w < 24 || h < 8 || ng == 0)
+		return;
+	size_t cy, cx;
+	term_get_cursor (&cy, &cx);
+	bool u = tui_unicode ();
+	int panel = tui_face_bg (FACE_TUI_PANEL);
+	int text = tui_face_fg (FACE_TUI_PANEL);
+	int muted = tui_face_fg (FACE_TUI_MUTED);
+	int acc = tui_legible (tui_face_fg (FACE_TUI_KEY), panel, 3);
+
+	/* The fewest rows, but enough to read as columns, that fit. */
+	size_t most = 0;
+	for (size_t k = 0; k < ng; k++)
+		most = MAX (most, g[k].n);
+	int inner = w - 4, rows = (int) MIN (most, (size_t) 4), max_rows = MAX (1, h / 2 - 4);
+	for (;; rows++) {
+		int total = -4;
+		for (size_t k = 0; k < ng; k++)
+			total += popup_group_layout (p, &g[k], rows) + 4;
+		if (total <= inner || rows >= max_rows || (size_t) rows >= most)
+			break;
+	}
+	bool headings = false;
+	for (size_t k = 0; k < ng; k++)
+		headings |= g[k].heading != NULL;
+
+	bool lip = u && term_get_capabilities ()->has_colors;
+	int height = 1 + (headings ? 1 : 0) + rows + 1 + (lip ? 1 : 0);
+	int y = h - 1 - height;
+	if (y < 0)
+		return;
+	p->bounds = (TuiRect) { 0, y, w, height };
+	TuiRegionSpec background = { TUI_KEY (0x6d, 0), popup_event, p, 0, 0, 0, TUI_CURSOR_DEFAULT, true };
+	tui_region (p->bounds, &background);
+	TuiRect body = p->bounds;
+	if (lip) {
+		for (int x = 0; x < w; x++)
+			tui_put_ink (y, x, 1, "\xe2\x96\x81", panel, TUI_NO_COLOR, 0);
+		body.y++;
+		body.h--;
+	}
+	tui_clear (body, FACE_TUI_PANEL);
+
+	int hy = body.y, x = 2;
+	TuiIcon icon = tui_icon_named ("git");
+	if (*icon.glyph) {
+		x += tui_put_ink (hy, x, w - x, icon.glyph, icon.color, TUI_NO_COLOR, 0);
+		x += tui_put_ink (hy, x, w - x, " ", text, TUI_NO_COLOR, 0);
+	}
+	x += tui_put_ink (hy, x, w - x - 2, p->title, text, TUI_NO_COLOR, TUI_BOLD);
+	int cw = tui_keycap_width ("C-g") + 7;
+	if (w - 2 - cw > x + 2) {
+		int cx2 = w - 2 - cw;
+		cx2 += tui_put_keycap (hy, cx2, cw, "C-g", false);
+		tui_put_ink (hy, cx2, w - cx2, " cancel", muted, TUI_NO_COLOR, 0);
+	}
+
+	int gx = 2, top = hy + 1;
+	for (size_t k = 0; k < ng && gx < w - 2; k++) {
+		int gw = popup_group_layout (p, &g[k], rows);
+		if (g[k].heading != NULL)
+			tui_put_ink (top, gx, w - 2 - gx, g[k].heading, acc, TUI_NO_COLOR, TUI_BOLD);
+		int ix = gx;
+		for (int c = 0; c < g[k].cols; c++) {
+			for (int r = 0; r < rows; r++) {
+				size_t i = (size_t) c * (size_t) rows + (size_t) r;
+				if (i >= g[k].n)
+					break;
+				const Action *a = &p->actions[g[k].from + i];
+				int iy = top + (headings ? 1 : 0) + r;
+				char keys[2] = { a->key, 0 };
+				TuiKey key = TUI_KEY (0x6d, 1 + (unsigned char) a->key);
+				bool hot = tui_hovered (key);
+				int n = tui_put_keycap (iy, ix, w - 2 - ix, keys, hot);
+				n += tui_put_ink (iy, ix + n, w - 2 - ix - n, " ", text, TUI_NO_COLOR, 0);
+				n += tui_put_ink (iy, ix + n, w - 2 - ix - n, a->desc, text, TUI_NO_COLOR, hot ? TUI_UNDERLINE : 0);
+				TuiRegionSpec spec = { key, popup_event, p, 0, (unsigned char) a->key, 1, TUI_CURSOR_POINTER, true };
+				tui_region ((TuiRect) { ix, iy, n, 1 }, &spec);
+			}
+			ix += g[k].w[c] + 3;
+		}
+		gx += gw + 4;
+	}
+
+	double open = tui_ease_out (motion_progress (p->opened_at, 160));
+	if (open < 1) {
+		int under = tui_face_bg (FACE_DEFAULT);
+		tui_tint (p->bounds, under, under, 1 - open);
+	}
+	term_move (cy, cx);
+}
+
+/* Show a popup of actions over the bottom of the screen, and read the
+   choice: a key, or a click on one. */
 static char
 transient (const char *title, const Action *actions, size_t n)
 {
-	/* Lay the actions out in as many columns as fit. */
-	size_t width = 0;
-	for (size_t i = 0; i < n; i++)
-		width = MAX (width, strlen (actions[i].desc) + 4);
-	size_t columns = MAX ((term_width () - 1) / width, 1);
-	StrBuf sb;
-	sb_init (&sb);
-	sb_add (&sb, title);
-	for (size_t i = 0; i < n; i++) {
-		if (i % columns == 0)
-			sb_add (&sb, "\n");
-		char *item = xasprintf (" %c %s", actions[i].key, actions[i].desc);
-		sb_addf (&sb, "%-*s", (int) width, item);
-		free (item);
-	}
-	minibuf_write ("%s", sb.s);
-	sb_free (&sb);
-	Keystroke key = getkey (GETKEY_DEFAULT);
+	Popup p = { title, actions, n, motion_now (), { 0, 0, 0, 0 }, KBD_NOKEY };
 	minibuf_clear ();
+	tui_overlay_push (draw_popup, &p);
+	Keystroke key;
+	for (;;) {
+		key = getkey (GETKEY_DEFAULT);
+		size_t y, x;
+		if (KBD_IS_MOUSE (key) && p.bounds.h > 0 && term_mouse_position (&y, &x) &&
+		    (tui_captured () || (y >= (size_t) p.bounds.y && y < (size_t) (p.bounds.y + p.bounds.h)))) {
+			p.picked = KBD_NOKEY;
+			tui_dispatch_mouse (key);
+			if (p.picked != KBD_NOKEY) {
+				key = p.picked;
+				break;
+			}
+			continue;
+		}
+		break;
+	}
+	tui_overlay_pop (draw_popup, &p);
+	tui_forget (&p);
 	if (key == KBD_CANCEL) {
 		funcall ("keyboard-quit");
 		return 0;
 	}
 	for (size_t i = 0; i < n; i++)
-		if (key == (Keystroke) (unsigned char) actions[i].key)
+		if (actions[i].key != 0 && key == (Keystroke) (unsigned char) actions[i].key)
 			return actions[i].key;
 	char *desc = chordtodesc (key);
 	minibuf_error ("%s is undefined in this popup", desc);
 	free (desc);
 	return 0;
 }
-
 #define ACTIONS(a) a, sizeof a / sizeof a[0]
 
 static char *
@@ -3337,11 +3523,15 @@ F_magit_dispatch (long uniarg, Args *args)
 {
 	(void) args;
 	static const Action actions[] = {
+		{ 0, "Transient" },
 		{ 'b', "Branch" }, { 'c', "Commit" }, { 'd', "Diff" }, { 'f', "Fetch" },
 		{ 'F', "Pull" }, { 'l', "Log" }, { 'm', "Merge" }, { 'P', "Push" },
 		{ 'r', "Rebase" }, { 't', "Tag" }, { 'X', "Reset" }, { 'z', "Stash" },
-		{ 's', "Stage" }, { 'u', "Unstage" }, { 'k', "Discard" }, { 'g', "Refresh" },
-		{ '$', "Process buffer" }, { '!', "Git command" }, { '4', "Show all diffs" }, { 'q', "Quit" },
+		{ 0, "Applying" },
+		{ 's', "Stage" }, { 'u', "Unstage" }, { 'k', "Discard" },
+		{ 0, "Essential" },
+		{ 'g', "Refresh" }, { '$', "Process buffer" }, { '!', "Git command" }, { '4', "Show all diffs" },
+		{ 'q', "Quit" },
 	};
 	static const struct {
 		char key;
@@ -3354,7 +3544,7 @@ F_magit_dispatch (long uniarg, Args *args)
 		{ '$', "magit-process-buffer" }, { '!', "magit-git-command" }, { '4', "magit-show-level-4" },
 		{ 'q', "quit-window" },
 	};
-	char key = transient ("Magit (TAB toggle, RET visit, n/p move)", ACTIONS (actions));
+	char key = transient ("Magit   TAB toggle, RET visit, n/p move", ACTIONS (actions));
 	for (size_t i = 0; i < sizeof funcs / sizeof funcs[0]; i++)
 		if (funcs[i].key == key)
 			return funcall_n (funcs[i].func, uniarg);

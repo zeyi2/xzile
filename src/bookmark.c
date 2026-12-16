@@ -750,14 +750,31 @@ bmenu_scan_line (const Mode *mode, Buffer *bp, size_t line_idx, size_t start_o,
 	for (size_t i = 0; i < len; i++)
 		face_names[i] = NULL;
 	if (line_idx < LIST_HEADER_LINES) {
-		const char *face = line_idx == 0 ? FACE_FONT_LOCK_TYPE :
-			line_idx == 1 ? FACE_FONT_LOCK_COMMENT : FACE_FONT_LOCK_KEYWORD;
+		if (line_idx == 1) {
+			/* "KEY: what  KEY: what ...": keys stand out, words recede. */
+			bool in_key = true;
+			for (size_t i = 0; i < len; i++) {
+				char c = buffer_get_char (bp, start_o + i);
+				if (c == ':' && in_key)
+					in_key = false;
+				else if (c == ' ' && i + 1 < len && buffer_get_char (bp, start_o + i + 1) == ' ')
+					in_key = true;
+				face_names[i] = in_key && c != ' ' ? FACE_TUI_KEY : FACE_TUI_MUTED;
+			}
+			return SYNTAX_STATE_NORMAL;
+		}
+		const char *face = line_idx == 0 ? FACE_TUI_TITLE : FACE_TUI_MUTED;
 		for (size_t i = 0; i < len; i++)
 			face_names[i] = face;
 		return SYNTAX_STATE_NORMAL;
 	}
 	size_t r = line_idx - LIST_HEADER_LINES;
-	if (r >= nrows || len <= NAME_COL)
+	if (r >= nrows) {
+		for (size_t i = 0; i < len; i++)
+			face_names[i] = FACE_TUI_MUTED;
+		return SYNTAX_STATE_NORMAL;
+	}
+	if (len <= NAME_COL)
 		return SYNTAX_STATE_NORMAL;
 	bool flagged = buffer_get_char (bp, start_o) == 'D';
 	if (flagged)
@@ -766,7 +783,7 @@ bmenu_scan_line (const Mode *mode, Buffer *bp, size_t line_idx, size_t start_o,
 	for (size_t i = NAME_COL; i < name_end; i++)
 		face_names[i] = flagged ? FACE_ERROR : FACE_FONT_LOCK_FUNCTION_NAME;
 	for (size_t i = rows[r].loc_col; i < len; i++)
-		face_names[i] = FACE_FONT_LOCK_STRING;
+		face_names[i] = FACE_TUI_MUTED;
 	return SYNTAX_STATE_NORMAL;
 }
 
@@ -876,7 +893,7 @@ read_bookmark (const char *prompt)
 		sv_push (&places, place);
 		free (place);
 	}
-	char *name = picker_read_name (prompt, &names, &places, bookmark_history, true, -1);
+	char *name = picker_read_name_with (prompt, &names, &places, bookmark_history, true, -1, "bookmark", false);
 	sv_clear (&names);
 	sv_clear (&places);
 	if (name != NULL)

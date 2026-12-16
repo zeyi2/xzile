@@ -23,6 +23,7 @@
    same column, so the name of an entry is the rest of its line. */
 
 #include "xzile.h"
+#include "tui.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -909,6 +910,37 @@ dired_remote (Remote *r, const char *dir_in)
 	return ok;
 }
 
+/* The icon shown before the name on the line at `lo' (with a Nerd
+   Font), and the byte of the line it goes before; returns the columns
+   it takes, its space after included, or 0 if none. It is drawn, not
+   in the text, so that the listing reads as ever. */
+int
+dired_line_icon (Buffer *bp, size_t lo, size_t *at, TuiIcon *icon)
+{
+	if (bp->dired == NULL || !tui_nerd ())
+		return 0;
+	size_t nc = bp->dired->name_col, len = buffer_line_len (bp, lo);
+	if (len <= nc || buffer_get_char (bp, lo + 1) != ' ')
+		return 0;
+	char type = buffer_get_char (bp, lo + 2);
+	if (strchr ("-dlcbps", type) == NULL || type == '\0')
+		return 0;
+	char name[256];
+	size_t n = 0;
+	for (size_t i = nc; i < len && n + 1 < sizeof name; i++) {
+		if (type == 'l' && i + 3 < len && buffer_get_char (bp, lo + i) == ' ' &&
+		    buffer_get_char (bp, lo + i + 1) == '-' && buffer_get_char (bp, lo + i + 2) == '>')
+			break;
+		name[n++] = buffer_get_char (bp, lo + i);
+	}
+	name[n] = '\0';
+	*icon = tui_icon_for_name (name, type == 'd');
+	if (icon->glyph[0] == '\0')
+		return 0;
+	*at = nc;
+	return tui_width (icon->glyph, strlen (icon->glyph)) + 1;
+}
+
 /* The directory a Dired buffer lists, or NULL. */
 const char *
 dired_directory (const Buffer *bp)
@@ -932,8 +964,14 @@ dired_scan_line (const Mode *mode, Buffer *bp, size_t line_idx, size_t start_o,
 		return SYNTAX_STATE_NORMAL;
 	}
 	size_t nc = bp->dired->name_col;
-	if (line_idx < HEADER_LINES || len <= nc)
+	if (line_idx < HEADER_LINES || len <= nc) {
+		for (size_t i = 2; i < len; i++)
+			face_names[i] = FACE_TUI_MUTED;
 		return SYNTAX_STATE_NORMAL;
+	}
+	/* What is said of a file is quieter than its name. */
+	for (size_t i = 2; i < nc; i++)
+		face_names[i] = FACE_TUI_MUTED;
 
 	char mark = buffer_get_char (bp, start_o);
 	char type = buffer_get_char (bp, start_o + 2);

@@ -1106,7 +1106,6 @@ compilation_scan_line (const Mode *mode, Buffer *bp, size_t line_idx, size_t sta
 		       size_t len, int start_state, const char **face_names)
 {
 	(void) mode;
-	(void) line_idx;
 	(void) start_state;
 	for (size_t i = 0; i < len; i++)
 		face_names[i] = NULL;
@@ -1128,8 +1127,16 @@ compilation_scan_line (const Mode *mode, Buffer *bp, size_t line_idx, size_t sta
 		const char *at = strstr (s, " at ");
 		size_t to = at != NULL ? (size_t) (at - s) : n;
 		const char *face = str_has_prefix (s, "Compilation finished") ? FACE_SUCCESS : FACE_ERROR;
-		for (size_t i = 12; i < to && i < len; i++)
-			face_names[i] = face;
+		for (size_t i = 0; i < len; i++)
+			face_names[i] = i >= 12 && i < to ? face : FACE_TUI_MUTED;
+	} else if (line_idx < 2 || (str_has_prefix (s, "make") && strstr (s, ": Entering directory") != NULL) ||
+		   (str_has_prefix (s, "make") && strstr (s, ": Leaving directory") != NULL)) {
+		/* The header and make's travels are the frame, not the news. */
+		for (size_t i = 0; i < len; i++)
+			face_names[i] = FACE_TUI_MUTED;
+	} else if (line_idx == 3) {
+		for (size_t i = 0; i < len; i++)
+			face_names[i] = FACE_TUI_TITLE;
 	}
 	free (s);
 	return SYNTAX_STATE_NORMAL;

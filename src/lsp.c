@@ -1045,6 +1045,17 @@ popup_scroll (double offset, void *data, long a, long b)
 	cs.top = MAX (0, MIN ((int) offset, (int) cs.nshown - POPUP_ROWS));
 }
 
+/* The kind of a candidate, as a letter on a chip of its colour. */
+static void
+paint_kind (TuiRect r, void *data)
+{
+	const char *const *kind = data;
+	int fg = tui_face_fg (kind[1]);
+	int under = tui_cell_bg (r.y, r.x);
+	int bg = tui_mix (under, fg, 0.26);
+	tui_put_ink (r.y, r.x, r.w, kind[0], tui_legible (fg, bg, 3), bg, TUI_BOLD);
+}
+
 static void
 draw_popup (void *data)
 {
@@ -1088,11 +1099,15 @@ draw_popup (void *data)
 	/* The labels under the word typed. */
 	size_t pt = buffer_pt (cs.bp);
 	int typed_w = 0;
+	char typed[256] = "";
 	if (pt >= cs.start && pt - cs.start < 256 && buffer_start_of_line (cs.bp, pt) <= cs.start) {
 		Estr *es = buffer_get_region (cs.bp, region_new (cs.start, pt));
 		typed_w = tui_width (es->text, es->len);
+		memcpy (typed, es->text, es->len);
+		typed[es->len] = '\0';
 		estr_free (es);
 	}
+	size_t typed_len = strlen (typed);
 	int px = (int) cx - typed_w - 2;
 	px = MAX (0, MIN (px, width - pw));
 
@@ -1102,8 +1117,16 @@ draw_popup (void *data)
 		const LspItem *it = &cs.items[cs.shown[i]];
 		int k = it->kind > 0 && it->kind < (int) (sizeof kinds / sizeof kinds[0]) ? it->kind : 0;
 		bool sel = i == cs.sel;
-		TuiNode *row = tui_row (tui_text (kinds[k].icon, kinds[k].face), tui_text (" ", NULL),
-					tui_sized (label_w, 1, tui_text (it->label, NULL)), NULL);
+		/* What was typed, picked out in the accent. */
+		size_t lead = typed_len > 0 && strncasecmp (it->label, typed, typed_len) == 0 ? typed_len : 0;
+		char *head = xasprintf ("%.*s", (int) lead, it->label);
+		TuiSpan label[] = {
+			{ head, FACE_TUI_KEY, TUI_BOLD },
+			{ it->label + lead, NULL, sel ? TUI_BOLD : 0 },
+		};
+		TuiNode *row = tui_row (tui_custom (1, 1, paint_kind, (void *) &kinds[k]), tui_text (" ", NULL),
+					tui_sized (label_w, 1, tui_spans (label, 2)), NULL);
+		free (head);
 		if (detail_w > 0)
 			tui_add (row, tui_expanded (1, tui_text_fill (tui_text (it->detail != NULL ? it->detail : "",
 										FACE_TUI_MUTED), 2)));
