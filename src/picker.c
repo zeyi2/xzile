@@ -82,6 +82,11 @@ struct Picker {
 	char *dir;		/* The directory listed, as typed (e.g. "~/src/"). */
 	char *list_error;	/* Why that directory could not be listed. */
 	char *notice;		/* From the spec, until a key is typed. */
+
+	/* What moves. */
+	int64_t opened_at;
+	TuiAnim sel_anim;
+	int sel_shown;		/* The row the selection was drawn on, or -1. */
 };
 
 /*--------------------------------------------------------------------------
@@ -657,18 +662,30 @@ paint_input (TuiRect r, void *data)
 	int x = r.x, end = r.x + r.w;
 	if (compact ()) {
 		char *count = xasprintf ("%zu/%zu ", p->nmatches, p->nitems);
-		x += tui_put (r.y, x, end - x, count, FACE_TUI_MUTED, 0);
-		x += tui_put (r.y, x, end - x, p->spec.prompt, FACE_MINIBUFFER_PROMPT, 0);
+		if ((int) strlen (count) + 20 < r.w)
+			x += tui_put (r.y, x, end - x, count, FACE_TUI_MUTED, 0);
+		x += tui_put (r.y, x, MAX (0, end - x - 8), p->spec.prompt, FACE_MINIBUFFER_PROMPT, 0);
 		free (count);
 	} else {
-		x += tui_put (r.y, x, end - x, " ", NULL, 0);
-		x += tui_put (r.y, x, end - x, tui_unicode () ? "❯ " : "> ", FACE_TUI_KEY, 0);
+		x += tui_put (r.y, x, end - x - 1, " ", NULL, 0);
+		int acc = tui_face_fg (FACE_TUI_KEY);
+		int glyph = tui_mix (acc, tui_face_bg (FACE_TUI_PANEL), 0.45 * motion_breath (2400, 0));
+		x += tui_put_ink (r.y, x, end - x - 1, tui_unicode () ? "❯ " : "> ", glyph, TUI_NO_COLOR, TUI_BOLD);
 	}
 
 	/* What goes on the right, if it leaves room for the input. */
 	const char *message = p->list_error != NULL ? p->list_error : p->notice;
 	bool show_new = !p->spec.require_match && p->selected < 0 && p->input.len > 0 && !p->spec.file_mode;
 	const char *right = message != NULL ? message : show_new ? "RET uses the input" : NULL;
+	char position[80];
+	if (right == NULL && p->nmatches > 1) {
+		const char *move = tui_unicode () ? "↑↓ move" : "Up/Down move";
+		if (p->selected >= 0)
+			snprintf (position, sizeof position, "%s   %d / %zu", move, p->selected + 1, p->nmatches);
+		else
+			snprintf (position, sizeof position, "%s", move);
+		right = position;
+	}
 	int rw = right != NULL ? tui_width (right, strlen (right)) + 2 : 0;
 	int avail = end - x - 1;
 	if (rw > 0 && avail - rw < (int) MAX (display_width (p->input.s, p->input.len), (size_t) 12) + 1)
@@ -683,7 +700,9 @@ paint_input (TuiRect r, void *data)
 	size_t cursor_w = display_width (p->input.s, p->pos), start = 0;
 	while (cursor_w - display_width (p->input.s, start) >= (size_t) avail && start < p->pos)
 		start = utf8_next_char (p->input.s, p->input.len, start);
-	if (p->mark_active && p->mark != p->pos) {
+	if (!p->input.len && avail > 16)
+		tui_put (r.y, x + 1, avail - 1, "Type to filter", FACE_TUI_MUTED, 0);
+	else if (p->mark_active && p->mark != p->pos) {
 		size_t r0 = MIN (p->mark, p->pos), r1 = MAX (p->mark, p->pos);
 		size_t s0 = MAX (start, r0), s1 = MAX (start, r1);
 		int px = x, rem = avail;
@@ -707,6 +726,21 @@ paint_input (TuiRect r, void *data)
 		tui_put (r.y, x, avail, p->input.s + start, NULL, 0);
 	p->cursor_y = r.y;
 	p->cursor_x = x + (int) display_width (p->input.s + start, p->pos - start);
+}
+
+/* A rule under the input, brightest in the middle and fading out
+   towards the edges. */
+static void
+paint_rule (TuiRect r, void *data)
+{
+	(void) data;
+	const char *dash = tui_unicode () ? "\xe2\x94\x80" : "-";
+	int line = tui_face_fg (FACE_TUI_BORDER), bg = tui_cell_bg (r.y, r.x);
+	int n = r.w - 2;
+	for (int i = 0; i < n; i++) {
+		double d = n > 1 ? (2.0 * i / (n - 1) - 1) : 0;
+		tui_put_ink (r.y, r.x + 1 + i, 1, dash, tui_mix (line, bg, 0.15 + 0.75 * d * d), TUI_NO_COLOR, 0);
+	}
 }
 
 /* A candidate was clicked: select it, or choose it if it was selected
@@ -764,6 +798,70 @@ item_spans (const PickerItem *it, const Query *q, bool sel, TuiSpan *spans, char
 	return n;
 }
 
+/* Where each row shown was painted, for the selection to glide to. */
+static int row_ys[2 * MAX_ROWS + 2];
+
+static void
+paint_lead (TuiRect r, void *data)
+{
+	*(int *) data = r.y;
+}
+
+typedef struct {
+	TuiIcon icon;
+} IconCell;
+
+static void
+paint_icon (TuiRect r, void *data)
+{
+	IconCell *c = data;
+	if (c->icon.glyph != NULL && *c->icon.glyph)
+		tui_put_ink (r.y, r.x, r.w, c->icon.glyph, c->icon.color, TUI_NO_COLOR, 0);
+}
+
+static void
+paint_keycap (TuiRect r, void *data)
+{
+	const char *keys = data;
+	if (*keys)
+		tui_put_keycap (r.y, r.x, r.w, keys, false);
+}
+
+/* The key column of a command's annotation, and the rest. */
+static void
+split_keys (const char *ann, char **keys, const char **rest)
+{
+	size_t n = strcspn (ann, " ");
+	*keys = xstrndup (ann, n);
+	/* Keys such as "C-x C-f" have a space: the column is 12 wide. */
+	size_t col = MIN (strlen (ann), (size_t) 12);
+	if (n < col) {
+		free (*keys);
+		size_t k = col;
+		while (k > 0 && ann[k - 1] == ' ')
+			k--;
+		*keys = xstrndup (ann, k);
+	}
+	const char *s = ann + MAX (n, col);
+	while (*s == ' ')
+		s++;
+	*rest = s;
+}
+
+static TuiIcon
+item_icon (Picker *p, const PickerItem *it)
+{
+	if (p->spec.item_icon != NULL)
+		return p->spec.item_icon (it, p->spec.data);
+	if (p->spec.file_mode) {
+		size_t len = strlen (it->text);
+		return tui_icon_for_name (it->text, len > 0 && it->text[len - 1] == '/');
+	}
+	return (TuiIcon) { "", TUI_NO_COLOR };
+}
+
+#define OPEN_MS 220
+
 static void
 draw (void *data)
 {
@@ -775,6 +873,7 @@ draw (void *data)
 		return;
 	size_t first_row = height - ph;
 	bool small = compact ();
+	bool u = tui_unicode ();
 
 	/* Which rows show, keeping the selection in view when it moves. */
 	Row *rows = xmalloc ((p->nmatches * 2 + 1) * sizeof (Row));
@@ -797,21 +896,38 @@ draw (void *data)
 	}
 	p->top = total > nrows ? MIN (p->top, total - nrows) : 0;
 
-	/* Names line up, in up to 3/5 of the width. */
+	/* Reserve space for annotations only when the visible rows use it. */
 	size_t text_w = 0;
+	int keys_w = 0;
+	bool annotated = false, iconic = false;
 	for (size_t r = p->top; r < total && r < p->top + nrows; r++)
 		if (!rows[r].header) {
-			const char *t = p->items[p->matches[rows[r].match]].text;
-			text_w = MAX (text_w, display_width (t, strlen (t)));
+			const PickerItem *it = &p->items[p->matches[rows[r].match]];
+			annotated |= it->annotation && *it->annotation;
+			text_w = MAX (text_w, display_width (it->text, strlen (it->text)));
+			TuiIcon ic = item_icon (p, it);
+			iconic |= ic.glyph != NULL && *ic.glyph;
+			if (p->spec.key_column && it->annotation != NULL) {
+				char *keys;
+				const char *rest;
+				split_keys (it->annotation, &keys, &rest);
+				if (*keys)
+					keys_w = MAX (keys_w, tui_keycap_width (keys));
+				free (keys);
+			}
 		}
-	text_w = MIN (text_w + 2, width * 3 / 5);
+	text_w = MIN (text_w + 2, annotated ? width * 3 / 5 : width);
 
 	Query q;
 	parse_query (query_text (p), &q);
 	TuiNode *list = tui_column (NULL);
-	char *bufs[64 * MAX_ROWS];
+	char *bufs[64 * MAX_ROWS + 2 * MAX_ROWS];
 	size_t nbufs = 0;
-	for (size_t r = p->top; r < total && r < p->top + nrows; r++) {
+	IconCell icons[2 * MAX_ROWS];
+	int sel_index = -1;
+	size_t shown = 0;
+	memset (row_ys, -1, sizeof row_ys);
+	for (size_t r = p->top; r < total && r < p->top + nrows; r++, shown++) {
 		if (rows[r].header) {
 			TuiNode *h = tui_text (p->spec.groups[rows[r].group], FACE_PICKER_GROUP);
 			tui_add (list, tui_padding (0, 0, 0, small ? 1 : 3, h));
@@ -820,23 +936,34 @@ draw (void *data)
 		size_t idx = p->matches[rows[r].match];
 		const PickerItem *it = &p->items[idx];
 		bool sel = (int) rows[r].match == p->selected;
+		if (sel)
+			sel_index = (int) shown;
 		TuiKey key = TUI_KEY (PICKER_KIND, rows[r].match + 1);
 		TuiSpan spans[64];
 		size_t n = item_spans (it, &q, sel, spans, bufs + nbufs, 64);
 		nbufs += n;
-		TuiNode *mark = tui_text (sel ? (tui_unicode () ? "▌ " : "> ") : "  ", FACE_TUI_KEY);
-		TuiNode *row = tui_row (tui_text (small ? "" : " ", NULL), mark,
-					tui_sized ((int) text_w, 1, tui_spans (spans, n)),
-					tui_expanded (1, tui_text (it->annotation != NULL ? it->annotation : "",
-								   FACE_PICKER_ANNOTATION)),
-					NULL);
-		const char *bg = sel ? FACE_PICKER_SELECTION : tui_hovered (key) ? FACE_TUI_HOVER : NULL;
+		TuiNode *row = tui_row (tui_custom (small ? 1 : 3, 1, paint_lead, &row_ys[shown]), NULL);
+		if (iconic) {
+			icons[shown].icon = item_icon (p, it);
+			tui_add (row, tui_custom (2, 1, paint_icon, &icons[shown]));
+		}
+		tui_add (row, tui_sized ((int) text_w, 1, tui_spans (spans, n)));
+		const char *ann = it->annotation != NULL ? it->annotation : "";
+		if (p->spec.key_column && keys_w > 0) {
+			char *keys;
+			split_keys (ann, &keys, &ann);
+			bufs[nbufs++] = keys;
+			tui_add (row, tui_custom (keys_w + 2, 1, paint_keycap, keys));
+		}
+		tui_add (row, tui_expanded (1, tui_text (ann, FACE_PICKER_ANNOTATION)));
+		const char *bg = !sel && tui_hovered (key) ? FACE_TUI_HOVER : NULL;
 		TuiRegionSpec spec = { key, item_event, p, 0, (long) rows[r].match, 0, TUI_CURSOR_POINTER, true };
 		tui_add (list, tui_clickable (&spec, bg != NULL ? tui_fill (bg, row) : row));
 	}
 	if (total == 0) {
 		bool loading = p->thread_started && !async_finished (p);
-		const char *what = loading ? " Loading..." : p->nitems == 0 ? " Nothing to choose from" : " No matches";
+		const char *what = loading ? " Loading..." : p->nitems == 0 ? " Nothing to choose from" :
+			*query_text (p) ? " No matches.  C-l clears the filter." : " No matches";
 		TuiNode *empty = loading ? tui_row (tui_text (small ? "" : "  ", NULL), tui_spinner (FACE_TUI_KEY),
 						      tui_text (what, FACE_TUI_MUTED), NULL)
 			: tui_padding (0, 0, 0, small ? 1 : 3, tui_text (what + 1, FACE_TUI_MUTED));
@@ -850,18 +977,21 @@ draw (void *data)
 	TuiNode *body = tui_row (tui_expanded (1, tui_clickable (&wheel_spec, list)),
 				 tui_scrollbar (&s, TUI_KEY (PICKER_KIND + 1, 0), scroll_to, p, 0, 0), NULL);
 	TuiNode *content = tui_column (tui_sized (-1, 1, tui_custom (-1, 1, paint_input, p)),
-				       small ? NULL : tui_sized (-1, 1, NULL), NULL);
+				       small ? NULL : tui_custom (-1, 1, paint_rule, NULL), NULL);
 	tui_add (content, tui_expanded (1, body));
 
 	/* The keys there are, in the bottom border. */
 	TuiHint hints[8];
 	size_t nh = 0;
-	hints[nh++] = (TuiHint) { "RET", p->spec.file_mode ? "open" : "choose", KBD_RET };
-	if (p->spec.file_mode || !p->spec.require_match)
+	if (p->nmatches || !p->spec.require_match)
+		hints[nh++] = (TuiHint) { "RET", p->spec.file_mode ? "open" : "choose", KBD_RET };
+	if (*query_text (p))
+		hints[nh++] = (TuiHint) { "C-l", "clear", KBD_CTRL | 'l' };
+	if (p->nmatches && (p->spec.file_mode || !p->spec.require_match))
 		hints[nh++] = (TuiHint) { "TAB", "complete", KBD_TAB };
-	if (p->spec.other_window)
+	if (p->spec.other_window && p->selected >= 0)
 		hints[nh++] = (TuiHint) { "C-o", "other window", KBD_CTRL | 'o' };
-	if (p->spec.kill != NULL)
+	if (p->spec.kill != NULL && p->selected >= 0)
 		hints[nh++] = (TuiHint) { "C-k", "remove", KBD_CTRL | 'k' };
 	if (p->spec.locations)
 		hints[nh++] = (TuiHint) { "M-l", "location", KBD_META | 'l' };
@@ -871,16 +1001,60 @@ draw (void *data)
 		hints[nh++] = (TuiHint) { "C-j", "use input", KBD_CTRL | 'j' };
 	hints[nh++] = (TuiHint) { "C-g", "cancel", KBD_CANCEL };
 
-	/* The prompt, as a title. */
+	/* The prompt, as a title, after its icon. */
 	char *title = xstrdup (p->spec.prompt);
 	size_t tl = strlen (title);
 	while (tl > 0 && (title[tl - 1] == ' ' || title[tl - 1] == ':'))
 		title[--tl] = '\0';
-	char *badge = xasprintf ("%s%zu / %zu", p->thread_started && !async_finished (p) ? "… " : "",
-				 p->nmatches, p->nitems);
+	const char *what = p->spec.icon != NULL ? p->spec.icon : p->spec.file_mode ? "folder" : NULL;
+	TuiIcon ti = what != NULL ? tui_icon_named (what) : (TuiIcon) { "", TUI_NO_COLOR };
+	if (*ti.glyph) {
+		char *t = xasprintf ("%s %s", ti.glyph, title);
+		free (title);
+		title = t;
+	}
+	char *badge = p->thread_started && !async_finished (p) ? xasprintf ("Loading  %zu", p->nmatches)
+		: p->nmatches == p->nitems ? xasprintf ("%zu %s", p->nitems, p->nitems == 1 ? "item" : "items")
+		: xasprintf ("%zu of %zu", p->nmatches, p->nitems);
+
+	/* It rises into place as it opens, and fades in. */
+	double rise = tui_ease_out (motion_progress (p->opened_at, OPEN_MS));
+	int lift = (int) ((1 - rise) * (double) MIN (ph, (size_t) 6) + 0.5);
+	TuiRect area = { 0, (int) first_row + lift, (int) width, (int) ph };
 	TuiPanel panel = { small ? TUI_BORDER_NONE : TUI_BORDER_ROUNDED, FACE_TUI_PANEL, NULL, title, badge,
 			   hints, nh, 0, 0 };
-	tui_render (tui_panel (&panel, content), (TuiRect) { 0, (int) first_row, (int) width, (int) ph });
+	if (lift > 0)
+		tui_clear ((TuiRect) { 0, (int) first_row, (int) width, lift }, FACE_TUI_PANEL);
+	tui_render (tui_panel (&panel, content), area);
+
+	/* The selection glides from row to row. */
+	int panel_bg = tui_face_bg (FACE_TUI_PANEL);
+	int sel_bg = tui_face_bg (FACE_PICKER_SELECTION);
+	int acc = tui_face_fg (FACE_TUI_KEY);
+	if (sel_index >= 0 && row_ys[sel_index] >= 0) {
+		int target = row_ys[sel_index];
+		if (p->sel_shown < 0)
+			tui_anim_set (&p->sel_anim, target);
+		p->sel_shown = target;
+		double y = tui_anim_to (&p->sel_anim, target, 28);
+		int y0 = (int) y;
+		double frac = y - y0;
+		int x0 = small ? 0 : 1, w = (int) width - x0 - (small ? 1 : 2);
+		for (int k = 0; k < 2; k++) {
+			double weight = k == 0 ? 1 - frac : frac;
+			if (weight < 0.05)
+				continue;
+			TuiRect band = { x0, y0 + k, w, 1 };
+			tui_tint (band, TUI_NO_COLOR, sel_bg, weight);
+			tui_put_ink (y0 + k, x0, 1, u ? "\xe2\x96\x8c" : ">", tui_mix (panel_bg, acc, weight), TUI_NO_COLOR,
+				     TUI_BOLD);
+		}
+	} else
+		p->sel_shown = -1;
+
+	if (rise < 1)
+		tui_tint (area, panel_bg, TUI_NO_COLOR, (1 - rise) * 0.8);
+
 	free (title);
 	free (badge);
 	for (size_t i = 0; i < nbufs; i++)
@@ -888,9 +1062,9 @@ draw (void *data)
 	free (rows);
 
 	term_set_cursor_visible (true);
-	term_move ((size_t) p->cursor_y, (size_t) MIN ((size_t) MAX (p->cursor_x, 0), width - 1));
+	term_move ((size_t) MIN (p->cursor_y + lift, (int) height - 1),
+		   (size_t) MIN ((size_t) MAX (p->cursor_x, 0), width - 1));
 }
-
 static void
 redraw_all (Picker *p)
 {
@@ -968,6 +1142,8 @@ picker_run (Picker *p, PickerChoice *choice)
 
 	minibuf_set_reserved_height (panel_height ());
 	term_minibuf_enter ();
+	p->opened_at = motion_now ();
+	p->sel_shown = -1;
 	tui_overlay_push (draw, p);
 	p->clicked = -1;
 
@@ -1014,6 +1190,15 @@ picker_run (Picker *p, PickerChoice *choice)
 		switch (key) {
 		case KBD_CANCEL:
 			goto done;
+		case KBD_CTRL | 'l': {
+			/* In a file picker the directory is context, not part of the filter. */
+			size_t start = (size_t) (query_text (p) - p->input.s);
+			sb_splice (&p->input, &p->pos, start, p->input.len, "", 0);
+			p->mark_active = false;
+			utf8.n = 0;
+			dirty = true;
+			break;
+		}
 		case KBD_META | 'l':
 			if (p->spec.locations) {
 				choice->kind = PICK_LOCATION;

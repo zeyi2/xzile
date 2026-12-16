@@ -24,6 +24,7 @@
    ~/.xzile-recentf unless the init file is not loaded. */
 
 #include "xzile.h"
+#include "tui.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -123,6 +124,15 @@ char *
 picker_read_name (const char *prompt, StrVec *names, StrVec *annotations,
 		  History *hp, bool require_match, int default_item)
 {
+	return picker_read_name_with (prompt, names, annotations, hp, require_match, default_item, NULL, false);
+}
+
+/* Likewise, with the named icon `icon' in the title, and annotations
+   that start with keys if `key_column'. */
+char *
+picker_read_name_with (const char *prompt, StrVec *names, StrVec *annotations, History *hp,
+		       bool require_match, int default_item, const char *icon, bool key_column)
+{
 	PickerSpec spec;
 	memset (&spec, 0, sizeof spec);
 	spec.prompt = prompt;
@@ -130,6 +140,8 @@ picker_read_name (const char *prompt, StrVec *names, StrVec *annotations,
 	spec.preselect = true;
 	spec.default_item = default_item;
 	spec.history = hp;
+	spec.icon = icon;
+	spec.key_column = key_column;
 	Picker *p = picker_new (&spec);
 	for (size_t i = 0; i < names->n; i++)
 		picker_add (p, names->v[i], annotations != NULL && i < annotations->n ? annotations->v[i] : NULL, 0, NULL);
@@ -293,6 +305,7 @@ choose_location (Remote *cur, Remote **out)
 		PickerSpec spec;
 		memset (&spec, 0, sizeof spec);
 		spec.prompt = "Location: ";
+		spec.icon = "remote";
 		spec.groups = location_groups;
 		spec.preselect = true;
 		spec.fuzzy_groups = 1u << L_RECENT | 1u << L_SAVED | 1u << L_CONFIG;
@@ -578,6 +591,15 @@ show_in_window (Buffer *bp)
 	recenter (cur_wp);
 }
 
+static TuiIcon
+switch_icon (const PickerItem *it, void *data)
+{
+	(void) data;
+	if (it->group == G_BUFFERS && it->data != NULL)
+		return tui_icon_for_buffer (it->data);
+	return tui_icon_for_name (it->text, false);
+}
+
 static void
 switch_preview (PickerItem *it, void *data)
 {
@@ -710,6 +732,8 @@ pick_buffer_to_switch (void)
 	spec.other_window = true;
 	spec.default_item = 0;
 	spec.preview = switch_preview;
+	spec.icon = "buffer";
+	spec.item_icon = switch_icon;
 	spec.kill = switch_kill;
 	/* Project files are found locally, so not for remote buffers. */
 	spec.async = cur_bp->remote == NULL ? project_files : NULL;
