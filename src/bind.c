@@ -215,6 +215,297 @@ binding_completion (const char *a)
 	return key;
 }
 
+/* Key hints: when no key follows a prefix such as C-x for a moment, a
+   panel shows the keys that may, and what they do. */
+
+#define HINT_NAME_COLS 30
+
+typedef struct {
+	Keystroke key;
+	char *keys;
+	const char *name;	/* The command, or NULL for a prefix. */
+	size_t more;		/* For a prefix: the keys after it. */
+} KeyHint;
+
+typedef struct {
+	const char *prefix;
+	KeyHint *v;
+	size_t n;
+	int64_t opened_at;
+	TuiRect bounds;
+	Keystroke picked;
+} HintPanel;
+
+static void
+hints_add (HintPanel *p, size_t *cap, const Binding *node)
+{
+	if (node == NULL || !node->has_map)
+		return;
+	for (size_t i = 0; i < node->n; i++) {
+		Keystroke key = node->map[i].key;
+		const Binding *b = node->map[i].binding;
+		if (KBD_IS_MOUSE (key) || (b->func == NULL && b->n == 0))
+			continue;
+		bool seen = false;
+		for (size_t j = 0; j < p->n && !seen; j++)
+			seen = p->v[j].key == key;
+		if (seen)
+			continue;
+		if (p->n == *cap) {
+			*cap = *cap ? *cap * 2 : 32;
+			p->v = xrealloc (p->v, *cap * sizeof (KeyHint));
+		}
+		p->v[p->n++] = (KeyHint) { key, chordtodesc (key), b->func != NULL ? b->func->name : NULL, b->n };
+	}
+}
+
+/* Draw `name' in at most `w' columns, cut short with an ellipsis. */
+static int
+put_fitted (int y, int x, int w, const char *name, int fg, unsigned flags)
+{
+	size_t len = strlen (name);
+	if (w <= 0)
+		return 0;
+	if (tui_width (name, len) <= w)
+		return tui_put_ink (y, x, w, name, fg, TUI_NO_COLOR, flags);
+	size_t cut = 0;
+	for (size_t i = 1; i < len; i++)
+		if ((name[i] & 0xc0) != 0x80) {
+			if (tui_width (name, i) > w - 1)
+				break;
+			cut = i;
+		}
+	char *s = xasprintf ("%.*s%s", (int) cut, name, tui_unicode () ? "\xe2\x80\xa6" : "~");
+	int n = tui_put_ink (y, x, w, s, fg, TUI_NO_COLOR, flags);
+	free (s);
+	return n;
+}
+
+/* Plain keys first, then those with modifiers; each by name. */
+static int
+hint_cmp (const void *a, const void *b)
+{
+	const KeyHint *x = a, *y = b;
+	bool mx = (x->key & (KBD_CTRL | KBD_META)) != 0, my = (y->key & (KBD_CTRL | KBD_META)) != 0;
+	if (mx != my)
+		return mx ? 1 : -1;
+	size_t lx = strlen (x->keys), ly = strlen (y->keys);
+	if (lx != ly)
+		return lx < ly ? -1 : 1;
+	return strcmp (x->keys, y->keys);
+}
+
+static bool
+hint_event (const TuiEvent *ev, void *data)
+{
+	HintPanel *p = data;
+	if (ev->kind == TUI_PRESS && ev->b)
+		p->picked = (Keystroke) ev->a;
+	return true;
+}
+
+static int
+hint_width (const KeyHint *h, int cap)
+{
+	char more[32];
+	const char *name = h->name;
+	if (name == NULL) {
+		snprintf (more, sizeof more, "+%zu more", h->more);
+		name = more;
+	}
+	return tui_keycap_width (h->keys) + 1 + MIN (tui_width (name, strlen (name)), cap);
+}
+
+static void
+draw_hints (void *data)
+{
+	HintPanel *p = data;
+	int w = (int) term_width (), h = (int) term_height ();
+	p->bounds = (TuiRect) { 0, 0, 0, 0 };
+	if (w < 30 || h < 10 || p->n == 0)
+		return;
+	size_t cy, cx;
+	term_get_cursor (&cy, &cx);
+	bool u = tui_unicode ();
+	bool colors = term_get_capabilities ()->has_colors;
+	int panel = tui_face_bg (FACE_TUI_PANEL);
+	int text = tui_face_fg (FACE_TUI_PANEL);
+	int muted = tui_face_fg (FACE_TUI_MUTED);
+	int acc = tui_legible (tui_face_fg (FACE_TUI_KEY), panel, 3);
+
+	/* The fewest rows for every key to fit, with each column as wide as
+	   its widest; names are cut shorter, down to a point, if need be. */
+	int gap = 3, inner = w - 4;
+	int max_rows = MAX (2, MIN (h / 2 - 3, 12));
+	int *colw = xzalloc ((p->n + 1) * sizeof (int));
+	int rows = max_rows, cols = 1, cap = 14;
+	bool fits = false;
+	for (int c = HINT_NAME_COLS; c >= 14 && !fits; c -= 2)
+		for (int r = 1; r <= max_rows && !fits; r++) {
+			int nc = (int) ((p->n + (size_t) r - 1) / (size_t) r), total = -gap;
+			for (int k = 0; k < nc; k++) {
+				int cw = 0;
+				for (size_t i = (size_t) k * (size_t) r; i < p->n && i < (size_t) (k + 1) * (size_t) r; i++)
+					cw = MAX (cw, hint_width (&p->v[i], c));
+				total += cw + gap;
+			}
+			if (total <= inner) {
+				fits = true;
+				rows = r;
+				cols = nc;
+				cap = c;
+			}
+		}
+	if (!fits) {
+		/* As many columns as fit, and a count of the rest. */
+		cols = 0;
+		for (int total = -gap; (size_t) cols * (size_t) rows < p->n; cols++) {
+			int cw = 0;
+			for (size_t i = (size_t) cols * (size_t) rows; i < p->n && i < (size_t) (cols + 1) * (size_t) rows; i++)
+				cw = MAX (cw, hint_width (&p->v[i], cap));
+			if (total + cw + gap > inner && cols > 0)
+				break;
+			total += cw + gap;
+		}
+	}
+	for (int k = 0; k < cols; k++)
+		for (size_t i = (size_t) k * (size_t) rows; i < p->n && i < (size_t) (k + 1) * (size_t) rows; i++)
+			colw[k] = MIN (MAX (colw[k], hint_width (&p->v[i], cap)), inner);
+	size_t slots = (size_t) rows * (size_t) cols;
+	bool overflow = p->n > slots;
+
+	bool lip = u && colors;
+	int height = rows + 2 + (lip ? 1 : 0);
+	int y = h - 2 - height;
+	if (y < 0) {
+		free (colw);
+		return;
+	}
+	p->bounds = (TuiRect) { 0, y, w, height };
+	TuiRegionSpec background = { TUI_KEY (0x6b, 0), hint_event, p, 0, 0, 0, TUI_CURSOR_DEFAULT, true };
+	tui_region (p->bounds, &background);
+	TuiRect body = p->bounds;
+	if (lip) {
+		for (int x = 0; x < w; x++)
+			tui_put_ink (y, x, 1, "\xe2\x96\x81", panel, TUI_NO_COLOR, 0);
+		body.y++;
+		body.h--;
+	}
+	tui_clear (body, FACE_TUI_PANEL);
+
+	/* The header: the prefix, breathing, and how many keys follow it. */
+	int hy = body.y, x = 2;
+	TuiIcon icon = tui_icon_named ("key");
+	if (*icon.glyph) {
+		x += tui_put_ink (hy, x, w - x, icon.glyph, icon.color, TUI_NO_COLOR, 0);
+		x += tui_put_ink (hy, x, w - x, " ", text, TUI_NO_COLOR, 0);
+	}
+	x += tui_put_keycap (hy, x, w - x, p->prefix, motion_breath (2400, 0) > 0.5);
+	char *count = xasprintf ("  %zu key%s", p->n, p->n == 1 ? "" : "s");
+	x += tui_put_ink (hy, x, w - x, u ? "  \xe2\x80\xa6" : "  ...", acc, TUI_NO_COLOR, TUI_BOLD);
+	x += tui_put_ink (hy, x, w - x, count, muted, TUI_NO_COLOR, 0);
+	free (count);
+	const char *tip = "type a key, or click one";
+	int tw = tui_width (tip, strlen (tip));
+	if (w - 2 - tw > x + 4)
+		tui_put_ink (hy, w - 2 - tw, tw, tip, tui_mix (panel, muted, 0.75), TUI_NO_COLOR, 0);
+
+	/* The keys, down the columns. */
+	for (size_t i = 0; i < slots && i < p->n; i++) {
+		int col = (int) (i / (size_t) rows), row = (int) (i % (size_t) rows);
+		int ix = 2, iy = body.y + 1 + row;
+		for (int k = 0; k < col; k++)
+			ix += colw[k] + gap;
+		int cw = colw[col];
+		if (overflow && i == slots - 1) {
+			char more[48];
+			snprintf (more, sizeof more, "%s %zu more", u ? "\xe2\x80\xa6" : "...", p->n - slots + 1);
+			tui_put_ink (iy, ix, cw, more, muted, TUI_NO_COLOR, 0);
+			break;
+		}
+		const KeyHint *k = &p->v[i];
+		TuiKey key = TUI_KEY (0x6b, 1 + i);
+		bool hot = tui_hovered (key);
+		int n = tui_put_keycap (iy, ix, cw, k->keys, hot);
+		n += tui_put_ink (iy, ix + n, cw - n, " ", text, TUI_NO_COLOR, 0);
+		if (k->name != NULL)
+			n += put_fitted (iy, ix + n, cw - n, k->name, text, hot ? TUI_UNDERLINE : 0);
+		else {
+			char more[32];
+			snprintf (more, sizeof more, "+%zu more", k->more);
+			n += tui_put_ink (iy, ix + n, cw - n, more, acc, TUI_NO_COLOR, TUI_BOLD | (hot ? TUI_UNDERLINE : 0));
+		}
+		TuiRegionSpec spec = { key, hint_event, p, 0, (long) k->key, 1, TUI_CURSOR_POINTER, true };
+		tui_region ((TuiRect) { ix, iy, n, 1 }, &spec);
+	}
+
+	free (colw);
+	double open = tui_ease_out (motion_progress (p->opened_at, 160));
+	if (open < 1) {
+		int under = tui_face_bg (FACE_DEFAULT);
+		tui_tint (p->bounds, under, under, 1 - open);
+	}
+	term_move (cy, cx);
+}
+
+/* The delay before key hints show, in ms, or -1 for never. */
+static int
+hint_delay (void)
+{
+	const char *v = get_variable ("key-hint-delay");
+	long ms;
+	if (v == NULL || strcmp (v, "nil") == 0 || !parse_long (v, &ms) || ms < 0)
+		return -1;
+	return (int) MIN (ms, 60000L);
+}
+
+/* Read the key after the prefix `keys', shown as `desc'; after a
+   moment with no key, show what may follow. */
+static Keystroke
+read_after_prefix (const KeyVec *keys, const char *desc)
+{
+	int delay = keys != NULL && !term_input_eof () ? hint_delay () : -1;
+	if (delay < 0)
+		return binding_completion (desc);
+
+	minibuf_write ("%s-", desc);
+	Keystroke key = getkey (delay);
+	if (key != KBD_NOKEY) {
+		minibuf_clear ();
+		return key;
+	}
+
+	HintPanel p = { .prefix = desc, .opened_at = motion_now (), .picked = KBD_NOKEY };
+	size_t cap = 0;
+	Binding *local = cur_bp != NULL && cur_bp->keymap != NULL ? binding_find (cur_bp->keymap, keys->v, keys->n) : NULL;
+	hints_add (&p, &cap, local);
+	hints_add (&p, &cap, binding_find (root_bindings, keys->v, keys->n));
+	qsort (p.v, p.n, sizeof (KeyHint), hint_cmp);
+
+	tui_overlay_push (draw_hints, &p);
+	for (;;) {
+		key = getkey (GETKEY_DEFAULT);
+		size_t y, x;
+		if (KBD_IS_MOUSE (key) && p.bounds.h > 0 && term_mouse_position (&y, &x) &&
+		    (tui_captured () || (y >= (size_t) p.bounds.y && y < (size_t) (p.bounds.y + p.bounds.h)))) {
+			p.picked = KBD_NOKEY;
+			tui_dispatch_mouse (key);
+			if (p.picked != KBD_NOKEY) {
+				key = p.picked;
+				break;
+			}
+			continue;
+		}
+		break;
+	}
+	tui_overlay_pop (draw_hints, &p);
+	tui_forget (&p);
+	minibuf_clear ();
+	for (size_t i = 0; i < p.n; i++)
+		free (p.v[i].keys);
+	free (p.v);
+	return key;
+}
 /* Get a key sequence from the keyboard; the sequence returned
    has at most the last stroke unbound. */
 void
@@ -244,7 +535,7 @@ get_key_sequence (KeyVec *keys)
 	LispFunc *f;
 	while (lookup_keys (keys, &f) == LOOKUP_PREFIX) {
 		char *desc = keyvectodesc (keys);
-		kv_push (keys, binding_completion (desc));
+		kv_push (keys, read_after_prefix (keys, desc));
 		free (desc);
 	}
 }

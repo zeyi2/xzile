@@ -19,6 +19,7 @@
    along with this program; if not, see <https://www.gnu.org/licenses/>.  */
 
 #include "xzile.h"
+#include "tui.h"
 
 static History *files_history;
 static char *contents;
@@ -28,6 +29,12 @@ static size_t reserved_height;	/* Rows kept for a picker. */
 /*--------------------------------------------------------------------------
  * Minibuffer wrapper functions.
  *--------------------------------------------------------------------------*/
+
+void
+minibuf_repaint (void)
+{
+	term_minibuf_repaint ();
+}
 
 void
 minibuf_init (void)
@@ -274,6 +281,12 @@ minibuf_read_y_or_n (const char *fmt, ...)
 	for (;;) {
 		minibuf_write ("%s%s(y or n) ", errmsg, prompt);
 		Keystroke key = getkey (GETKEY_DEFAULT);
+		/* The answers are buttons too. */
+		if (KBD_IS_MOUSE (key)) {
+			if (tui_dispatch_mouse (key))
+				minibuf_refresh ();
+			continue;
+		}
 		if (key == 'y' || key == 'Y' || key == ' ') {
 			ans = 1;
 			break;

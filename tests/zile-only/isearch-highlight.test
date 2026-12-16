@@ -112,17 +112,22 @@ def look(r, c):
         failed.append('row %d, columns %d-%d look unalike: %r' % (r, c, c + 4, attrs[r][c:c + 5]))
     return seen.pop()
 
-def prompt(want):
+def prompt(count, query, failing=False):
+    """The search bar names I-search, shows the query, says whether it
+    fails, and ends with the match count; icons are ignored."""
     got = ''.join(cells[ROWS - 1]).rstrip()
-    if got != want:
-        failed.append('the prompt is %r, not %r' % (got, want))
+    bare = re.sub('[\ue000-\uf8ff]', '', got)
+    if not ('I-search' in bare and (' ' + query + '\u258f') in bare
+            and bare.endswith(' ' + count) and ('no match' in bare) == failing):
+        failed.append('the search bar is %r, not for %r with count %r%s'
+                      % (got, query, count, ' failing' if failing else ''))
 
 # The matches, ignoring case: rows 0, 1, 3 and 3 again.
 places = [(0, 0), (1, 7), (3, 0), (3, 11)]
 pump(1)
 plain = [look(r, c) for r, c in places]
 keys('\x13apple')
-prompt('1/4 I-search: apple')
+prompt('1/4', 'apple')
 shown = [look(r, c) for r, c in places]
 current, lazy = shown[0], shown[1]
 if not (current != lazy and lazy not in plain and current not in plain):
@@ -131,14 +136,14 @@ if not (current != lazy and lazy not in plain and current not in plain):
 if shown[2:] != [lazy, lazy]:
     failed.append('step 1: the other matches look %r, not %r' % (shown[2:], lazy))
 keys('\x13')
-prompt('2/4 I-search: apple')
+prompt('2/4', 'apple')
 if [look(r, c) for r, c in places] != [lazy, current, lazy, lazy]:
     failed.append('step 2: C-s did not move the current match to the second')
 keys('\x07')
 if [look(r, c) for r, c in places] != plain:
     failed.append('step 3: C-g left matches highlighted')
 keys('\x13appl\x7fle x')
-prompt('0 Failing I-search: apple x')
+prompt('0', 'apple x', True)
 if [look(r, c) for r, c in places] != plain:
     failed.append('step 4: a failing search highlighted matches of another string')
 keys('\x07\x07\x18\x03')

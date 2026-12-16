@@ -18,6 +18,7 @@
    along with this program; if not, see <https://www.gnu.org/licenses/>.  */
 
 #include "xzile.h"
+#include "tui.h"
 
 #include <ctype.h>
 
@@ -534,7 +535,10 @@ F_query_replace (long uniarg, Args *args)
 
 			show_matches (find, false, true);
 			minibuf_write ("Query replacing `%s' with `%s' (y, n, !, ., q)? ", find, repl);
-			c = getkey (GETKEY_DEFAULT);
+			/* The answers are buttons too. */
+			while (KBD_IS_MOUSE (c = getkey (GETKEY_DEFAULT)))
+				if (tui_dispatch_mouse (c))
+					minibuf_refresh ();
 			hide_matches ();
 			minibuf_clear ();
 
