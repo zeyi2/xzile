@@ -1437,9 +1437,8 @@ mail_index_render (Mail *mv, long keep_uid)
 			index_push_line (mv, &sb, "   Inbox is empty. Press `g' to sync or `L' to load older messages.", &m);
 		}
 	} else {
-		/* Responsive columns: [2 bar][2 dot][3 flags][sender_w][2][subj_w][2][9 date][1] */
 		int date_w = 9;
-		int fixed_left = 2 + 2 + 3 + 2;	/* bar + dot + flags + gap */
+		int fixed_left = 2 + 2 + 2 + 2 + 2;	/* mark + unread + star + attachment/reply + gap */
 		int fixed_right = 2 + date_w + 1;
 		int sender_w = (int) width >= 110 ? 24 : (int) width >= 84 ? 20 : 16;
 		int subj_w = (int) width - fixed_left - sender_w - fixed_right;

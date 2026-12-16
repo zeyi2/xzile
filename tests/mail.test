@@ -465,6 +465,21 @@ echo "$@" >> "$HOME/list-args"
 echo '{"messages":[{"uid":8,"subject":"MarkedSubject"},{"uid":2,"subject":"OtherSubject"}]}'
 EOF
 chmod +x "$work/list-mail"
+# A short subject must leave room for the date and its trailing margin.
+cat > "$work/width.el" <<EOF
+(setq mail-program "$work/list-mail")
+(execute-kbd-macro "\C-xm\C-xh\M-w\C-x\C-f$work/index\RET\C-y\C-x\C-s\C-x\C-c")
+EOF
+HOME="$home" "$XZILE" -q --load "$work/width.el" </dev/null >/dev/null || exit 1
+python3 - "$work/index" <<'PYEOF' || exit 1
+import sys
+from pathlib import Path
+lines = Path(sys.argv[1]).read_text().splitlines()
+rule = next(line for line in lines if line.startswith(("──", "--")))
+row = next(line for line in lines if "MarkedSubject" in line)
+assert len(row) == len(rule), (len(row), len(rule))
+PYEOF
+
 cat > "$work/delete.el" <<EOF
 (setq mail-program "$work/list-mail")
 (execute-kbd-macro "\C-xmmDn\C-x\C-c")
