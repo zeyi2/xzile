@@ -18,6 +18,7 @@
    along with this program; if not, see <https://www.gnu.org/licenses/>.  */
 
 #include "xzile.h"
+#include "tui.h"
 
 /* Move point `n' lines, or screen rows when lines wrap and
    `line-move-visual' is set. */
@@ -78,6 +79,8 @@ ding (void)
 
 	if (get_variable_bool ("ring-bell"))
 		term_beep ();
+	else
+		motion_bell ();
 }
 
 static bool

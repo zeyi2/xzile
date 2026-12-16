@@ -19,6 +19,7 @@
    along with this program; if not, see <https://www.gnu.org/licenses/>.  */
 
 #include "xzile.h"
+#include "screen.h"
 #include "tui.h"
 
 #include <assert.h>
@@ -32,6 +33,9 @@
  * DEL   "^?".
  * C1    octal escape ("\200" … "\237").
  */
+/* Whether a frame draws the overlays itself, after the echo area. */
+static bool overlays_deferred;
+
 static void
 make_char_printable (uint32_t ch, size_t x, size_t cur_tab_width, char *buf, size_t size)
 {
@@ -148,6 +152,9 @@ draw_row (size_t line, size_t leftcol, Window *wp, size_t o, const DisplayRow *r
 	size_t x = 0;	/* display columns written so far */
 	size_t pt = wp == cur_wp && !truncate ? window_o (wp) : NOPOS;
 	size_t k = 0, m = 0;
+	size_t icon_at = NOPOS;
+	TuiIcon icon;
+	int icon_w = bp->dired != NULL ? dired_line_icon (bp, o, &icon_at, &icon) : 0;
 
 	while (i < end) {
 		size_t char_len;
@@ -159,6 +166,13 @@ draw_row (size_t line, size_t leftcol, Window *wp, size_t o, const DisplayRow *r
 			col += w;
 			i += char_len;
 			continue;
+		}
+		if (icon_w > 0 && i == icon_at && col >= startcol && x + icon_w <= ew) {
+			size_t at = leftcol + gutter_width + x;
+			tui_put_ink ((int) line, (int) at, icon_w - 1, icon.glyph, icon.color, TUI_NO_COLOR, 0);
+			tui_put_ink ((int) line, (int) at + icon_w - 1, 1, " ", TUI_NO_COLOR, TUI_NO_COLOR, 0);
+			x += icon_w;
+			term_move (line, at + icon_w);
 		}
 		if (o + i == pt) {
 			cursor_found = true;
@@ -479,97 +493,309 @@ divider_hot (size_t y, size_t x)
 	return split != NULL && tui_hovered (divider_key (split));
 }
 
-/* The status line: a bar with the buffer on the left and the position
-   on the right, as in modern editors. Its parts can be clicked. */
+/* The status line: a capsule for the buffer on the left, and where the
+   point is on the right. In the selected window its accent breathes
+   slowly; a modified buffer's dot pulses; a save sweeps light through
+   the capsule and leaves a tick for a moment; the knob on the position
+   track glides. Its parts can be clicked. */
+
+/* What the status line remembers of each window, for what moves. */
 typedef struct {
+	unsigned long id;
+	Buffer *bp;
+	TuiAnim knob;
+	int64_t used;
+} StatusState;
+
+static StatusState status_states[16];
+
+static StatusState *
+status_state (Window *wp)
+{
+	StatusState *old = &status_states[0];
+	for (size_t i = 0; i < sizeof status_states / sizeof status_states[0]; i++) {
+		StatusState *s = &status_states[i];
+		if (s->id == wp->id && s->bp == wp->bp) {
+			s->used = motion_now ();
+			return s;
+		}
+		if (s->used < old->used)
+			old = s;
+	}
+	*old = (StatusState) { wp->id, wp->bp, { 0, 0, false }, motion_now () };
+	return old;
+}
+
+static struct {
+	Buffer *bp;
+	int64_t at;
+} last_save;
+
+#define SAVE_SWEEP_MS 750
+#define SAVE_TICK_MS 1600
+
+void
+redisplay_note_saved (Buffer *bp)
+{
+	last_save.bp = bp;
+	last_save.at = motion_now ();
+}
+
+/* How far through the buffer the window is, 0 to 1. */
+static double
+screen_fraction (Window *wp)
+{
+	if (shell_char_mode (wp->bp)) {
+		double total, top;
+		shell_scroll_position (wp, &total, &top);
+		double range = total - (double) wp->eheight;
+		return range <= 0 ? 1 : MAX (0.0, MIN (1.0, top / range));
+	}
+	size_t len = buffer_length (wp->bp);
+	return len > 0 ? (double) window_o (wp) / (double) len : 0;
+}
+
+typedef struct {
+	const char *icon;
+	int icon_fg;
 	const char *text;
+	int fg, bg;		/* bg TUI_NO_COLOR: no capsule. */
 	unsigned flags;
 	enum ChromeAction action;
+	bool track;		/* The position track, before the text. */
 } Part;
 
-static void
-draw_status_line (size_t line, size_t leftcol, Window *wp)
+#define TRACK_CELLS 8
+
+static int
+part_width (const Part *p)
 {
-	const char *face = wp == cur_wp ? FACE_MODE_LINE : FACE_MODE_LINE_INACTIVE;
+	int w = tui_width (p->text, strlen (p->text));
+	if (p->icon != NULL && *p->icon)
+		w += tui_width (p->icon, strlen (p->icon)) + (*p->text ? 1 : 0);
+	if (p->track)
+		w += TRACK_CELLS + 1;
+	if (p->bg != TUI_NO_COLOR)
+		w += 2;
+	return w;
+}
+
+/* Draw the knob of the position track: a line in the accent up to the
+   knob, and faint after it. */
+static int
+draw_track (int y, int x, int w, double at, int acc, int faint, int knob)
+{
+	bool u = tui_unicode ();
+	int cells = MIN (TRACK_CELLS, w);
+	int k = (int) (at * (cells - 1) + 0.5);
+	for (int i = 0; i < cells; i++) {
+		const char *g = i == k ? (u ? "\xe2\x97\x8f" : "o") : u ? (i < k ? "\xe2\x94\x81" : "\xe2\x94\x80") : "-";
+		tui_put_ink (y, x + i, 1, g, i == k ? knob : i < k ? acc : faint, TUI_NO_COLOR, 0);
+	}
+	return cells;
+}
+
+static int
+draw_part (int y, int x, int w, const Part *p, int bar_bg, bool hot, double track_at, int acc, int faint)
+{
+	if (w <= 0)
+		return 0;
+	int n = 0;
+	unsigned hl = hot ? TUI_UNDERLINE : 0;
+	bool capsule = p->bg != TUI_NO_COLOR;
+	int bg = capsule ? (hot ? tui_mix (p->bg, acc, 0.25) : p->bg) : TUI_NO_COLOR;
+	if (capsule) {
+		if (tui_nerd ())
+			n += tui_put_ink (y, x, w, "\xee\x82\xb6", bg, bar_bg, 0);
+		else
+			n += tui_put_ink (y, x, w, " ", p->fg, bg, 0);
+	}
+	if (p->icon != NULL && *p->icon) {
+		n += tui_put_ink (y, x + n, w - n, p->icon, p->icon_fg != TUI_NO_COLOR ? p->icon_fg : p->fg, bg, 0);
+		if (*p->text)
+			n += tui_put_ink (y, x + n, w - n, " ", p->fg, bg, 0);
+	}
+	if (p->track) {
+		n += draw_track (y, x + n, w - n, track_at, acc, faint, acc);
+		n += tui_put_ink (y, x + n, w - n, " ", p->fg, bg, 0);
+	}
+	n += tui_put_ink (y, x + n, w - n - (capsule ? 1 : 0), p->text, p->fg, bg, p->flags | hl);
+	if (capsule) {
+		if (tui_nerd ())
+			n += tui_put_ink (y, x + n, w - n, "\xee\x82\xb4", bg, bar_bg, 0);
+		else
+			n += tui_put_ink (y, x + n, w - n, " ", p->fg, bg, 0);
+	}
+	return n;
+}
+
+static void
+draw_status_line (size_t line, size_t leftcol, Window *wp, const Region *selection)
+{
+	bool active = wp == cur_wp;
+	const char *face = active ? FACE_MODE_LINE : FACE_MODE_LINE_INACTIVE;
 	TuiRect bar = { (int) leftcol, (int) line, (int) (wp->ewidth + wp->scroll_bar_width), 1 };
 	tui_clear (bar, face);
-
 	bool u = tui_unicode ();
-	char *ssh = wp->bp->remote != NULL ? xasprintf ("ssh:%s", remote_label (wp->bp->remote)) : NULL;
+	Buffer *bp = wp->bp;
+	StatusState *st = status_state (wp);
+
+	int bar_bg = tui_face_bg (face);
+	int text = tui_face_fg (face);
+	int acc = tui_legible (tui_face_fg (FACE_TUI_KEY), bar_bg, 3);
+	int muted = tui_mix (bar_bg, text, 0.6);
+	int faint = tui_mix (bar_bg, text, 0.3);
+	int warn = tui_legible (tui_face_fg (FACE_WARNING), bar_bg, 3);
+	int good = tui_legible (tui_face_fg (FACE_SUCCESS), bar_bg, 3);
+	/* The capsules stand out from the bar: in the selected window, in
+	   the bar's own text colour, touched by the accent as it breathes. */
+	double breath = active ? motion_breath (4800, 0.5) : 0;
+	int raw_acc = tui_face_fg (FACE_TUI_KEY);
+	int capsule = active ? tui_mix (text, raw_acc, 0.1 + 0.14 * breath) : tui_mix (bar_bg, text, 0.12);
+	int on_capsule = tui_legible (active ? bar_bg : text, capsule, 4.5);
+	int soft_capsule = tui_mix (bar_bg, text, 0.16);
+
+	/* The accent at the left edge, breathing. */
+	if (active)
+		tui_put_ink (bar.y, bar.x, MIN (bar.w, 1), u ? "\xe2\x96\x8c" : ">",
+			     tui_legible (tui_mix (text, raw_acc, 0.3 + 0.5 * breath), bar_bg, 3), TUI_NO_COLOR, TUI_BOLD);
+
+	int64_t since_save = last_save.bp == bp ? motion_now () - last_save.at : INT64_MAX;
+	if (!motion_on () || since_save > SAVE_TICK_MS || bp->modified)
+		since_save = INT64_MAX;
+	else if (since_save < SAVE_TICK_MS)
+		motion_want (since_save < SAVE_SWEEP_MS ? 16 : (int) (SAVE_TICK_MS - since_save));
+
+	char *ssh = bp->remote != NULL ? xasprintf ("ssh:%s", remote_label (bp->remote)) : NULL;
+	TuiIcon icon = tui_icon_for_buffer (bp);
 	Part left[8];
 	size_t nl = 0;
-	left[nl++] = (Part) { wp->bp->modified ? (u ? "●" : "*") : " ", 0, wp->bp->modified ? ACT_SAVE : ACT_NONE };
-	left[nl++] = (Part) { wp->bp->name, TUI_BOLD, ACT_SWITCH_BUFFER };
-	if (ssh != NULL)
-		left[nl++] = (Part) { ssh, 0, ACT_NONE };
-	if (wp->bp->readonly)
-		left[nl++] = (Part) { "[read-only]", 0, ACT_READ_ONLY };
-	if (wp->bp->autofill)
-		left[nl++] = (Part) { "Fill", 0, ACT_NONE };
+	left[nl++] = (Part) { icon.glyph, active ? tui_legible (icon.color, capsule, 3) : muted, bp->name,
+			      active ? on_capsule : muted, capsule, TUI_BOLD, ACT_SWITCH_BUFFER, false };
+	if (bp->modified) {
+		double pulse = active ? motion_breath (1600, 0) : 0;
+		left[nl++] = (Part) { NULL, TUI_NO_COLOR, u ? "\xe2\x97\x8f" : "*",
+				      active ? tui_mix (warn, bar_bg, 0.45 * pulse) : muted, TUI_NO_COLOR, 0, ACT_SAVE, false };
+	} else if (since_save != INT64_MAX) {
+		double fade = since_save < SAVE_TICK_MS - 400 ? 0 : (double) (since_save - (SAVE_TICK_MS - 400)) / 400;
+		left[nl++] = (Part) { NULL, TUI_NO_COLOR, u ? "\xe2\x9c\x93" : "+", tui_mix (good, bar_bg, fade),
+				      TUI_NO_COLOR, TUI_BOLD, ACT_NONE, false };
+	}
+	if (ssh != NULL) {
+		TuiIcon ri = tui_icon_named ("remote");
+		left[nl++] = (Part) { ri.glyph, ri.color, ssh, muted, TUI_NO_COLOR, 0, ACT_NONE, false };
+	}
+	if (bp->readonly) {
+		TuiIcon li = tui_icon_named ("lock");
+		left[nl++] = (Part) { u ? li.glyph : NULL, li.color, u ? "read-only" : "[read-only]", muted, TUI_NO_COLOR,
+				      0, ACT_READ_ONLY, false };
+	}
+	if (bp->autofill)
+		left[nl++] = (Part) { NULL, TUI_NO_COLOR, "Fill", muted, TUI_NO_COLOR, 0, ACT_NONE, false };
 	if (thisflag & FLAG_DEFINING_MACRO)
-		left[nl++] = (Part) { "Def", 0, ACT_NONE };
-	if (wp->bp->isearch)
-		left[nl++] = (Part) { "Isearch", 0, ACT_NONE };
+		left[nl++] = (Part) { u ? "\xe2\x97\x8f" : NULL, tui_mix (tui_face_fg (FACE_ERROR), bar_bg,
+									 0.6 * motion_breath (1000, 0)),
+				      "REC", tui_face_fg (FACE_ERROR), TUI_NO_COLOR, TUI_BOLD, ACT_NONE, false };
+	if (bp->isearch)
+		left[nl++] = (Part) { tui_icon_named ("search").glyph, acc, "Isearch", muted, TUI_NO_COLOR, 0, ACT_NONE,
+				      false };
 
-	const char *eol = buffer_eol (wp->bp);
+	const char *eol = buffer_eol (bp);
 	char *pos = make_screen_pos (wp);
 	char *preview = preview_status (wp);
 	char *linecol = preview != NULL ? preview
-		: xasprintf ("Ln %zu, Col %zu", buffer_offset_to_line (wp->bp, window_o (wp)) + 1,
-			     buffer_calculate_goalc (wp->bp, window_o (wp)) + 1);
-	Part right[4];
+		: xasprintf ("Ln %zu, Col %zu", buffer_offset_to_line (bp, window_o (wp)) + 1,
+			     buffer_calculate_goalc (bp, window_o (wp)) + 1);
+	char selected[80];
+	Part right[5];
 	size_t nr = 0;
-	right[nr++] = (Part) { linecol, 0, preview != NULL ? ACT_NONE : ACT_GOTO_LINE };
-	if (preview == NULL) {
-		right[nr++] = (Part) { pos, 0, ACT_NONE };
-		right[nr++] = (Part) { strcmp (eol, eol_crlf) == 0 ? "CRLF" : strcmp (eol, eol_cr) == 0 ? "CR" : "LF",
-				       0, ACT_NONE };
+	if (selection != NULL && selection->end > selection->start && !preview && !shell_char_mode (bp)) {
+		size_t lines = buffer_offset_to_line (bp, selection->end - 1) -
+			buffer_offset_to_line (bp, selection->start) + 1;
+		snprintf (selected, sizeof selected, "%zu line%s, %zu chars", lines, lines == 1 ? "" : "s",
+			  region_size (*selection));
+		int sel_bg = tui_mix (bar_bg, acc, 0.3);
+		right[nr++] = (Part) { NULL, TUI_NO_COLOR, selected, tui_legible (text, sel_bg, 4.5), sel_bg, TUI_BOLD,
+				       ACT_NONE, false };
 	}
-	right[nr++] = (Part) { buffer_mode_name (wp->bp), 0, ACT_BINDINGS };
+	right[nr++] = (Part) { NULL, TUI_NO_COLOR, linecol, active ? text : muted, TUI_NO_COLOR, 0,
+			       preview != NULL ? ACT_NONE : ACT_GOTO_LINE, false };
+	if (preview == NULL) {
+		right[nr++] = (Part) { NULL, TUI_NO_COLOR, pos, muted, TUI_NO_COLOR, 0, ACT_NONE, active && u };
+		right[nr++] = (Part) { NULL, TUI_NO_COLOR,
+				       strcmp (eol, eol_crlf) == 0 ? "CRLF" : strcmp (eol, eol_cr) == 0 ? "CR" : "LF",
+				       faint, TUI_NO_COLOR, 0, ACT_NONE, false };
+	}
+	right[nr++] = (Part) { NULL, TUI_NO_COLOR, buffer_mode_name (bp), active ? text : muted, soft_capsule,
+			       active ? TUI_BOLD : 0, ACT_BINDINGS, false };
 
 	/* The widths: in a narrow window, the parts on the right go, from
 	   the right, to leave room for the left ones, then the position. */
-	int lw = 1;
+	int lw = 2;
 	for (size_t i = 0; i < nl; i++)
-		lw += tui_width (left[i].text, strlen (left[i].text)) + 2;
-	int rw[4], rtotal = 0;
+		lw += part_width (&left[i]) + 1;
+	int rtotal = 1;
+	int rw[5];
 	for (size_t i = 0; i < nr; i++) {
-		rw[i] = tui_width (right[i].text, strlen (right[i].text)) + 3;
+		rw[i] = part_width (&right[i]) + 2;
 		rtotal += rw[i];
 	}
-	while (nr > 1 && lw + rtotal + 1 > bar.w)
+	while (nr > 1 && lw + rtotal > bar.w)
 		rtotal -= rw[--nr];
-	if (lw + rtotal + 1 > bar.w) {
+	if (lw + rtotal > bar.w) {
 		nr = 0;
 		rtotal = 0;
 	}
 
+	double track_at = tui_anim_to (&st->knob, screen_fraction (wp), 70);
+	int track_ink = active ? text : muted;
+
 	/* Draw the parts, each clickable if it does something. */
-	int x = bar.x + 1;
+	int name_x = 0, name_w = 0;
+	int x = bar.x + 2;
 	for (int pass = 0; pass < 2; pass++) {
 		Part *parts = pass == 0 ? left : right;
 		size_t n = pass == 0 ? nl : nr;
 		if (pass == 1)
-			x = bar.x + bar.w - rtotal;
+			x = bar.x + bar.w - rtotal + 1;
 		for (size_t i = 0; i < n; i++) {
-			int w = tui_width (parts[i].text, strlen (parts[i].text)) + 2;
-			int end = pass == 0 ? bar.x + bar.w - rtotal - 1 : bar.x + bar.w - 1;
+			int end = pass == 0 ? bar.x + bar.w - rtotal : bar.x + bar.w - 1;
 			if (x >= end)
 				break;
 			TuiKey key = TUI_KEY (CHROME_KIND, (wp->id << 4) | (pass * 8 + i));
 			bool hot = parts[i].action != ACT_NONE && tui_hovered (key);
-			const char *pf = hot ? FACE_MODE_LINE_HIGHLIGHT : NULL;
-			int drawn = tui_put (bar.y, x, end - x, " ", pf != NULL ? pf : face, 0);
-			drawn += tui_put (bar.y, x + drawn, end - x - drawn, parts[i].text, pf != NULL ? pf : face,
-					  parts[i].flags);
-			drawn += tui_put (bar.y, x + drawn, end - x - drawn, " ", pf != NULL ? pf : face, 0);
+			int drawn = draw_part (bar.y, x, end - x, &parts[i], bar_bg, hot, track_at, track_ink, faint);
+			if (pass == 0 && i == 0) {
+				name_x = x;
+				name_w = drawn;
+			}
 			if (parts[i].action != ACT_NONE) {
 				TuiRegionSpec spec = { key, chrome_event, NULL, 0, (long) wp->id, parts[i].action,
 						       TUI_CURSOR_POINTER, false };
 				tui_region ((TuiRect) { x, bar.y, drawn, 1 }, &spec);
 			}
-			x += MAX (drawn, w) + (pass == 1 ? 1 : 0);
+			x += drawn + (pass == 1 ? 2 : 1);
 		}
+	}
+
+	/* A save: light sweeps through the capsule, left to right. */
+	if (since_save < SAVE_SWEEP_MS && name_w > 0) {
+		double t = tui_ease_out ((double) since_save / SAVE_SWEEP_MS);
+		double at = name_x - 3 + t * (name_w + 6);
+		for (int i = 0; i < name_w; i++) {
+			double d = (name_x + i - at) / 3.0;
+			double glow = d * d < 1 ? (1 - d * d) * (1 - t * 0.6) : 0;
+			if (glow > 0)
+				tui_tint ((TuiRect) { name_x + i, bar.y, 1, 1 }, TUI_NO_COLOR, good, glow * 0.55);
+		}
+	}
+
+	/* The bell: the bar flushes with the error colour, and fades back. */
+	double bell = active ? motion_bell_level () : 0;
+	if (bell > 0) {
+		int alarm = tui_face_fg (FACE_ERROR);
+		tui_tint (bar, TUI_NO_COLOR, alarm, 0.55 * bell);
+		tui_put_ink (bar.y, bar.x, MIN (bar.w, 1), u ? "\xe2\x96\x8c" : ">", alarm, TUI_NO_COLOR, TUI_BOLD);
 	}
 
 	free (ssh);
@@ -709,9 +935,10 @@ draw_window (size_t topline, size_t leftcol, Window *wp)
 		paren_at[0] = paren_at[1] = NOPOS;
 	}
 
-	draw_scroll_bar (topline, leftcol, wp);
+	if (!splash_draw (wp, topline, leftcol))
+		draw_scroll_bar (topline, leftcol, wp);
 	if (wp->fheight > wp->eheight)
-		draw_status_line (topline + wp->eheight, leftcol, wp);
+		draw_status_line (topline + wp->eheight, leftcol, wp, highlight ? &r : NULL);
 
 	size_t sep_col = leftcol + wp->ewidth + wp->scroll_bar_width;
 	if (wp->fwidth > sep_col - leftcol) {
@@ -810,7 +1037,8 @@ term_redisplay (void)
 	winnode_each_leaf (root_node, draw_leaf, NULL);
 
 	term_redraw_cursor ();
-	tui_draw_overlays ();
+	if (!overlays_deferred)
+		tui_draw_overlays ();
 }
 
 void
@@ -825,7 +1053,7 @@ term_redraw_cursor (void)
 		term_move (cur_topline + MIN (y, cur_wp->eheight - 1), cur_leftcol + MIN (x, cur_wp->ewidth - 1));
 		return;
 	}
-	if (preview_showing (cur_wp->bp)) {
+	if (preview_showing (cur_wp->bp) || splash_showing (cur_wp)) {
 		term_set_cursor_visible (false);
 		term_move (cur_topline, cur_leftcol);
 		return;
@@ -838,6 +1066,35 @@ term_redraw_cursor (void)
 		term_move (cur_topline + (cur_wp->eheight > 0 ? cur_wp->eheight - 1 : 0),
 			   cur_leftcol + cur_wp->gutter_width);
 	}
+}
+
+/* A frame of what moves: everything is drawn again, the echo area and
+   any prompt included, and the cursor stays where it was. */
+static void
+redisplay_frame (void)
+{
+	if (!term_initialized () || cur_wp == NULL)
+		return;
+	size_t y, x;
+	term_get_cursor (&y, &x);
+	bool visible = scr_cursor_visible;
+	/* Overlays go over the echo area too, as a compact one is drawn on
+	   its line. */
+	overlays_deferred = true;
+	term_redisplay ();
+	overlays_deferred = false;
+	minibuf_repaint ();
+	term_move (y, x);
+	tui_draw_overlays ();
+	term_set_cursor_visible (visible);
+	term_move (y, x);
+	term_refresh ();
+}
+
+void
+redisplay_motion_init (void)
+{
+	motion_set_frame_hook (redisplay_frame);
 }
 
 /*

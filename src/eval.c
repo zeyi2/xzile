@@ -108,7 +108,7 @@ minibuf_read_function_name (const char *fmt, ...)
 	va_start (ap, fmt);
 	char *prompt = xvasprintf (fmt, ap);
 	va_end (ap);
-	char *ms = picker_read_name (prompt, &names, &annotations, NULL, true, -1);
+	char *ms = picker_read_name_with (prompt, &names, &annotations, NULL, true, -1, "command", true);
 	free (prompt);
 	if (ms != NULL)
 		history_add_element (functions_history, ms);

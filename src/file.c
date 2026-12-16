@@ -946,6 +946,7 @@ write_buffer (Buffer *bp, bool needname, bool confirm, const char *name0, const 
 			ensure_buffer_final_eol (bp);
 			minibuf_write ("Wrote %s", name);
 			bp->modified = false;
+			redisplay_note_saved (bp);
 			buffer_note_disk (bp);
 			undo_set_unchanged (bp->last_undop);
 			lsp_buffer_saved (bp);
@@ -1008,6 +1009,7 @@ save_remote (Buffer *bp)
 				bp->backup = true;
 			undo_set_unchanged (bp->last_undop);
 			minibuf_write ("Wrote %s", shown);
+			redisplay_note_saved (bp);
 			ok = true;
 		} else
 			minibuf_error ("Writing %s: the remote file does not match the buffer, which is still modified", shown);

@@ -798,7 +798,19 @@ window_cell_offset (Window *wp, size_t y, size_t x, bool *on_text)
 	size_t t = buffer_tab_width (bp), len = buffer_line_len (bp, row->lo);
 	size_t end = row->last ? len : MIN (row->end, len), goal = row->left + x;
 	size_t i = row->start, col = row->col, prev = i;
+	size_t icon_at = NOPOS;
+	TuiIcon icon;
+	int icon_w = bp->dired != NULL ? dired_line_icon (bp, row->lo, &icon_at, &icon) : 0;
 	while (i < end) {
+		if (icon_w > 0 && i == icon_at) {
+			/* The icon drawn before a name: a click on it is a click
+			   on the name. */
+			if (col + icon_w > goal) {
+				*on_text = true;
+				return row->lo + i;
+			}
+			col += icon_w;
+		}
 		size_t cl;
 		uint32_t ch = buffer_get_utf8_char (bp, row->lo + i, &cl);
 		size_t w = display_char_width (ch, col, t);
@@ -825,6 +837,11 @@ window_row_column (Window *wp, size_t y, size_t i)
 	Buffer *bp = wp->bp;
 	size_t t = buffer_tab_width (bp), col = row->col;
 	i = MAX (i, row->start);
+	size_t icon_at = NOPOS;
+	TuiIcon icon;
+	int icon_w = bp->dired != NULL ? dired_line_icon (bp, row->lo, &icon_at, &icon) : 0;
+	if (icon_w > 0 && icon_at >= row->start && icon_at < i)
+		col += icon_w;
 	for (size_t j = row->start; j < i && j < row->end;) {
 		size_t cl;
 		uint32_t ch = buffer_get_utf8_char (bp, row->lo + j, &cl);
