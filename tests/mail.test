@@ -482,6 +482,33 @@ HOME="$home" "$XZILE" -q --load "$work/clear.el" </dev/null >/dev/null || exit 1
 grep -q -- '--query needle' "$home/list-args" || { echo "search never applied"; exit 1; }
 tail -1 "$home/list-args" | grep -q -- '--query' && { echo "search pill did not clear the query"; exit 1; }
 
+# TAB inside a change folds its hunk. Folding the file must hide both hunks,
+# preserve the nested fold, and leave the next file and signature visible.
+cat > "$work/patch-mail" <<'EOF'
+#!/bin/sh
+case "$1" in
+list) echo '{"ok":true,"messages":[{"uid":8,"subject":"PatchTest"}]}' ;;
+fetch) printf '%s\n' '{"ok":true,"message":{"uid":8,"subject":"PatchTest","text_body":"Intro\ndiff --git a/a b/a\nindex 123..456\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n@@ -3 +3 @@\n-other\n+next\ndiff --git a/b b/b\n@@ -1 +1 @@\n-before\n+after\n-- \nSignature"}}' ;;
+esac
+EOF
+chmod +x "$work/patch-mail"
+cat > "$work/patch.el" <<EOF
+(setq mail-program "$work/patch-mail")
+(execute-kbd-macro "\C-xm\RET")
+(sit-for 0.5)
+(execute-kbd-macro "\C-s+new\RET\TAB\M-<\C-sdiff --git\RET\TAB\C-xh\M-w\C-x\C-f$work/file-fold\RET\C-y\C-x\C-s")
+(execute-kbd-macro "\C-xb*Mail View*\RET\M-<\C-sdiff --git\RET\TAB\C-xh\M-w\C-x\C-f$work/hunk-fold\RET\C-y\C-x\C-s\C-x\C-c")
+EOF
+HOME="$home" "$XZILE" -q --load "$work/patch.el" </dev/null >/dev/null || exit 1
+grep -Fq 'diff --git a/a b/a ...' "$work/file-fold" || { echo "file did not fold"; exit 1; }
+grep -Eq '(@@ -3|[+]new|[+]next)' "$work/file-fold" && { echo "file fold leaked hunks"; exit 1; }
+grep -Fq '@@ -1 +1 @@ ...' "$work/hunk-fold" || { echo "nested hunk did not stay folded"; exit 1; }
+grep -Fq '+new' "$work/hunk-fold" && { echo "folded hunk still visible"; exit 1; }
+grep -Fq '+next' "$work/hunk-fold" || { echo "sibling hunk missing"; exit 1; }
+for view in "$work/file-fold" "$work/hunk-fold"; do
+    grep -Fq '+after' "$view" && grep -Fq 'Signature' "$view" || { echo "patch tail missing"; exit 1; }
+done
+
 # 4. Verify session persistence of *Mail* buffer.
 cat > "$work/sess.el" <<'EOF'
 (execute-kbd-macro "\C-xm\C-x\C-c")

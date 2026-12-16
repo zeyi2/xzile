@@ -124,6 +124,7 @@ typedef struct {
 	bool answered;
 	bool has_html;
 	char *text_body;
+	Map *folded;		/* Body offsets stay stable when earlier sections are hidden. */
 	char *raw_headers;
 	MailAttachment *atts;
 	size_t natts;
@@ -175,6 +176,8 @@ enum ViewLineKind {
 #define VIEW_MAX_LINKS 10
 typedef struct {
 	enum ViewLineKind kind;
+	size_t diff_row;	/* Visible section heading, or zero outside a diff. */
+	size_t body_offset;
 	ListingLinks links;
 	size_t key_start, key_end;	/* Header label inside box. */
 	size_t val_start, val_end;	/* Header value inside box. */
@@ -596,6 +599,7 @@ mail_detail_free (MailDetail *d)
 	free (d->subject);
 	free (d->date_raw);
 	free (d->text_body);
+	map_free (d->folded, NULL);
 	free (d->raw_headers);
 	for (size_t i = 0; i < d->natts; i++) {
 		free (d->atts[i].filename);
@@ -1696,27 +1700,33 @@ view_card (Mail *vv, StrBuf *sb, int width, const char *from, const char *badge)
 	view_rule (vv, sb, width, VL_BOX_BOT);
 }
 
-enum BodyState { PLAIN_BODY, IN_DIFF, IN_SIGNATURE };
+enum BodyState { PLAIN_BODY, IN_DIFF, IN_HUNK, IN_SIGNATURE };
 
 static enum ViewLineKind
 body_line_kind (const char *s, enum BodyState *state)
 {
-	if (str_eq (s, "--") || str_eq (s, "-- "))
+	if (str_eq (s, "-- ") || (*state != IN_HUNK && str_eq (s, "--")))
 		*state = IN_SIGNATURE;
 	if (*state == IN_SIGNATURE)
 		return VL_SIG;
+	if (strncmp (s, "diff --git ", 11) == 0) {
+		*state = IN_DIFF;
+		return VL_DIFF_FILE;
+	}
+	if (strncmp (s, "@@ ", 3) == 0) {
+		*state = IN_HUNK;
+		return VL_DIFF_HUNK;
+	}
+	if (!*s || *s == '>' || (*state == IN_HUNK && !strchr (" +-\\", *s)))
+		*state = PLAIN_BODY;
 	if (*s == '>') {
 		int depth = 0;
 		for (; *s == '>' || *s == ' '; s++)
 			depth += *s == '>';
 		return depth >= 3 ? VL_QUOTE3 : depth == 2 ? VL_QUOTE2 : VL_QUOTE1;
 	}
-	if (strncmp (s, "diff --git", 10) == 0 || strncmp (s, "@@ ", 3) == 0) {
-		*state = IN_DIFF;
-		return *s == '@' ? VL_DIFF_HUNK : VL_DIFF_FILE;
-	}
-	if (*state == IN_DIFF) {
-		if (strncmp (s, "--- ", 4) == 0 || strncmp (s, "+++ ", 4) == 0)
+	if (*state == IN_DIFF || *state == IN_HUNK) {
+		if (*state == IN_DIFF && (strncmp (s, "--- ", 4) == 0 || strncmp (s, "+++ ", 4) == 0))
 			return VL_DIFF_FILE;
 		if (*s == '+' || *s == '-')
 			return *s == '+' ? VL_DIFF_ADD : VL_DIFF_DEL;
@@ -1730,6 +1740,9 @@ static void
 view_text (Mail *vv, StrBuf *sb, const char *text, bool raw_headers)
 {
 	enum BodyState state = PLAIN_BODY;
+	const char *body = text;
+	size_t heading = 0;
+	bool file_hidden = false, hunk_hidden = false;
 	StrBuf line;
 	sb_init (&line);
 	sb_addc (&line, ' ');
@@ -1741,11 +1754,37 @@ view_text (Mail *vv, StrBuf *sb, const char *text, bool raw_headers)
 		line.len = 1;
 		line.s[1] = '\0';
 		sb_addn (&line, text, n);
-		ViewLine m = { .kind = raw_headers ? VL_RAW_HDR : body_line_kind (line.s + 1, &state) };
+		const char *s = line.s + 1;
+		size_t offset = text - body;
+		text = *next ? next + 1 : next;
+		ViewLine m = { .kind = raw_headers ? VL_RAW_HDR : body_line_kind (s, &state) };
+		if (state == PLAIN_BODY || state == IN_SIGNATURE) {
+			heading = 0;
+			file_hidden = hunk_hidden = false;
+		}
+		bool file = m.kind == VL_DIFF_FILE && *s == 'd';
+		if (file || m.kind == VL_DIFF_HUNK) {
+			if (!file && file_hidden)
+				continue;
+			char key[32];
+			snprintf (key, sizeof key, "%zu", offset);
+			Map *folded = vv->detail->folded;
+			bool hidden = folded && map_get (folded, key);
+			if (file) {
+				file_hidden = hidden;
+				hunk_hidden = false;
+			} else
+				hunk_hidden = hidden;
+			heading = vv->rows.n;
+			m.body_offset = offset;
+			if (hidden)
+				sb_add (&line, " ...");
+		} else if (file_hidden || hunk_hidden)
+			continue;
+		m.diff_row = heading;
 		if (!raw_headers)
 			view_detect_urls (line.s, line.len, &m);
 		view_push_line (vv, sb, line.s, &m);
-		text = *next ? next + 1 : next;
 	}
 	sb_free (&line);
 }
@@ -3268,6 +3307,7 @@ help_modal_draw (void *data)
 		help_pair ("SPC / b", "Page down / up"),
 		help_pair ("n / p", "Next / prev message"),
 		help_pair ("z / i", "Zoom / focus *Mail*"),
+		help_pair ("TAB", "Toggle diff file / hunk"),
 		help_pair ("a / H / h", "Attach / HTML / headers"),
 		help_pair ("q", "Return to *Mail*"),
 		help_pair ("C-c C-c", "Send draft"),
@@ -3922,6 +3962,31 @@ F_mail_view_focus_index (long uniarg, Args *args)
 }
 
 static bool
+F_mail_view_tab (long uniarg, Args *args)
+{
+	Mail *vv = cur_bp->mail;
+	if (vv == NULL || vv->kind != MB_VIEW)
+		return false;
+	size_t row = offset_index_at (&vv->rows, buffer_pt (cur_bp));
+	if (row >= vv->rows.n || !vv->vlines[row].diff_row)
+		return F_mail_view_focus_index (uniarg, args);
+
+	size_t heading = vv->vlines[row].diff_row;
+	char key[32];
+	snprintf (key, sizeof key, "%zu", vv->vlines[heading].body_offset);
+	if (!vv->detail->folded)
+		vv->detail->folded = map_new ();
+	Map *folded = vv->detail->folded;
+	if (map_get (folded, key))
+		map_remove (folded, key);
+	else
+		map_set (folded, key, (void *) 1);
+	mail_view_render (vv);
+	buffer_goto_offset (cur_bp, vv->rows.starts[heading]);
+	return true;
+}
+
+static bool
 F_mail_view_zoom (long uniarg, Args *args)
 {
 	(void) uniarg; (void) args;
@@ -4119,6 +4184,7 @@ mail_mode_init (void)
 	lisp_func_new ("mail-view-next", F_mail_view_next, true, "Open the next email in *Mail View*.");
 	lisp_func_new ("mail-view-prev", F_mail_view_prev, true, "Open the previous email in *Mail View*.");
 	lisp_func_new ("mail-view-focus-index", F_mail_view_focus_index, true, "Return focus to *Mail* index.");
+	lisp_func_new ("mail-view-tab", F_mail_view_tab, true, "Toggle the diff file or hunk at point, otherwise focus *Mail*.");
 	lisp_func_new ("mail-view-zoom", F_mail_view_zoom, true, "Toggle full-screen vs split *Mail View*.");
 	lisp_func_new ("mail-view-quit", F_mail_view_quit, true, "Close *Mail View* and return to *Mail*.");
 	lisp_func_new ("mail-view-reply", F_mail_view_reply, true, "Reply to this email.");
@@ -4197,7 +4263,7 @@ mail_mode_init (void)
 	keymap_bind (mail_view_map, "b", "scroll-down");
 	keymap_bind (mail_view_map, "\\BACKSPACE", "scroll-down");
 	keymap_bind (mail_view_map, "i", "mail-view-focus-index");
-	keymap_bind (mail_view_map, "\\TAB", "mail-view-focus-index");
+	keymap_bind (mail_view_map, "\\TAB", "mail-view-tab");
 	keymap_bind (mail_view_map, "z", "mail-view-zoom");
 	keymap_bind (mail_view_map, "+", "mail-compose");
 	keymap_bind (mail_view_map, "c", "mail-compose");
