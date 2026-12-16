@@ -338,25 +338,6 @@ parse_command_line (int argc, char **argv, bool *qflag)
 	}
 }
 
-static const char splash_str[] =
-	"\n"
-	"Welcome to " PACKAGE_NAME ".\n"
-	"\n"
-	"Undo changes       C-x u        Exit " PACKAGE_NAME "         C-x C-c\n"
-	"(`C-' means use the CTRL key.  `M-' means hold the Meta (or Alt) key.\n"
-	"If you have no Meta key, you may type ESC followed by the character.)\n"
-	"Combinations like `C-x u' mean first press `C-x', then `u'.\n"
-	"\n"
-	"Keys not working properly?  See file://" PATH_DOCDIR "/FAQ\n"
-	"\n"
-	ZILE_VERSION_STRING "\n"
-	ZILE_COPYRIGHT_STRING "\n"
-	"\n"
-	PACKAGE_NAME " comes with ABSOLUTELY NO WARRANTY.\n"
-	PACKAGE_NAME " is Free Software--Free as in Freedom--so you can redistribute copies\n"
-	"of " PACKAGE_NAME " and modify it; see the file LICENSE.  Otherwise, a copy can be\n"
-	"downloaded from https://www.gnu.org/licenses/gpl.html.\n";
-
 int
 main (int argc, char **argv)
 {
@@ -416,6 +397,7 @@ main (int argc, char **argv)
 	setlocale (LC_ALL, "");
 
 	term_init ();
+	redisplay_motion_init ();
 
 	/* Create the `*scratch*' buffer, so that initialisation commands
 	   that act on a buffer have something to act on. */
@@ -456,7 +438,7 @@ main (int argc, char **argv)
 	if (!restored_session && ncmd_args == 0 && minibuf_no_error () && !get_variable_bool ("inhibit-splash-screen")) {
 		Buffer *bp = create_auto_buffer ("*" PACKAGE_NAME "*");
 		buffer_switch_to (bp, true);
-		bprintf ("%s", splash_str);
+		splash_fill (bp);
 		bp->readonly = true;
 		funcall ("beginning-of-buffer");
 	}
