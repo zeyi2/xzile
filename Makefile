@@ -70,6 +70,7 @@ CORE_OBJS = \
 	src/getkey.o \
 	src/help.o \
 	src/history.o \
+	src/icons.o \
 	src/keycode.o \
 	src/killring.o \
 	src/layout.o \
@@ -83,6 +84,7 @@ CORE_OBJS = \
 	src/main.o \
 	src/marker.o \
 	src/minibuf.o \
+	src/motion.o \
 	src/paren.o \
 	src/picker.o \
 	src/process.o \
@@ -97,6 +99,7 @@ CORE_OBJS = \
 	src/shell.o \
 	src/speech.o \
 	src/speech_client.o \
+	src/splash.o \
 	src/state.o \
 	src/syntax.o \
 	src/term_minibuf.o \
@@ -177,7 +180,7 @@ SPEECH_MACOS = 'SPEECH_CFLAGS=-Wall -Wextra -Wno-unused-parameter' \
 
 ESTR_TEST_OBJS = src/estr-test.o src/estr.o src/util.o
 LAYOUT_TEST_OBJS = src/layout-test.o src/layout.o src/estr.o src/util.o
-TUI_TEST_OBJS = src/tui-test.o src/tui.o src/screen.o src/utf8.o src/util.o
+TUI_TEST_OBJS = src/tui-test.o src/tui.o src/motion.o src/screen.o src/utf8.o src/util.o
 PREVIEW_TEST_OBJS = modes/preview-test.o modes/preview_view.o modes/image_probe.o src/util.o
 ARCHIVE_TEST_OBJS = modes/archive-test.o modes/archive_list.o src/util.o
 LSP_TEST_OBJS = src/lsp-test.o src/lsp_json.o src/lsp_worker.o src/utf8.o src/util.o
@@ -201,7 +204,7 @@ GUI_RENDER_OBJS = modes/image_decode.o modes/pdf_render.o
 $(OBJS) src/gui.o $(GUI_MODE_OBJS) $(GUI_RENDER_OBJS) src/estr-test.o src/layout-test.o src/tui-test.o modes/preview-test.o modes/archive-test.o src/lsp-test.o src/vterm-test.o modes/amp-test.o: src/xzile.h
 src/screen.o src/term.o src/gui.o src/tui.o modes/gui_preview.o src/termimg.o: src/screen.h
 src/vterm.o src/termimg.o src/vterm-test.o: modes/preview.h
-src/tui.o src/term_redisplay.o src/picker.o src/window.o src/bind.o src/term.o src/gui.o src/tui-test.o src/speech.o src/lsp.o src/tui_input.o modes/amp_new.o: src/tui.h
+src/tui.o src/splash.o src/dired.o src/basic.o src/magit.o src/motion.o src/icons.o src/term_minibuf.o src/minibuf.o src/search.o src/selectors.o src/term_redisplay.o src/picker.o src/window.o src/winhist.o src/bind.o src/term.o src/gui.o src/tui-test.o src/speech.o src/lsp.o src/tui_input.o modes/amp_new.o: src/tui.h
 src/lsp.o src/lsp_json.o src/lsp_worker.o src/lsp-test.o modes/amp.o: src/lsp.h
 modes/amp.o modes/amp_dial.o modes/amp_new.o modes/amp-test.o modes/todo.o: modes/amp.h src/lsp.h
 modes/todo.o: src/tui.h

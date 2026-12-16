@@ -567,9 +567,15 @@ term_refresh (void)
 	if (!initialized)
 		return;
 
+	/* Frames come often while something moves: write nothing when
+	   nothing changed, and the rest as one synchronized update, which
+	   terminals that lack it ignore. */
+	static size_t last_y = NOPOS, last_x = NOPOS;
+	static bool last_visible;
 	StrBuf sb;
 	sb_init (&sb);
-	sb_add (&sb, "\033[?25l");
+	sb_add (&sb, "\033[?2026h\033[?25l");
+	size_t base = sb.len;
 
 	if (!phys_valid) {
 		sb_add (&sb, "\033[0m\033[H\033[2J");
@@ -610,9 +616,19 @@ term_refresh (void)
 		}
 	phys_valid = true;
 
+	bool wrote = sb.len > base;
 	sb_add (&sb, "\033[0m");
+	size_t images = sb.len;
 	termimg_finish (&sb);
-	sb_addf (&sb, "\033[%zu;%zuH%s", scr_y + 1, scr_x + 1, scr_cursor_visible ? "\033[?25h" : "");
+	wrote |= sb.len > images;
+	if (!wrote && last_y == scr_y && last_x == scr_x && last_visible == scr_cursor_visible) {
+		sb_free (&sb);
+		return;
+	}
+	last_y = scr_y;
+	last_x = scr_x;
+	last_visible = scr_cursor_visible;
+	sb_addf (&sb, "\033[%zu;%zuH%s\033[?2026l", scr_y + 1, scr_x + 1, scr_cursor_visible ? "\033[?25h" : "");
 	write_all_fd (TERM_OUT, sb.s, sb.len);
 	sb_free (&sb);
 }
@@ -696,6 +712,15 @@ read_byte (int delay)
 			fprintf (stderr, "%s: end of input\n", program_name);
 			zile_exit (EXIT_SIGNAL);
 		}
+		/* A frame is due for what moves, between keys only. */
+		bool frame = false;
+		if (key_start && initialized) {
+			int wait = motion_wait_ms ();
+			if (wait >= 0 && (timeout < 0 || wait < timeout)) {
+				timeout = wait;
+				frame = true;
+			}
+		}
 
 		struct pollfd fds[2 + MAX_PROCESS_FDS] = {
 			{ TERM_IN, POLLIN, 0 },
@@ -712,8 +737,13 @@ read_byte (int delay)
 				continue;
 			return CODE_NONE;
 		}
-		if (r == 0)
+		if (r == 0) {
+			if (frame) {
+				motion_tick ();
+				continue;
+			}
 			return CODE_NONE;
+		}
 
 		bool changed = false;
 		if (signal_pipe[0] >= 0 && (fds[1].revents & POLLIN))
@@ -1207,6 +1237,8 @@ term_getkey (int delay)
 {
 	bool from_tty = key_buf_n == 0;
 	unsigned c = get_char (delay);
+	if (from_tty && c != CODE_NONE && c != CODE_IGNORE)
+		motion_poke ();
 
 	if (c == CODE_PASTE) {
 		free (pending_paste_text);

@@ -641,6 +641,7 @@ char *process_self_path (void);
 /* Redisplay (term_redisplay.c). */
 void term_redisplay (void);
 void redisplay_after_output (void);
+void redisplay_motion_init (void);
 void term_redraw_cursor (void);
 void term_finish (void);
 
@@ -994,6 +995,11 @@ extern Window *cur_wp, *head_wp;
 
 Window *window_find (const char *name);
 
+/* splash.c */
+void splash_fill (Buffer *bp);
+bool splash_showing (const Window *wp);
+bool splash_draw (Window *wp, size_t topline, size_t leftcol);
+
 /* winhist.c */
 void winhist_before_command (void);
 void winhist_after_command (void);
@@ -1140,6 +1146,8 @@ size_t window_cell_offset (Window *wp, size_t y, size_t x, bool *on_text);
    line, clamped to the row. */
 size_t window_row_column (Window *wp, size_t y, size_t i);
 void redisplay_init (void);
+/* A buffer was saved: its status line shows it. */
+void redisplay_note_saved (Buffer *bp);
 
 /*--------------------------------------------------------------------------
  * Minibuffer, completion, history (minibuf.c, completion.c, history.c).
@@ -1204,9 +1212,12 @@ char *minibuf_vread_completion (const char *fmt, const char *val, Completion *cp
 				const char *empty_err, const char *invalid_err, va_list ap);
 void minibuf_clear (void);
 size_t minibuf_get_height (void);
+/* Draw the echo area, or the prompt being read, again, as for a frame. */
+void minibuf_repaint (void);
 
 /* term_minibuf.c */
 void term_minibuf_write (const char *s);
+void term_minibuf_repaint (void);
 bool term_minibuf_active (void);
 void term_minibuf_enter (void);
 void term_minibuf_leave (void);
@@ -1219,6 +1230,12 @@ char *minibuf_take_paste (Keystroke key, size_t *len);
  *--------------------------------------------------------------------------*/
 
 typedef struct Picker Picker;
+
+/* A glyph (maybe "") and its colour (maybe none), as tui.h draws. */
+typedef struct {
+	const char *glyph;
+	int color;
+} TuiIcon;
 
 typedef struct {
 	char *text;		/* Matched, shown and returned. */
@@ -1251,7 +1268,14 @@ typedef struct {
 	/* Filters asynchronous candidates, on the main thread. */
 	bool (*accept_async) (const char *text, void *data);
 	void *data;
+	const char *icon;		/* Named icon (tui_icon_named) for the title. */
+	bool key_column;		/* Annotations start with keys, 12 wide. */
+	/* The icon of a candidate; by default, files' in file mode. */
+	TuiIcon (*item_icon) (const PickerItem *it, void *data);
 } PickerSpec;
+
+/* dired.c */
+int dired_line_icon (Buffer *bp, size_t lo, size_t *at, TuiIcon *icon);
 
 /* PICK_LOCATION: M-l was typed (the input is kept in `input'). */
 enum PickerResult { PICK_CANCEL, PICK_ITEM, PICK_INPUT, PICK_LOCATION };
@@ -1272,6 +1296,8 @@ void picker_free (Picker *p);
 
 char *picker_read_name (const char *prompt, StrVec *names, StrVec *annotations,
 			History *hp, bool require_match, int default_item);
+char *picker_read_name_with (const char *prompt, StrVec *names, StrVec *annotations, History *hp,
+			     bool require_match, int default_item, const char *icon, bool key_column);
 char *picker_read_file (const char *prompt, const char *initial, History *hp, bool visit);
 char *picker_read_location_file (const char *prompt, Remote **loc, const char *initial, History *hp);
 void recentf_add (const char *path);

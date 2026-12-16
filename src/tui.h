@@ -152,6 +152,7 @@ void tui_draw_overlays (void);
 typedef struct {
 	int cursor_y, cursor_x;
 	bool cursor_on, dismissed;
+	int64_t opened_at;	/* Set by the first render, for its entrance. */
 } TuiModal;
 
 /* A centered modal with a rounded frame. Reserve key and key + 1 for
@@ -304,5 +305,111 @@ enum TuiCursor tui_cursor (void);
 void tui_forget (void *data);
 /* Whether a region is at row `y', column `x'. */
 bool tui_region_at (size_t y, size_t x);
+
+/*--------------------------------------------------------------------------
+ * Motion (motion.c): a frame clock that runs only while something moves.
+ *--------------------------------------------------------------------------*/
+
+/* Whether XZile animates (the variable xzile-motion). With motion off,
+   every animation is at its end at once. */
+bool motion_on (void);
+int64_t motion_now (void);
+/* Ask, while drawing, for another frame within `ms'. */
+void motion_want (int ms);
+/* A key was pressed: what breathes wakes for a while. */
+void motion_poke (void);
+bool motion_awake (void);
+/* The ms until the frame asked for, or -1 if none was. */
+int motion_wait_ms (void);
+/* Draw a frame, with the hook the redisplay sets. */
+void motion_set_frame_hook (void (*hook) (void));
+void motion_tick (void);
+/* How far (0 to 1) an animation `duration_ms' long, started at `start',
+   has gone; it asks for frames until it ends. */
+double motion_progress (int64_t start, int duration_ms);
+/* A slow pulse from 0 to 1 and back, every `period_ms', while awake;
+   `rest' otherwise. */
+double motion_breath (int period_ms, double rest);
+/* A phase from 0 to 1, every `period_ms', for what flows; always
+   runs, so use it only while something is going on. */
+double motion_cycle (int period_ms);
+/* The bell, seen rather than heard: a flash that fades over a moment.
+   The level is 1 as it rings and 0 once it is over. */
+void motion_bell (void);
+double motion_bell_level (void);
+double tui_ease_out (double t);
+double tui_ease_in_out (double t);
+
+/* A value that eases towards its targets. */
+typedef struct {
+	double v;
+	int64_t at;
+	bool started;
+} TuiAnim;
+
+/* Move `a' towards `target' with time constant `tau_ms', and return it;
+   the first call sets it. */
+double tui_anim_to (TuiAnim *a, double target, double tau_ms);
+void tui_anim_set (TuiAnim *a, double v);
+
+/*--------------------------------------------------------------------------
+ * Ink: colours derived from the theme's faces, mixed.
+ *--------------------------------------------------------------------------*/
+
+/* No colour: what the panel or fill gives, or the default face's. */
+#define TUI_NO_COLOR (-3)
+
+/* The foreground or background of `face', or of the default face where
+   it has none; TUI_NO_COLOR if neither has one. */
+int tui_face_fg (const char *face);
+int tui_face_bg (const char *face);
+/* `t' (0 to 1) of the way from colour `a' to `b'; either may be
+   TUI_NO_COLOR, for the default face's. Where RGB is unknown, the
+   nearer one. */
+int tui_mix (int a, int b, double t);
+/* `fg', or nearer black or white, enough to be read on `bg', with a
+   contrast `ratio' (as WCAG's: 4.5 for text, 3 for large marks). */
+int tui_legible (int fg, int bg, double ratio);
+/* Draw `text' in colours `fg' and `bg' (TUI_NO_COLOR: the default
+   face's foreground; the background already in the cell). */
+int tui_put_ink (int y, int x, int w, const char *text, int fg, int bg, unsigned flags);
+/* Mix the colours of what is drawn in `r' `t' of the way to `fg' and
+   `bg' (either TUI_NO_COLOR to leave it). */
+void tui_tint (TuiRect r, int fg, int bg, double t);
+/* The colour under the cell at `y', `x' (its background). */
+int tui_cell_bg (int y, int x);
+
+/* A glyph from the Nerd Font (if the variable nerd-font is set), from
+   Unicode, or in ASCII, as the terminal can show. */
+const char *tui_glyph (const char *nerd, const char *uni, const char *ascii);
+bool tui_nerd (void);
+
+/* A key shown as a keycap: ` C-x ' on a tinted background, in the
+   accent. Returns the columns used. */
+int tui_put_keycap (int y, int x, int w, const char *keys, bool hot);
+int tui_keycap_width (const char *keys);
+/* A pill: `text' on a background `t' of the way from the panel to the
+   accent colour `accent' (a colour), rounded where the font can. */
+int tui_put_pill (int y, int x, int w, const char *text, int fg, int bg, unsigned flags);
+int tui_pill_width (const char *text);
+/* A button: `keys' in a tone (a colour; TUI_NO_COLOR for the accent)
+   and `label', on a tint; a click pushes `key'. Returns the columns
+   used, 0 if it does not fit. */
+int tui_put_button (int y, int x, int w, const char *keys, const char *label, Keystroke key, int tone);
+int tui_button_width (const char *keys, const char *label);
+
+/*--------------------------------------------------------------------------
+ * Icons (icons.c).
+ *--------------------------------------------------------------------------*/
+
+/* The icon of a file or directory, by its name; without a Nerd Font,
+   files get none. */
+TuiIcon tui_icon_for_name (const char *name, bool directory);
+/* The icon of what a buffer shows. */
+TuiIcon tui_icon_for_buffer (const Buffer *bp);
+/* An icon by what it stands for: "git", "shell", "search", "command",
+   "history", "lock", "remote", "folder", "recent", "todo", "spark",
+   "question", "replace", "key", "bell" and others. */
+TuiIcon tui_icon_named (const char *what);
 
 #endif

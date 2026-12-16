@@ -53,9 +53,19 @@ tui_modal_render (TuiModal *modal, TuiKey key, int min_width, int max_width, int
 		  TuiPanel panel, TuiNode *body)
 {
 	modal->cursor_on = false;
+	if (modal->opened_at == 0)
+		modal->opened_at = motion_now ();
+	/* The backdrop darkens, and the panel rises into place as it fades
+	   in. */
+	double in = tui_ease_out (motion_progress (modal->opened_at, 220));
 	TuiRect full = { 0, 0, (int) term_width (), (int) term_height () };
 	TuiRegionSpec back = { .key = key, .handler = dismiss_modal, .data = modal, .opaque = true };
-	tui_dim (full);
+	int under = tui_face_bg (FACE_DEFAULT);
+	if (term_get_capabilities ()->has_colors && under != TUI_NO_COLOR) {
+		tui_tint (full, under, TUI_NO_COLOR, 0.6 * in);
+		tui_tint (full, TUI_NO_COLOR, tui_mix (under, VCOLOR_RGB (0, 0, 0), 0.6), 0.5 * in);
+	} else
+		tui_dim (full);
 	tui_region (full, &back);
 	int w = MIN (full.w, MIN (MAX (full.w - 8, min_width), max_width));
 	int h = MIN (height, MAX (full.h - 2, 0));
@@ -64,8 +74,13 @@ tui_modal_render (TuiModal *modal, TuiKey key, int min_width, int max_width, int
 	panel.border_face = FACE_TUI_BORDER;
 	panel.pad_x = 1;
 	TuiRegionSpec frame = { .key = key + 1, .opaque = true };
-	tui_render (tui_clickable (&frame, tui_panel (&panel, body)),
-		    (TuiRect) { (full.w - w) / 2, (full.h - h) / 2, w, h });
+	TuiRect at = { (full.w - w) / 2, (full.h - h) / 2, w, h };
+	int rise = (int) ((1 - in) * 2 + 0.5);
+	if (at.y + rise + h <= full.h)
+		at.y += rise;
+	tui_render (tui_clickable (&frame, tui_panel (&panel, body)), at);
+	if (in < 1 && under != TUI_NO_COLOR)
+		tui_tint (at, under, under, 0.8 * (1 - in));
 	/* Resize and subprocess redraws also paint overlays between keystrokes. */
 	if (modal->cursor_on)
 		term_move ((size_t) modal->cursor_y, (size_t) modal->cursor_x);

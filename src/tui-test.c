@@ -83,6 +83,14 @@ resolve_terminal_style (const char *face_name, TerminalStyle *style)
 	return false;
 }
 
+/* No motion and no Nerd Font glyphs: what is drawn is what is checked. */
+bool
+get_variable_bool (const char *name)
+{
+	(void) name;
+	return false;
+}
+
 bool
 term_mouse_position (size_t *y, size_t *x)
 {
@@ -453,6 +461,20 @@ test_regions (void)
 	click (2, 4, KBD_MOUSE_1);
 	click (2, 4, KBD_UP_MOUSE_1);
 	CHECK (pushed == KBD_RET, "clicking the hint pushed %u", pushed);
+
+	frame (3, 30);
+	TuiHint actions[] = { hint, { "TAB", "complete", KBD_TAB }, { "C-g", "cancel", KBD_CANCEL } };
+	p.hints = actions;
+	p.nhints = 3;
+	p.title = "A long title that would hide the count";
+	p.badge = "2 of 9";
+	tui_render (tui_panel (&p, NULL), (TuiRect) { 0, 0, 30, 3 });
+	CHECK (strstr (row_text (0), "…") && strstr (row_text (0), "2 of 9"), "title is \"%s\"", row_text (0));
+	CHECK (strstr (row_text (2), "RET open") && strstr (row_text (2), "C-g cancel") &&
+	       !strstr (row_text (2), "TAB"), "narrow hints are \"%s\"", row_text (2));
+	click (2, 24, KBD_MOUSE_1);
+	click (2, 24, KBD_UP_MOUSE_1);
+	CHECK (pushed == KBD_CANCEL, "right-aligned cancel pushed %u", pushed);
 }
 
 /*--------------------------------------------------------------------------

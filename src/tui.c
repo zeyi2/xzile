@@ -614,6 +614,252 @@ tui_dim (TuiRect r)
 			scr_cells[(size_t) y * scr_cols + (size_t) x].attr.flags |= ATTR_DIM;
 }
 
+/*--------------------------------------------------------------------------
+ * Ink.
+ *--------------------------------------------------------------------------*/
+
+static int
+face_color (const char *face, bool background)
+{
+	TerminalStyle st;
+	style_for (face, 0, &st);
+	if (background ? st.has_background : st.has_foreground)
+		return background ? st.background : st.foreground;
+	return TUI_NO_COLOR;
+}
+
+int
+tui_face_fg (const char *face)
+{
+	return face_color (face, false);
+}
+
+int
+tui_face_bg (const char *face)
+{
+	return face_color (face, true);
+}
+
+int
+tui_mix (int a, int b, double t)
+{
+	if (t <= 0)
+		return a;
+	if (t >= 1)
+		return b;
+	int r1, g1, b1, r2, g2, b2;
+	if (!term_get_capabilities ()->has_colors || !color_rgb (a, &r1, &g1, &b1) || !color_rgb (b, &r2, &g2, &b2))
+		return t < 0.5 ? a : b;
+	return VCOLOR_RGB ((int) (r1 + (r2 - r1) * t + 0.5), (int) (g1 + (g2 - g1) * t + 0.5),
+			   (int) (b1 + (b2 - b1) * t + 0.5));
+}
+
+/* Relative luminance, 0 to 1, of an RGB triple. */
+static double
+luminance (int r, int g, int b)
+{
+	double c[3] = { r / 255.0, g / 255.0, b / 255.0 };
+	for (int i = 0; i < 3; i++)
+		c[i] = c[i] <= 0.04 ? c[i] / 12.92 : (c[i] + 0.055) / 1.055 * ((c[i] + 0.055) / 1.055);
+	return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+}
+
+int
+tui_legible (int fg, int bg, double ratio)
+{
+	int r1, g1, b1, r2, g2, b2;
+	if (fg == TUI_NO_COLOR)
+		fg = tui_face_fg (FACE_DEFAULT);
+	if (bg == TUI_NO_COLOR)
+		bg = tui_face_bg (FACE_DEFAULT);
+	if (!color_rgb (fg, &r1, &g1, &b1) || !color_rgb (bg, &r2, &g2, &b2))
+		return fg;
+	double lb = luminance (r2, g2, b2);
+	int toward = lb > 0.35 ? VCOLOR_RGB (0, 0, 0) : VCOLOR_RGB (255, 255, 255);
+	int c = fg;
+	for (double t = 0; t <= 1.0; t += 0.1) {
+		c = tui_mix (fg, toward, t);
+		int r, g, b;
+		color_rgb (c, &r, &g, &b);
+		double lf = luminance (r, g, b);
+		double hi = MAX (lf, lb), lo = MIN (lf, lb);
+		if ((hi + 0.05) / (lo + 0.05) >= ratio)
+			break;
+	}
+	return c;
+}
+
+int
+tui_put_ink (int y, int x, int w, const char *text, int fg, int bg, unsigned flags)
+{
+	if (w <= 0 || !on_screen (y, x))
+		return 0;
+	if (bg == TUI_NO_COLOR)
+		bg = tui_cell_bg (y, x);
+	if (bg == TERM_COLOR_DEFAULT)
+		bg = TUI_NO_COLOR;
+	TerminalStyle st;
+	style_for (NULL, flags, &st);
+	if (fg != TUI_NO_COLOR) {
+		st.has_foreground = true;
+		st.foreground = fg;
+	}
+	if (bg != TUI_NO_COLOR) {
+		st.has_background = true;
+		st.background = bg;
+	}
+	return put_styled (y, x, w, text, &st, flags);
+}
+
+/* The colour a cell shows for `c', its default resolved. */
+static int
+resolve_cell_color (int c, bool background)
+{
+	if (c != TERM_COLOR_DEFAULT)
+		return c;
+	TerminalStyle st;
+	if (resolve_terminal_style (FACE_DEFAULT, &st) && (background ? st.has_background : st.has_foreground))
+		return background ? st.background : st.foreground;
+	return TERM_COLOR_DEFAULT;
+}
+
+int
+tui_cell_bg (int y, int x)
+{
+	if (!on_screen (y, x))
+		return TUI_NO_COLOR;
+	const Attr *a = &scr_cells[(size_t) y * scr_cols + (size_t) x].attr;
+	return resolve_cell_color ((a->flags & ATTR_REVERSE) ? a->fg : a->bg, !(a->flags & ATTR_REVERSE));
+}
+
+void
+tui_tint (TuiRect r, int fg, int bg, double t)
+{
+	if (t <= 0)
+		return;
+	for (int y = MAX (r.y, 0); y < r.y + r.h && y < (int) scr_rows; y++)
+		for (int x = MAX (r.x, 0); x < r.x + r.w && x < (int) scr_cols; x++) {
+			Attr *a = &scr_cells[(size_t) y * scr_cols + (size_t) x].attr;
+			bool rev = (a->flags & ATTR_REVERSE) != 0;
+			int *shown_fg = rev ? &a->bg : &a->fg, *shown_bg = rev ? &a->fg : &a->bg;
+			if (fg != TUI_NO_COLOR)
+				*shown_fg = tui_mix (resolve_cell_color (*shown_fg, rev), fg, t);
+			if (bg != TUI_NO_COLOR)
+				*shown_bg = tui_mix (resolve_cell_color (*shown_bg, !rev), bg, t);
+		}
+}
+
+bool
+tui_nerd (void)
+{
+	return tui_unicode () && !term_get_capabilities ()->gui && get_variable_bool ("nerd-font");
+}
+
+const char *
+tui_glyph (const char *nerd, const char *uni, const char *ascii)
+{
+	if (nerd != NULL && tui_nerd ())
+		return nerd;
+	return tui_unicode () ? uni : ascii;
+}
+
+/* The accent: the key face's colour. */
+static int
+accent (void)
+{
+	int c = tui_face_fg (FACE_TUI_KEY);
+	return c != TUI_NO_COLOR ? c : tui_face_fg (FACE_DEFAULT);
+}
+
+int
+tui_keycap_width (const char *keys)
+{
+	return tui_width (keys, strlen (keys)) + 2;
+}
+
+int
+tui_put_keycap (int y, int x, int w, const char *keys, bool hot)
+{
+	if (w <= 0 || !on_screen (y, x))
+		return 0;
+	int under = tui_cell_bg (y, x);
+	int acc = accent ();
+	int bg = tui_mix (under, acc, hot ? 0.42 : 0.2);
+	if (!term_get_capabilities ()->has_colors) {
+		int n = tui_put (y, x, w, "[", NULL, 0);
+		n += tui_put (y, x + n, w - n, keys, FACE_TUI_KEY, TUI_BOLD);
+		return n + tui_put (y, x + n, w - n, "]", NULL, 0);
+	}
+	int n = tui_put_ink (y, x, w, " ", acc, bg, 0);
+	n += tui_put_ink (y, x + n, w - n, keys, hot ? tui_mix (acc, tui_face_fg (FACE_TUI_TITLE), 0.5) : acc, bg,
+			  TUI_BOLD);
+	return n + tui_put_ink (y, x + n, w - n, " ", acc, bg, 0);
+}
+
+static bool
+button_event (const TuiEvent *ev, void *data)
+{
+	(void) data;
+	if (ev->kind != TUI_PRESS)
+		return ev->kind != TUI_WHEEL;
+	pushkey ((Keystroke) ev->a);
+	return true;
+}
+
+int
+tui_button_width (const char *keys, const char *label)
+{
+	return tui_width (keys, strlen (keys)) + (label != NULL && *label ? tui_width (label, strlen (label)) + 1 : 0) + 2;
+}
+
+int
+tui_put_button (int y, int x, int w, const char *keys, const char *label, Keystroke key, int tone)
+{
+	int need = tui_button_width (keys, label);
+	if (w < need || !on_screen (y, x))
+		return 0;
+	TuiKey rk = TUI_KEY (0x7d, (uintptr_t) key);
+	bool hot = tui_hovered (rk);
+	int under = tui_cell_bg (y, x);
+	if (tone == TUI_NO_COLOR)
+		tone = accent ();
+	int bg = tui_mix (under, tone, hot ? 0.45 : 0.2);
+	int kfg = tui_legible (tone, bg, 4.5);
+	int lfg = tui_legible (tui_face_fg (FACE_DEFAULT), bg, 4.5);
+	int n = tui_put_ink (y, x, w, " ", kfg, bg, 0);
+	n += tui_put_ink (y, x + n, w - n, keys, kfg, bg, TUI_BOLD);
+	if (label != NULL && *label) {
+		n += tui_put_ink (y, x + n, w - n, " ", lfg, bg, 0);
+		n += tui_put_ink (y, x + n, w - n, label, lfg, bg, hot ? TUI_UNDERLINE : 0);
+	}
+	n += tui_put_ink (y, x + n, w - n, " ", lfg, bg, 0);
+	TuiRegionSpec spec = { rk, button_event, NULL, 0, (long) key, 0, TUI_CURSOR_POINTER, true };
+	tui_region ((TuiRect) { x, y, n, 1 }, &spec);
+	return n;
+}
+
+int
+tui_pill_width (const char *text)
+{
+	return tui_width (text, strlen (text)) + 2;
+}
+
+int
+tui_put_pill (int y, int x, int w, const char *text, int fg, int bg, unsigned flags)
+{
+	if (w <= 0 || !on_screen (y, x))
+		return 0;
+	int under = tui_cell_bg (y, x);
+	if (tui_nerd () && term_get_capabilities ()->has_colors) {
+		int n = tui_put_ink (y, x, w, "\xee\x82\xb6", bg, under, 0);
+		n += tui_put_ink (y, x + n, w - n - 1, text, fg, bg, flags);
+		return n + tui_put_ink (y, x + n, w - n, "\xee\x82\xb4", bg, under, 0);
+	}
+	int n = tui_put_ink (y, x, w, " ", fg, bg, flags);
+	n += tui_put_ink (y, x + n, w - n - 1, text, fg, bg, flags);
+	return n + tui_put_ink (y, x + n, w - n, " ", fg, bg, flags);
+}
+
 void
 tui_clear (TuiRect r, const char *face)
 {
@@ -1266,7 +1512,7 @@ paint_spans (const TuiNode *n, int y, int x)
 	if (cut && w > 0) {
 		/* A wide character may have left a gap before the ellipsis. */
 		while (pos < w - 1)
-			pos += tui_put (y, x + pos, 1, " ", last_face, last_flags);
+			pos += MAX (tui_put (y, x + pos, 1, " ", last_face, last_flags), 1);
 		pos += tui_put (y, x + pos, 1, ellipsis, last_face, last_flags);
 	}
 	while (pos < w)
@@ -1281,6 +1527,28 @@ hint_event (const TuiEvent *ev, void *data)
 		return false;
 	pushkey ((Keystroke) ev->a);
 	return true;
+}
+
+static void
+paint_hint (const TuiHint *hint, int y, int x, const char *border)
+{
+	TuiKey key = TUI_KEY (0x7e, (uintptr_t) hint->key);
+	bool hot = tui_hovered (key);
+	int kw = tui_width (hint->keys, strlen (hint->keys));
+	int lw = tui_width (hint->label, strlen (hint->label));
+	tui_put (y, x, 1, " ", border, 0);
+	tui_put (y, x + 1, kw, hint->keys, FACE_TUI_KEY, TUI_BOLD | (hot ? TUI_UNDERLINE : 0));
+	tui_put (y, x + 1 + kw, 1, " ", FACE_TUI_MUTED, 0);
+	tui_put (y, x + 2 + kw, lw, hint->label, hot ? FACE_TUI_TITLE : FACE_TUI_MUTED, hot ? TUI_UNDERLINE : 0);
+	tui_put (y, x + 2 + kw + lw, 1, " ", border, 0);
+	TuiRegionSpec spec = { key, hint_event, NULL, 0, (long) hint->key, 0, TUI_CURSOR_POINTER, true };
+	tui_region ((TuiRect) { x + 1, y, kw + 1 + lw, 1 }, &spec);
+}
+
+static int
+hint_width (const TuiHint *hint)
+{
+	return tui_width (hint->keys, strlen (hint->keys)) + tui_width (hint->label, strlen (hint->label)) + 3;
 }
 
 static void
@@ -1324,29 +1592,32 @@ paint_border (const TuiNode *n, int y, int x)
 	}
 	if (p->title != NULL && p->title[0] != '\0' && right > 4) {
 		tui_put (y, x + 2, 1, " ", bf, 0);
-		int tw = tui_put (y, x + 3, right - 4, p->title, FACE_TUI_TITLE, TUI_BOLD);
+		bool cut = tui_width (p->title, strlen (p->title)) > right - 4;
+		int tw = tui_put (y, x + 3, right - 4 - cut, p->title, FACE_TUI_TITLE, TUI_BOLD);
+		if (cut)
+			tw += tui_put (y, x + 3 + tw, 1, u ? "…" : "~", FACE_TUI_TITLE, TUI_BOLD);
 		tui_put (y, x + 3 + tw, 1, " ", bf, 0);
 	}
 
-	/* Key hints in the bottom border, each clickable, as many as fit. */
-	int col = 2, room = w - 4;
-	for (size_t i = 0; i < p->nhints; i++) {
-		const TuiHint *hint = &p->hints[i];
-		int kw = tui_width (hint->keys, strlen (hint->keys));
-		int lw = tui_width (hint->label, strlen (hint->label));
-		int need = kw + 1 + lw + 2;
-		if (col - 2 + need > room)
-			break;
-		TuiKey key = TUI_KEY (0x7e, (uintptr_t) hint->key);
-		bool hot = tui_hovered (key);
-		int y1 = y + ht - 1;
-		tui_put (y1, x + col, 1, " ", bf, 0);
-		tui_put (y1, x + col + 1, kw, hint->keys, FACE_TUI_KEY, hot ? TUI_UNDERLINE : 0);
-		tui_put (y1, x + col + 1 + kw, 1, " ", FACE_TUI_MUTED, 0);
-		tui_put (y1, x + col + 2 + kw, lw, hint->label, hot ? FACE_TUI_TITLE : FACE_TUI_MUTED, 0);
-		tui_put (y1, x + col + 2 + kw + lw, 1, " ", bf, 0);
-		TuiRegionSpec spec = { key, hint_event, NULL, 0, (long) hint->key, 0, TUI_CURSOR_POINTER, true };
-		tui_region ((TuiRect) { x + col + 1, y1, kw + 1 + lw, 1 }, &spec);
+	/* Keep the escape route visible before spending space on secondary actions. */
+	int col = 2, end = w - 2, bottom = y + ht - 1;
+	size_t count = p->nhints;
+	if (count > 1 && p->hints[count - 1].key == KBD_CANCEL) {
+		const TuiHint *cancel = &p->hints[--count];
+		int cw = hint_width (cancel);
+		if (hint_width (p->hints) + cw <= end - col) {
+			end -= cw;
+			paint_hint (cancel, bottom, x + end, bf);
+		}
+	}
+	for (size_t i = 0; i < count; i++) {
+		int need = hint_width (&p->hints[i]);
+		int gap = col > 2 && col + need < end;
+		if (col + need > end)
+			continue;
+		if (gap)
+			tui_put (bottom, x + col++, 1, u ? "·" : "|", bf, 0);
+		paint_hint (&p->hints[i], bottom, x + col, bf);
 		col += need;
 	}
 }

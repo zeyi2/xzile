@@ -2170,6 +2170,10 @@ read_key (int delay)
 			return KBD_NOKEY;
 
 		int64_t now = monotonic_ms ();
+		if (motion_wait_ms () == 0) {
+			motion_tick ();
+			continue;
+		}
 		if (bell_until != 0 && now >= bell_until) {
 			bell_until = 0;
 			render ();
@@ -2184,6 +2188,8 @@ read_key (int delay)
 			timeout = MIN (timeout, 10);
 		if (bell_until != 0)
 			timeout = MIN (timeout, bell_until - now);
+		if (motion_wait_ms () > 0)
+			timeout = MIN (timeout, motion_wait_ms ());
 		SDL_WaitEventTimeout (NULL, (int) MAX (timeout, 1));
 	}
 }
@@ -2200,6 +2206,8 @@ term_getkey (int delay)
 {
 	bool from_window;
 	Keystroke key = next_key (delay, &from_window);
+	if (from_window && key != KBD_NOKEY)
+		motion_poke ();
 	if (key != 033)
 		return key;
 
