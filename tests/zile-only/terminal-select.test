@@ -31,7 +31,12 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/xzile-select.XXXXXX") || exit 1
 trap 'rm -rf "$work"' EXIT
 H=$work/home
 mkdir "$H"
-printf '(setq select-enable-clipboard nil)\n' > "$H/.xzile"
+cat > "$H/.xzile" <<'EOF'
+(setq select-enable-clipboard nil)
+(define-theme "test" :variant "dark")
+(theme-set-face "test" "default" :fg "#abcdef" :bg "#123456")
+(load-theme "test")
+EOF
 
 fail () {
 	printf '%s\n' "$*"
@@ -45,6 +50,7 @@ fail () {
 cat > "$work/drive.py" <<'PY'
 import fcntl, os, pty, select, struct, sys, termios, time
 editor, mouse = sys.argv[1:3]
+output = bytearray()
 pid, fd = pty.fork()
 if pid == 0:
     os.execv(editor, [editor, 'out.txt'])
@@ -59,8 +65,10 @@ def pump(secs):
             return True
         if select.select([fd], [], [], left)[0]:
             try:
-                if not os.read(fd, 65536):
+                data = os.read(fd, 65536)
+                if not data:
                     return False
+                output.extend(data)
             except OSError:
                 return False
 
@@ -70,7 +78,11 @@ def keys(s, secs=0.3):
 
 pump(1)
 keys(b'\x1bxterm\r\x01\x0b')
-keys(b'sh -c "printf \'hello world\\nsecond line\\n\'; read x"\r', 1)
+keys(b'sh -c "printf \'hello world\\nsecond line\\n\\033[31mR\\033[0mN\\033[44mB\\n\'; read x"\r', 1)
+# Default channels inherit the theme; explicit ANSI colors override only their channel.
+assert b'\x1b[0;31;48;2;18;52;86mR' in output, 'missing themed background'
+assert b'\x1b[0;38;2;171;205;239;48;2;18;52;86mN' in output, 'reset lost theme'
+assert b'\x1b[0;38;2;171;205;239;44mB' in output, 'missing themed foreground'
 for report in mouse.split(','):
     what, row, col = report.split()
     cb, final = {'press': (0, 'M'), 'drag': (32, 'M'), 'release': (0, 'm')}[what]
@@ -86,7 +98,7 @@ PY
 
 run () {
 	rm -f "$work/out.txt"
-	errors=$(cd "$work" && HOME=$H TERM=xterm python3 drive.py "$XZILE" "$1" 2>&1)
+	errors=$(cd "$work" && HOME=$H TERM=xterm-256color COLORTERM=truecolor python3 drive.py "$XZILE" "$1" 2>&1)
 	[ $? -eq 0 ] || fail "editor failed: $errors"
 }
 

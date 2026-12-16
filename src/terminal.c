@@ -353,14 +353,18 @@ clear_selection (Shell *sh)
 
 static bool tracks_mouse (const Window *wp);
 static void
-put_vcell (const VCell *c, bool link, bool selected)
+put_vcell (const VCell *c, bool link, bool selected, const TerminalStyle *base)
 {
 	VAttr a = c->attr;
+	if (a.fg == VCOLOR_DEFAULT && base->has_foreground)
+		a.fg = base->foreground;
+	if (a.bg == VCOLOR_DEFAULT && base->has_background)
+		a.bg = base->background;
 	term_set_vattr (&a);
 	if (selected)
 		term_apply_face (FACE_REGION);
 	else if (link)
-		term_mark_link (a.fg == VCOLOR_DEFAULT && !(a.flags & VATTR_REVERSE));
+		term_mark_link (c->attr.fg == VCOLOR_DEFAULT && !(a.flags & VATTR_REVERSE));
 	if (c->cp == ' ' || c->cp == 0 || (a.flags & VATTR_INVISIBLE))
 		term_addch (' ');
 	else {
@@ -395,6 +399,9 @@ shell_draw (Window *wp, size_t topline, size_t leftcol)
 	}
 
 	int vrows = vterm_rows (sh->vt), vcols = vterm_cols (sh->vt);
+	/* Resolve at paint time so scrollback follows theme changes too. */
+	TerminalStyle base = { 0 };
+	resolve_terminal_style (FACE_DEFAULT, &base);
 	termimg_scan (sh->vt, topline, leftcol, (int) MIN ((size_t) vrows, wp->eheight), (int) MIN ((size_t) vcols, wp->ewidth));
 	/* References are shown as links, unless the program reads the mouse. */
 	bool links = !tracks_mouse (wp) && references_followable (wp->bp);
@@ -411,7 +418,7 @@ shell_draw (Window *wp, size_t topline, size_t leftcol)
 				if (c->width == 0)
 					continue;
 				if (c->width == 2 && x + 1 >= wp->ewidth) {
-					term_attrset (FONT_NORMAL);
+					term_apply_style (&base);
 					term_addch (' ');
 					continue;
 				}
@@ -427,11 +434,11 @@ shell_draw (Window *wp, size_t topline, size_t leftcol)
 					text.cp = vterm_cell_char (sh->vt, c);
 					c = &text;
 				}
-				put_vcell (c, links && link_col[x], selected);
+				put_vcell (c, links && link_col[x], selected, &base);
 				if (c->width == 2)
 					x++;
 			}
-		term_attrset (FONT_NORMAL);
+		term_apply_style (&base);
 		for (; x < wp->ewidth; x++)
 			term_addch (' ');
 	}
