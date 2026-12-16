@@ -600,6 +600,58 @@ F_mouse_set_point (long uniarg, Args *args)
 	return true;
 }
 
+static int drag_direction;
+static int64_t drag_start, drag_next;
+static int drag_remainder;
+
+/* Accumulate fractional rows so the speed ramps from 1x to 2x over
+   1.5 seconds instead of doubling at a single threshold. */
+long
+selection_step (int64_t elapsed_ms, int *remainder)
+{
+	if (elapsed_ms <= 500 || cur_wp->eheight < 8) {
+		*remainder = 0;
+		return 1;
+	}
+	*remainder += MIN (elapsed_ms - 500, 1500);
+	if (*remainder < 1500)
+		return 1;
+	*remainder -= 1500;
+	return 2;
+}
+
+/* A stationary pointer produces no motion events. Keep point on the
+   same edge as the viewport advances by visual rows. */
+int
+window_drag_delay (void)
+{
+	if (!drag_direction)
+		return -1;
+	if (!cur_bp->mark_active || !cur_wp->eheight ||
+	    (drag_direction < 0 ? window_top_visible (cur_wp) : window_bottom_visible (cur_wp))) {
+		drag_direction = 0;
+		return -1;
+	}
+	int64_t now = monotonic_ms ();
+	if (now >= drag_next) {
+		long rows = drag_direction * selection_step (now - drag_start, &drag_remainder);
+		bool moved_all = window_move_rows (cur_wp, rows);
+		window_set_top (cur_wp, drag_direction < 0 ? 0 : cur_wp->eheight - 1);
+		if (!moved_all) {
+			drag_direction = 0;
+			return -1;
+		}
+		drag_next = now + 40;
+	}
+	return (int) (drag_next - now);
+}
+
+void
+window_stop_drag (void)
+{
+	drag_direction = 0;
+}
+
 static bool
 F_mouse_drag_region (long uniarg, Args *args)
 {
@@ -623,6 +675,19 @@ F_mouse_drag_region (long uniarg, Args *args)
 		cur_bp->mark_active = true;
 	}
 	move_point_to_cell (y, x);
+	int direction = 0;
+	if (cur_wp->eheight && !preview_showing (cur_bp)) {
+		if (y == 0)
+			direction = -1;
+		else if (y >= cur_wp->eheight - 1)
+			direction = 1;
+	}
+	if (direction != drag_direction) {
+		drag_direction = direction;
+		drag_start = monotonic_ms ();
+		drag_remainder = 0;
+		drag_next = drag_start + 100;
+	}
 	return true;
 }
 

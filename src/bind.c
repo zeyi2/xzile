@@ -230,10 +230,16 @@ get_key_sequence (KeyVec *keys)
 		if (buffers_check_disk (all) && (thisflag & FLAG_NEED_RESYNC))
 			window_resync (cur_wp);
 		lsp_idle ();
-		key = getkey (term_input_eof () ? GETKEY_DEFAULT : 1000);
+		int delay;
+		do {
+			delay = window_drag_delay ();
+			key = getkey (delay >= 0 ? delay : term_input_eof () ? GETKEY_DEFAULT : 1000);
+		} while (key == KBD_NOKEY && delay >= 0);
 		if (key != KBD_NOKEY)
 			break;
 	}
+	if (key != KBD_DRAG_MOUSE_1)
+		window_stop_drag ();
 	kv_push (keys, key);
 	LispFunc *f;
 	while (lookup_keys (keys, &f) == LOOKUP_PREFIX) {
@@ -431,6 +437,28 @@ take_mouse_command (void)
 	return name;
 }
 
+/* Terminals report repeats as individual keys, without a key-up event.
+   Only accelerate live input; macros and prefix counts must stay exact. */
+static long
+selection_repeat (const LispFunc *f, const KeyVec *keys)
+{
+	static int64_t start, previous;
+	static int remainder;
+	static Keystroke key;
+	if (!cur_bp->mark_active || keys->n != 1 || command_depth ||
+	    (lastflag & FLAG_DEFINING_MACRO) ||
+	    (!str_eq (f->name, "next-line") && !str_eq (f->name, "previous-line"))) {
+		key = KBD_NOKEY;
+		return last_uniarg;
+	}
+	int64_t now = monotonic_ms ();
+	if (key != keys->v[0] || last_command () != f || now - previous > 120)
+		start = now;
+	key = keys->v[0];
+	previous = now;
+	return selection_step (now - start, &remainder);
+}
+
 void
 get_and_run_command (void)
 {
@@ -485,7 +513,7 @@ run:
 			call_command (f, last_uniarg, NULL);
 		else {
 			Args *args = args_new ();
-			call_command (f, last_uniarg, args);
+			call_command (f, selection_repeat (f, &keys), args);
 			args_free (args);
 		}
 		winhist_after_command ();

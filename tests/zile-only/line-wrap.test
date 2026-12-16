@@ -358,6 +358,92 @@ def test_sigwinch_wrap(scr, keys, mouse, winsz):
     check(scr.row(0).startswith('L01:'), 'SIGWINCH shifted top off L01: %r' % scr.row(0))
 run('t5', t5, 14, 80, test_sigwinch_wrap)
 
+# Hold at either edge without sending more motion reports.
+def test_drag_scroll(scr, keys, mouse, winsz):
+    def thumb():
+        return [scr.cells[r][-1] for r in range(12)]
+    initial = thumb()
+    mouse(0, 0, 2)
+    mouse(32, 3, 11, wait=0.6)
+    down = scr.row(0)[:4]
+    check(down > 'L03:', 'drag stalled at bottom: %r' % down)
+    check(thumb() != initial, 'scroll thumb did not move')
+    mouse(32, 3, 5)
+    down = scr.row(0)[:4]
+    keys('', 0.2)
+    check(scr.row(0).startswith(down), 'drag kept scrolling inside window')
+    mouse(32, 3, 0, wait=0.3)
+    up = scr.row(0)[:4]
+    check(up < down, 'drag stalled at top: %r' % up)
+    mouse(0, 3, 0, release=True)
+    up = scr.row(0)[:4]
+    keys('', 0.2)
+    check(scr.row(0).startswith(up), 'drag kept scrolling after release')
+    keys('\x18\x18')
+    check(scr.row(scr.y).startswith('L03:') and scr.x == 0, 'drag lost selection anchor')
+    mouse(0, 0, 5)
+    mouse(32, 0, 0, wait=0.9)
+    mouse(0, 0, 0, release=True)
+    check(scr.row(0).startswith('L01:') and scr.y == 0, 'drag did not stop at buffer start')
+    mouse(0, 0, 2)
+    mouse(32, 0, 12, wait=1.5)
+    mouse(0, 0, 12, release=True)
+    check(scr.row(10).startswith('L29:') or scr.row(11).startswith('L29:'),
+          'drag did not stop at buffer end: %r' % scr.row(0))
+    keys('\x1b<\x00\x0e\x0e\x10')
+    check(scr.row(scr.y).startswith('L02:'), 'keyboard selection movement failed')
+    keys('\x18\x18')
+    check(scr.row(scr.y).startswith('L01:'), 'keyboard selection lost anchor')
+run('drag', t4, 14, 80, test_drag_scroll)
+
+def test_selection_speed(scr, keys, mouse, winsz):
+    def line(r):
+        return int(scr.row(r)[1:5])
+    def repeat(key, n):
+        for _ in range(n):
+            keys(key, 0.04)
+
+    mouse(0, 0, 2)
+    mouse(32, 0, 11, wait=0.4)
+    first = line(0)
+    keys('', 0.4)
+    middle = line(0)
+    keys('', 0.4)
+    last = line(0)
+    check(last - middle > first and 28 <= last <= 38,
+          'unexpected mouse ramp: %r' % [first, middle, last])
+    mouse(32, 0, 0, wait=0.2)
+    check(0 < last - line(0) < 10, 'mouse did not slow on reversal')
+    mouse(0, 0, 0, release=True)
+    keys('\x07\x1b<')
+    repeat('\x0e', 18)
+    check(line(scr.y) == 19, 'normal navigation accelerated')
+    keys('\x00')
+    repeat('\x0e', 10)
+    check(line(scr.y) == 29, 'short selection accelerated')
+    repeat('\x0e', 16)
+    end = line(scr.y)
+    check(45 < end <= 51, 'unexpected C-SPC C-n ramp: %d' % end)
+    keys('\x10', 0.04)
+    check(line(scr.y) == end - 1, 'C-p did not slow on reversal')
+    repeat('\x10', 25)
+    back = line(scr.y)
+    check(26 < end - back <= 32, 'unexpected C-SPC C-p ramp')
+    keys('', 0.25)
+    keys('\x10')
+    check(line(scr.y) == back - 1, 'single step after pause accelerated')
+    keys('\x18\x18')
+    check(line(scr.y) == 19, 'acceleration moved the mark')
+    repeat('\x1b[B', 52)
+    before = line(scr.y)
+    keys('\x1b[B', 0.04)
+    check(line(scr.y) == before + 2, 'down arrow did not respect the two-row cap')
+    keys('\x157\x0e')
+    check(line(scr.y) == before + 9, 'explicit line count changed during selection')
+    repeat('\x1b[A', 26)
+    check(line(scr.y) < before + 9 - 26, 'up arrow did not accelerate')
+run('speed', ''.join('L%04d: text\n' % i for i in range(1, 501)), 14, 80, test_selection_speed)
+
 if failed:
     print('\n'.join(failed))
     sys.exit(1)
