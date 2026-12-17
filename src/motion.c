@@ -26,14 +26,14 @@
    Two kinds of motion: transitions, which run at about 60 frames a
    second for a few hundred milliseconds after an event, and breathing,
    slow pulses of a few accents at about 14 frames a second, which stop
-   once no key has been pressed for half a minute. */
+   after a few seconds without input. */
 
 #include "xzile.h"
 #include "tui.h"
 
 #define FRAME_MS 16
 #define BREATH_FRAME_MS 70
-#define AWAKE_MS 30000
+#define AWAKE_MS 5000
 /* The longest step an animation takes in one frame, so that nothing
    jumps after a pause. */
 #define MAX_STEP_MS 40

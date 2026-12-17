@@ -1,0 +1,67 @@
+#!/bin/sh
+# Terminal motion defaults and input while the display is stalled.
+
+command -v python3 >/dev/null 2>&1 || exit 0
+
+python3 - "$XZILE" <<'PY'
+import fcntl, os, pty, select, struct, subprocess, sys, tempfile, termios, time
+from pathlib import Path
+
+editor = os.path.abspath(sys.argv[1])
+
+def read_for(fd, seconds):
+    end = time.monotonic() + seconds
+    data = bytearray()
+    while select.select([fd], [], [], max(0, end - time.monotonic()))[0]:
+        data.extend(os.read(fd, 65536))
+        if time.monotonic() >= end:
+            break
+    return data
+
+def check(home, ssh, setting, moving, stall=False):
+    env = dict(os.environ, HOME=home, TERM='xterm-256color', COLORTERM='truecolor')
+    for key in ('SSH_TTY', 'SSH_CONNECTION', 'XZILE_SESSION'):
+        env.pop(key, None)
+    if ssh:
+        env[ssh] = 'test'
+    Path(home, '.xzile').write_text("(load-theme 'xzile-dark)\n(setq select-enable-clipboard nil)\n" + setting)
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 0, 0))
+    args = [editor, 'out.txt'] if stall else [editor]
+    p = subprocess.Popen(args, cwd=home, env=env, stdin=slave, stdout=slave, stderr=slave)
+    try:
+        assert select.select([master], [], [], 5)[0], 'no startup output'
+        read_for(master, .5)
+        if not stall:
+            frames = read_for(master, .5).count(b'\033[?2026l')
+            assert p.poll() is None and (frames > 0) == moving, (ssh, setting, frames)
+            return
+
+        # Stop consuming output. Wake the status bar and fill the PTY
+        # with redraws, then check the save *before* reading again.
+        os.write(master, b'a')
+        for _ in range(12):
+            os.write(master, b'\x0c')
+            time.sleep(.04)
+        os.write(master, b'fter\x18\x13')
+        saved = Path(home, 'out.txt')
+        end = time.monotonic() + 3
+        while not (saved.exists() and saved.read_bytes().strip() == b'after'):
+            assert time.monotonic() < end, 'display blocked editing or saving'
+            time.sleep(.02)
+        data = read_for(master, 1)
+        assert b'after' in data, 'latest edit missing after output resumed'
+        assert data.count(b'\033[?2026h') == data.count(b'\033[?2026l'), 'incomplete frame'
+    finally:
+        p.kill()
+        p.wait()
+        os.close(master)
+        os.close(slave)
+
+with tempfile.TemporaryDirectory() as home:
+    check(home, None, '', True)
+    check(home, 'SSH_CONNECTION', '', False)
+    check(home, 'SSH_TTY', '', False)
+    check(home, 'SSH_TTY', '(setq xzile-motion t)\n', True)
+    check(home, None, '', True, stall=True)
+PY

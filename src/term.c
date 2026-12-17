@@ -23,6 +23,7 @@
 #include "tui.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <termios.h>
@@ -135,14 +136,26 @@ static bool mouse_to_shell;	/* It was pressed in a program reading the mouse. */
  * Low-level output.
  *--------------------------------------------------------------------------*/
 
+/* Keep at most one frame in flight. It can end mid-escape or mid-UTF-8,
+   so finish it before sending anything else. Later refreshes coalesce
+   in scr_cells; phys describes the end of this frame. */
+static StrBuf output;
+static size_t sent;
+static bool tty_out;
+
 static void
 write_all_fd (int fd, const char *s, size_t len)
 {
 	while (len > 0) {
 		ssize_t n = write (fd, s, len);
 		if (n < 0) {
-			if (errno == EINTR || errno == EAGAIN)
+			if (errno == EINTR)
 				continue;
+			if (errno == EAGAIN) {
+				struct pollfd out = { fd, POLLOUT, 0 };
+				if (poll (&out, 1, -1) > 0 || errno == EINTR)
+					continue;
+			}
 			return;
 		}
 		s += n;
@@ -150,17 +163,59 @@ write_all_fd (int fd, const char *s, size_t len)
 	}
 }
 
-static void
-out_str (const char *s)
+/* stdout can share its file status flags with stdin and the shell.
+   Restore them before handling suspension or reading another key. */
+static bool
+flush_frame (StrBuf *frame)
 {
-	write_all_fd (TERM_OUT, s, strlen (s));
+	bool ok = true;
+	sigset_t mask, old;
+	sigemptyset (&mask);
+	sigaddset (&mask, SIGTSTP);
+	sigprocmask (SIG_BLOCK, &mask, &old);
+	if (frame != NULL) {
+		sb_free (&output);
+		output = *frame;
+		sent = 0;
+	}
+	int flags = fcntl (TERM_OUT, F_GETFL);
+	if (flags < 0 || fcntl (TERM_OUT, F_SETFL, flags | O_NONBLOCK) < 0) {
+		write_all_fd (TERM_OUT, output.s + sent, output.len - sent);
+		sent = output.len;
+	} else {
+		ssize_t n = write (TERM_OUT, output.s + sent, output.len - sent);
+		if (n > 0)
+			sent += (size_t) n;
+		else if (n < 0 && errno != EAGAIN && errno != EINTR) {
+			phys_valid = false;
+			ok = false;
+			sent = output.len;
+		}
+		fcntl (TERM_OUT, F_SETFL, flags);
+	}
+	if (sent == output.len) {
+		sb_free (&output);
+		sent = 0;
+	}
+	sigprocmask (SIG_SETMASK, &old, NULL);
+	return ok && output.len == 0;
 }
 
 /* Send bytes to the terminal outside the screen model. */
 void
 term_write_raw (const char *s, size_t len)
 {
+	if (sent < output.len) {
+		write_all_fd (TERM_OUT, output.s + sent, output.len - sent);
+		sent = output.len;
+	}
 	write_all_fd (TERM_OUT, s, len);
+}
+
+static void
+out_str (const char *s)
+{
+	term_write_raw (s, strlen (s));
 }
 
 static void
@@ -397,6 +452,9 @@ void
 term_init (void)
 {
 	tty_in = isatty (TERM_IN) && tcgetattr (TERM_IN, &orig_termios) == 0;
+	tty_out = isatty (TERM_OUT);
+	if (getenv ("SSH_CONNECTION") != NULL || getenv ("SSH_TTY") != NULL)
+		set_variable ("xzile-motion", "nil");
 
 	cloexec_pipe (signal_pipe, true);
 
@@ -564,7 +622,7 @@ add_sgr (StrBuf *sb, Attr a)
 void
 term_refresh (void)
 {
-	if (!initialized)
+	if (!initialized || sent < output.len)
 		return;
 
 	/* Frames come often while something moves: write nothing when
@@ -629,8 +687,12 @@ term_refresh (void)
 	last_x = scr_x;
 	last_visible = scr_cursor_visible;
 	sb_addf (&sb, "\033[%zu;%zuH%s\033[?2026l", scr_y + 1, scr_x + 1, scr_cursor_visible ? "\033[?25h" : "");
-	write_all_fd (TERM_OUT, sb.s, sb.len);
-	sb_free (&sb);
+	if (tty_out)
+		flush_frame (&sb);
+	else {
+		write_all_fd (TERM_OUT, sb.s, sb.len);
+		sb_free (&sb);
+	}
 }
 
 
@@ -722,16 +784,17 @@ read_byte (int delay)
 			}
 		}
 
-		struct pollfd fds[2 + MAX_PROCESS_FDS] = {
+		struct pollfd fds[3 + MAX_PROCESS_FDS] = {
 			{ TERM_IN, POLLIN, 0 },
 			{ signal_pipe[0], POLLIN, 0 },
+			{ sent < output.len ? TERM_OUT : -1, POLLOUT, 0 },
 		};
-		size_t nproc = process_poll_fds (fds + 2, MAX_PROCESS_FDS);
+		size_t nproc = process_poll_fds (fds + 3, MAX_PROCESS_FDS);
 		if (signal_pipe[0] < 0)
 			fds[1].fd = -1;
 		if (input_eof)
 			fds[0].fd = -1;
-		int r = poll (fds, (nfds_t) (2 + nproc), timeout);
+		int r = poll (fds, (nfds_t) (3 + nproc), timeout);
 		if (r < 0) {
 			if (errno == EINTR)
 				continue;
@@ -745,10 +808,12 @@ read_byte (int delay)
 			return CODE_NONE;
 		}
 
+		if (fds[2].revents && sent < output.len && flush_frame (NULL))
+			term_refresh ();
 		bool changed = false;
 		if (signal_pipe[0] >= 0 && (fds[1].revents & POLLIN))
 			changed = handle_signal_wakeup ();
-		if (nproc > 0 && process_handle_events (fds + 2, nproc))
+		if (nproc > 0 && process_handle_events (fds + 3, nproc))
 			changed = true;
 		if (changed)
 			redisplay_after_output ();
