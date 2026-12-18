@@ -1,0 +1,7 @@
+#!/bin/sh
+dir="$HOME/.xzile.d/lipread"
+if [ ! -x "$dir/env/bin/python" ] || [ ! -f "$dir/lipread.py" ]; then
+    echo '@xzs error Run make lipread first (English, 204 MB model, non-commercial research only).'
+    exit 1
+fi
+exec "$dir/env/bin/python" -I "$dir/lipread.py" "$@"

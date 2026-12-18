@@ -81,6 +81,8 @@ static struct {
 	int progress;
 	long long bytes, total;
 	long ms;
+	bool lips, tracking, have_frame;
+	unsigned char frame[LIP_WIDTH * LIP_HEIGHT * 3];
 	unsigned char levels[MAX_LEVELS];
 	size_t nlevels;
 	StrBuf line;
@@ -165,6 +167,9 @@ end_session (void)
 	sb_free (&sp.line);
 	sb_init (&sp.line);
 	sp.state = IDLE;
+	if (sp.have_frame)
+		memset (sp.frame, 0, sizeof sp.frame);
+	sp.have_frame = sp.tracking = false;
 	sp.on_top = false;
 	hide ();
 }
@@ -330,6 +335,21 @@ protocol_line (const char *m)
 			sp.state = VERIFYING;
 			sp.progress = 0;
 		}
+	} else if (sp.lips && str_has_prefix (m, "frame ")) {
+		/* Milliseconds, face tracked (0/1), base64 RGB24, all on one line. */
+		char *end;
+		long ms = strtol (m + 6, &end, 10);
+		if (ms < 0 || ms > 20000 || !(str_has_prefix (end, " 0 ") || str_has_prefix (end, " 1 ")))
+			return;
+		size_t len;
+		unsigned char *frame = base64_decode (end + 3, strlen (end + 3), &len);
+		if (frame != NULL && len == sizeof sp.frame) {
+			memcpy (sp.frame, frame, len);
+			sp.have_frame = true;
+			sp.tracking = end[1] == '1';
+			sp.ms = ms;
+		}
+		free (frame);
 	} else if (str_eq (m, "ready"))
 		sp.ready = true;
 	else if (str_has_prefix (m, "level ")) {
@@ -408,7 +428,7 @@ helper_output (Process *p, const char *data, size_t len, void *owner)
 static char *
 describe_exit (int status)
 {
-	const char *name = get_variable ("speech-program");
+	const char *name = get_variable (sp.lips ? "lip-read-program" : "speech-program");
 	char *how = WIFEXITED (status) && WEXITSTATUS (status) == 0
 		? xasprintf ("%s stopped without a result", name)
 		: WIFEXITED (status) ? xasprintf ("%s exited with code %d", name, WEXITSTATUS (status))
@@ -444,7 +464,7 @@ helper_exit (Process *p, int status, void *owner)
 	}
 	if (sp.said == NULL) {
 		end_session ();
-		minibuf_write ("Speech input heard nothing to insert");
+		minibuf_write (sp.lips ? "No words recognized" : "Speech input heard nothing to insert");
 		return;
 	}
 	deliver (sp.said);
@@ -456,10 +476,11 @@ helper_exit (Process *p, int status, void *owner)
 }
 
 static bool
-start_helper (const char *helper, const char *what, const char *model)
+start_helper (const char *helper, const char *what, const char *model, bool lips)
 {
 	const char *argv[] = { helper, what, model, NULL };
 	end_session ();
+	sp.lips = lips;
 	sp.download = str_eq (what, "download");
 	sp.started = sp.stop_pending = sp.result = sp.ready = sp.silent = false;
 	sp.progress = 0;
@@ -470,9 +491,9 @@ start_helper (const char *helper, const char *what, const char *model)
 
 	Map *keys = map_new ();
 	bindings_by_function (keys);
-	const char *key = map_get (keys, "speech-input");
+	const char *key = map_get (keys, sp.lips ? "lip-read" : "speech-input");
 	free (sp.stop_key);
-	sp.stop_key = xstrdup (key != NULL ? key : "M-x speech-input");
+	sp.stop_key = xstrdup (key != NULL ? key : sp.lips ? "M-x lip-read" : "M-x speech-input");
 	map_free (keys, free);
 
 	sp.proc = process_start (argv, NULL, NULL, false, 0, 0, NULL, helper_output, helper_exit, NULL);
@@ -513,12 +534,12 @@ title (void)
 	switch (sp.state) {
 	case DOWNLOADING: return "Downloading the speech model";
 	case VERIFYING: return "Checking the speech model";
-	case RECORDING: return "Listening";
+	case RECORDING: return sp.lips ? "Lip reading · No audio" : "Listening";
 	case STOPPING: return "Stopping";
-	case LOADING: return "Loading the speech model";
+	case LOADING: return sp.lips ? "Loading Auto-AVSR" : "Loading the speech model";
 	case TRANSCRIBING: return "Transcribing";
 	case PENDING: return "Transcribed";
-	case FAILED: return "Speech input failed";
+	case FAILED: return sp.lips ? "Lip reading failed" : "Speech input failed";
 	default: return "";
 	}
 }
@@ -530,17 +551,48 @@ size_text (long long n)
 		: xasprintf ("%lld MB", n / 1000000);
 }
 
+/* Two RGB pixels per cell, with a luminance ramp on plain terminals. */
+static void
+paint_frame (TuiRect r)
+{
+	int h = MIN (r.h, r.w * LIP_HEIGHT / (2 * LIP_WIDTH));
+	int w = 2 * h * LIP_WIDTH / LIP_HEIGHT;
+	bool color = tui_unicode () && term_get_capabilities ()->color_count >= 16;
+	for (int y = 0; y < h; y++) {
+		term_move (r.y + (r.h - h) / 2 + y, r.x + (r.w - w) / 2);
+		for (int x = 0; x < w; x++) {
+			int col = x * LIP_WIDTH / w;
+			int top = y * LIP_HEIGHT / h, bottom = (2 * y + 1) * LIP_HEIGHT / (2 * h);
+			const unsigned char *a = sp.frame + 3 * (top * LIP_WIDTH + col);
+			const unsigned char *b = sp.frame + 3 * (bottom * LIP_WIDTH + col);
+			if (color) {
+				term_set_vattr (&(VAttr) { .fg = VCOLOR_RGB (a[0], a[1], a[2]),
+							   .bg = VCOLOR_RGB (b[0], b[1], b[2]) });
+				term_addstr ("▀");
+			} else
+				term_addnstr (" .:-=+*#%@" + (a[0] + 2 * a[1] + a[2]) * 10 / 1024, 1);
+		}
+	}
+	term_attrset (0);
+}
+
 static void
 paint_wave (TuiRect r, void *data)
 {
 	(void) data;
 	bool live = sp.state == RECORDING;
 	tui_clear (r, NULL);
+	if (sp.lips && !sp.have_frame)
+		return;
 	if (term_get_capabilities ()->gui) {
 		/* xzile-gui paints it in pixels over these blank cells. */
 		sp.wave = (SpeechWave) { (size_t) r.y, (size_t) r.x, (size_t) r.h, (size_t) r.w,
-					 sp.levels, sp.nlevels, live };
+					 sp.levels, sp.nlevels, live, sp.lips ? sp.frame : NULL };
 		sp.wave_shown = r.w > 0 && r.h > 0;
+		return;
+	}
+	if (sp.lips) {
+		paint_frame (r);
 		return;
 	}
 	static const char *const blocks[] = { " ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█" };
@@ -590,7 +642,7 @@ hint_event (const TuiEvent *ev, void *data)
 {
 	(void) data;
 	if (ev->kind == TUI_PRESS)
-		run_command_after_click (ev->a == 1 ? "speech-input" : "speech-cancel");
+		run_command_after_click (ev->a == 1 ? (sp.lips ? "lip-read" : "speech-input") : "speech-cancel");
 	return true;
 }
 
@@ -634,6 +686,14 @@ status_text (void)
 	TuiNode *n;
 	switch (sp.state) {
 	case RECORDING:
+		if (sp.lips) {
+			if (!sp.have_frame)
+				return tui_row (tui_spinner (FACE_TUI_KEY), tui_text (" Opening camera", FACE_TUI_MUTED), NULL);
+			return tui_spans ((TuiSpan[]) {
+				{ "● ", FACE_ERROR, TUI_BOLD },
+				{ sp.tracking ? "Tracking mouth" : "Show one face", sp.tracking ? FACE_TUI_KEY : FACE_WARNING, 0 },
+			}, 2);
+		}
 		if (sp.silent)
 			return tui_spans ((TuiSpan[]) {
 					{ "● ", FACE_ERROR, TUI_BOLD },
@@ -720,7 +780,8 @@ draw_compact (int width, int height)
 	if (sp.state == FAILED)
 		tui_add (row, tui_expanded (1, tui_text (sp.error, FACE_ERROR)));
 	else {
-		char *label = sp.state == RECORDING ? xasprintf ("● %ld:%02ld ", sp.ms / 60000, sp.ms / 1000 % 60)
+		char *label = sp.lips ? xstrdup (sp.state == RECORDING ? "● CAM " : title ())
+			: sp.state == RECORDING ? xasprintf ("● %ld:%02ld ", sp.ms / 60000, sp.ms / 1000 % 60)
 			: sp.state == DOWNLOADING || sp.state == VERIFYING || sp.state == TRANSCRIBING
 			? xasprintf ("%d%% ", sp.state == DOWNLOADING && sp.total > 0 ? (int) (sp.bytes * 100 / sp.total)
 				     : sp.progress)
@@ -731,7 +792,7 @@ draw_compact (int width, int height)
 		free (label);
 		if (sp.state == DOWNLOADING || sp.state == VERIFYING)
 			tui_add (row, tui_expanded (1, tui_custom (-1, 1, paint_bar, NULL)));
-		else
+		else if (!sp.lips)
 			tui_add (row, tui_expanded (1, tui_custom (-1, 1, paint_wave, NULL)));
 	}
 	if (width >= 16)
@@ -754,6 +815,8 @@ draw (void *data)
 
 	int pw = MIN (width - 4, 72);
 	int rows = height >= 16 ? 2 : 1;
+	if (sp.lips && sp.state != FAILED)
+		rows = sp.have_frame ? MAX (1, MIN (16, height - 8)) : 1;
 	char *lines[3];
 	size_t nlines = 0;
 	if (sp.state == FAILED && pw >= 30) {
@@ -785,7 +848,7 @@ draw (void *data)
 	tui_add (body, tui_row (tui_expanded (1, status_text ()), hints (), NULL));
 
 	char *badge = sp.state == RECORDING || busy ()
-		? xasprintf ("%ld:%02ld", sp.ms / 60000, sp.ms / 1000 % 60)
+		? xasprintf ("%ld:%02ld%s", sp.ms / 60000, sp.ms / 1000 % 60, sp.lips ? " / 0:20" : "")
 		: sp.state == DOWNLOADING || sp.state == VERIFYING ? xstrdup (MODEL_ABOUT)
 		: xstrdup ("");
 	TuiPanel panel = { TUI_BORDER_ROUNDED, FACE_TUI_PANEL, NULL, title (), badge, NULL, 0, 1, 0 };
@@ -845,7 +908,7 @@ speech_cancel (void)
 		return true;
 	default:
 		end_session ();
-		minibuf_write ("Cancelled speech input");
+		minibuf_write (sp.lips ? "Cancelled lip reading" : "Cancelled speech input");
 		return true;
 	}
 }
@@ -863,14 +926,16 @@ speech_active (void)
 	return sp.state != IDLE;
 }
 
-bool
+const char *
 speech_key (Keystroke first, Keystroke second)
 {
 	Keystroke keys[] = { first, second };
 	size_t n = second == KBD_NOKEY ? 1 : 2;
 	KeyVec kv = { keys, n, n };
 	LispFunc *f = get_function_by_keys (&kv);
-	return f != NULL && f == lisp_func_find ("speech-input");
+	if (f != NULL && f == lisp_func_find ("lip-read"))
+		return "lip-read";
+	return f != NULL && f == lisp_func_find ("speech-input") ? "speech-input" : NULL;
 }
 
 void
@@ -891,10 +956,12 @@ speech_after_command (void)
 }
 
 static bool
-F_speech_input (long uniarg, Args *args)
+dictate (bool lips)
 {
-	(void) uniarg;
-	(void) args;
+	if (sp.state != IDLE && sp.state != FAILED && lips != sp.lips) {
+		minibuf_write ("Another dictation is active; C-g cancels it");
+		return false;
+	}
 	switch (sp.state) {
 	case RECORDING:
 		stop_recording ();
@@ -934,16 +1001,30 @@ F_speech_input (long uniarg, Args *args)
 		return false;
 	}
 	/* A forwarded socket is authoritative, even if SSH has gone away.
-	   Never open the wrong microphone or download a model here. */
-	const char *socket = getenv ("XZILE_SPEECH_SOCKET");
+	   Never open the wrong camera or microphone. */
+	const char *socket = getenv (lips ? "XZILE_LIPREAD_SOCKET" : "XZILE_SPEECH_SOCKET");
 	if (socket != NULL && *socket != '\0') {
 		char *self = process_self_path ();
 		if (self == NULL) {
 			minibuf_error ("Cannot locate the speech client");
 			return false;
 		}
-		bool ok = start_helper (self, "--speech-connect", socket);
+		bool ok = start_helper (self, lips ? "--lipread-connect" : "--speech-connect", socket, lips);
 		free (self);
+		return ok;
+	}
+	if (lips) {
+		if (getenv ("SSH_CONNECTION") != NULL || getenv ("SSH_TTY") != NULL) {
+			minibuf_error ("Forward XZILE_LIPREAD_SOCKET to use the camera over SSH");
+			return false;
+		}
+		char *helper = process_find_helper ("lip-read-program");
+		if (helper == NULL) {
+			minibuf_error ("Cannot find lip-read-program; run make install-lipread");
+			return false;
+		}
+		bool ok = start_helper (helper, "record", NULL, true);
+		free (helper);
 		return ok;
 	}
 	char *helper = process_find_helper ("speech-program");
@@ -959,18 +1040,30 @@ F_speech_input (long uniarg, Args *args)
 	char *model = model_path ();
 	bool ok;
 	if (file_is_regular (model))
-		ok = start_helper (helper, "record", model);
+		ok = start_helper (helper, "record", model, false);
 	else {
 		int ans = minibuf_read_y_or_n ("Download the speech model (1.6 GB) to ~/%s? ", MODEL_DIR);
 		if (ans == 0)
 			minibuf_write ("Speech input needs the model; it was not downloaded");
-		ok = ans == 1 && start_helper (helper, "download", model);
+		ok = ans == 1 && start_helper (helper, "download", model, false);
 		if (ok)
 			minibuf_write ("Downloading the speech model; you can go on editing");
 	}
 	free (model);
 	free (helper);
 	return ok;
+}
+
+static bool
+F_lip_read (long uniarg, Args *args)
+{
+	return dictate (true);
+}
+
+static bool
+F_speech_input (long uniarg, Args *args)
+{
+	return dictate (false);
 }
 
 static bool
@@ -989,6 +1082,11 @@ void
 speech_init (void)
 {
 	sb_init (&sp.line);
+	lisp_func_new ("lip-read", F_lip_read, true,
+		       "Read silently mouthed English with the local camera, without audio.\n"
+		       "Run `make lipread' first. Watch the mouth inset, then type the same\n"
+		       "key again to insert as for `speech-input', or C-g to discard.\n"
+		       "Recording stops and transcribes automatically after 20 seconds.");
 	lisp_func_new ("speech-input", F_speech_input, true,
 		       "Start recording speech, to insert as text; typed again, stop and\n"
 		       "insert what was said where point was when recording started, in the\n"

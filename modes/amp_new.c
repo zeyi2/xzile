@@ -1998,14 +1998,14 @@ submit_thread (NewThread *nt, enum Result *result)
 }
 
 static void
-trigger_speech (NewThread *nt)
+trigger_speech (NewThread *nt, const char *command)
 {
 	if (!speech_active ()) {
 		close_project_dropdown (nt, false);
 		set_orb (nt, true);
 		nt->focus = F_MESSAGE;
 	}
-	funcall ("speech-input");
+	funcall (command);
 	nt->last = monotonic_ms ();
 }
 
@@ -2059,14 +2059,15 @@ run (NewThread *nt)
 			tui_dispatch_mouse (key);
 			const char *mcmd = take_mouse_command ();
 			if (mcmd != NULL) {
-				if (str_eq (mcmd, "speech-input"))
-					trigger_speech (nt);
+				if (str_eq (mcmd, "speech-input") || str_eq (mcmd, "lip-read"))
+					trigger_speech (nt, mcmd);
 				else
 					funcall (mcmd);
 			}
 			continue;
 		}
 
+		const char *speech = key == KEY_SPEECH ? "speech-input" : speech_key (key, KBD_NOKEY);
 		if (key == KBD_CANCEL || key == KBD_ESCAPE) {
 			if (key == KBD_CANCEL && speech_cancel ())
 				continue;
@@ -2077,9 +2078,9 @@ run (NewThread *nt)
 			nt->want_cancel = true;
 		} else if (nt->launch != NULL) {
 			ding ();
-		} else if (key == KEY_SPEECH || speech_key (key, KBD_NOKEY)) {
+		} else if (speech != NULL) {
 			speech_after_command ();
-			trigger_speech (nt);
+			trigger_speech (nt, speech);
 			continue;
 		} else if (key == (KBD_CTRL | 'x') || key == (KBD_CTRL | 'c')) {
 			bool cx = key == (KBD_CTRL | 'x');
@@ -2088,8 +2089,9 @@ run (NewThread *nt)
 			Keystroke k2 = getkey (GETKEY_DEFAULT);
 			minibuf_clear ();
 			nt->last = monotonic_ms ();
-			if (cx && (k2 == (KBD_CTRL | 'd') || speech_key (key, k2)))
-				trigger_speech (nt);
+			speech = speech_key (key, k2);
+			if (cx && (k2 == (KBD_CTRL | 'd') || speech != NULL))
+				trigger_speech (nt, speech != NULL ? speech : "speech-input");
 			else if (k2 == (KBD_CTRL | (cx ? 's' : 'c'))) {
 				if (submit_thread (nt, &result))
 					goto done;

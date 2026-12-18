@@ -807,6 +807,21 @@ draw_speech_wave (void)
 	SpeechWave w;
 	if (!speech_wave (&w) || w.y + w.rows > phys_rows || w.x + w.cols > phys_cols)
 		return;
+	int x0 = pad + (int) w.x * cell_w, y0 = pad + (int) w.y * cell_h;
+	int width = (int) w.cols * cell_w, height = (int) w.rows * cell_h;
+	if (w.frame != NULL) {
+		int h = MIN (height, width * LIP_HEIGHT / LIP_WIDTH);
+		int cw = h * LIP_WIDTH / LIP_HEIGHT;
+		SDL_Rect dst = { x0 + (width - cw) / 2, y0 + (height - h) / 2, cw, h };
+		SDL_Texture *tex = SDL_CreateTexture (renderer, SDL_PIXELFORMAT_RGB24,
+						      SDL_TEXTUREACCESS_STATIC, LIP_WIDTH, LIP_HEIGHT);
+		if (tex != NULL) {
+			SDL_UpdateTexture (tex, NULL, w.frame, LIP_WIDTH * 3);
+			SDL_RenderCopy (renderer, tex, NULL, &dst);
+			SDL_DestroyTexture (tex);
+		}
+		return;
+	}
 	Attr a;
 	Rgb fg, bg;
 	shown_colors (w.y, w.x, &a, &fg, &bg);
@@ -815,8 +830,6 @@ draw_speech_wave (void)
 	if (!w.live)
 		accent = rgb_mix (accent, bg, 45);
 
-	int x0 = pad + (int) w.x * cell_w, y0 = pad + (int) w.y * cell_h;
-	int width = (int) w.cols * cell_w, height = (int) w.rows * cell_h;
 	int bar = MAX (2, (int) lround (3 * scale)), gap = MAX (1, (int) lround (2 * scale));
 	int step = bar + gap, nbars = (width + gap) / step;
 	int left = x0 + (width - (nbars * step - gap)) / 2;

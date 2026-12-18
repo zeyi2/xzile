@@ -114,6 +114,36 @@ Audio stays on the Mac. Closing the connection cancels its recording.
 OpenSSH may leave a socket file after logout; the example uses a new
 name for each session.
 .PP
+\fBlip-read\fR (C-x l, lowercase L) reads silently mouthed English
+without using the microphone. Run \fImake lipread\fR with uv on the camera
+machine to install the helper environment and Auto-AVSR visual model
+(203 MB, research and non-commercial use only) in ~/.xzile.d/lipread.
+Allow camera access when asked. The panel shows a mirrored preview and
+the actual mouth crop in a green inset. Face the camera alone in good
+light. Type C-x l again to finish, or C-g to cancel. At 20 seconds it
+finishes automatically. Check the prediction before sending it.
+Insertion and undo work as for speech-input.
+.PP
+To use the local camera over SSH, run this script on the camera machine.
+Replace the remote home and host. From a checkout use src/xzile-lipread
+instead of xzile-lipread. Only forward to a trusted machine and use a
+private remote directory: anyone who can access the socket can start
+the camera and receive preview images and text. Full-size frames and
+inference stay local. Disconnecting cancels the recording.
+.PP
+.nf
+dir=$(mktemp -d /tmp/xzile.XXXXXXXX) || exit 1
+xzile-lipread serve "$dir/cam" &
+pid=$!
+trap 'kill "$pid"; wait "$pid"; rm -f "$dir/cam"; rmdir "$dir"' EXIT
+cam=/home/me/.ssh/cam-$(uuidgen).sock
+ssh -t -o ExitOnForwardFailure=yes -R "$cam:$dir/cam" thinkpad \e
+  "export XZILE_LIPREAD_SOCKET=$cam; exec \e$SHELL -l"
+.fi
+.PP
+Use the same ssh command with additional -R options and exports to
+forward speech or clipboard too. Neither grants camera access by itself.
+.PP
 To share the Mac's text clipboard over SSH, run this as a shell script
 on the Mac. Use a private remote directory and a trusted host: any
 process with access to the forwarded socket can read or replace the
@@ -245,6 +275,16 @@ A WAV file that \fBspeech-input\fR hears instead of the microphone.
 .B XZILE_SPEECH_SOCKET
 Connect to this Unix socket for speech input. If the service is
 unavailable, report an error without opening the local microphone.
+.TP
+.B XZILE_LIPREAD_SOCKET
+Forwarded camera Unix socket for lip-read. In an SSH session, lip-read
+requires this socket and will not open a camera on the remote host.
+.TP
+.B XZILE_CAMERA
+Camera index on the machine running xzile-lipread (default 0).
+.TP
+.B XZILE_LIPREAD_FILE
+Use a video file instead of the camera to try lip-read. Audio is ignored.
 .SH FILES
 ~/.xzile \(em user's XZile init file
 .PP

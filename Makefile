@@ -243,6 +243,14 @@ src/xzile-html-preview: $(HTML_PREVIEW_SRC) Makefile
 	$(CC) $(ZILE_CPPFLAGS) $(CPPFLAGS) $(HTML_PREVIEW_CFLAGS) $(CFLAGS) \
 		$(LDFLAGS) -o $@ $(HTML_PREVIEW_SRC) $(HTML_PREVIEW_LIBS) $(LIBS)
 
+# Optional, per-user setup. The LRS3 weights are for non-commercial research.
+LIP_DIR = $(HOME)/.xzile.d/lipread
+lipread:
+	uv venv --allow-existing --python 3.12 "$(LIP_DIR)/env"
+	uv pip install --python "$(LIP_DIR)/env/bin/python" mediapipe==0.10.32 opencv-contrib-python==4.13.0.92 onnxruntime==1.24.3
+	"$(LIP_DIR)/env/bin/python" -I scripts/lipread.py setup
+	$(INSTALL) -m 644 scripts/lipread.py "$(LIP_DIR)/lipread.py"
+
 speech:
 	@case "`uname -s`" in \
 	Darwin) $(MAKE) $(SPEECH_MACOS) src/xzile-speech ;; \
@@ -366,7 +374,7 @@ check-speech: speech
 check-gui: src/xzile-gui
 	CC="$(CC)" PKG_CONFIG="$(PKG_CONFIG)" XZILE_GUI=src/xzile-gui sh tests/gui/run-tests.sh
 
-install: all speech
+install: all speech install-lipread
 	$(INSTALL) -d $(DESTDIR)$(bindir) $(DESTDIR)$(docdir) $(DESTDIR)$(man1dir)
 	$(INSTALL) -m 755 src/xzile $(DESTDIR)$(bindir)/$(PACKAGE)
 	$(INSTALL) -m 755 scripts/xzile-todo $(DESTDIR)$(bindir)/$(PACKAGE)-todo
@@ -376,7 +384,7 @@ install: all speech
 	$(INSTALL) -m 644 $(DOCS) $(DESTDIR)$(docdir)
 	$(INSTALL) -m 644 doc/xzile.1 $(DESTDIR)$(man1dir)/$(PACKAGE).1
 
-install-gui: gui
+install-gui: gui install-lipread
 	$(INSTALL) -d $(DESTDIR)$(bindir) $(DESTDIR)$(datarootdir)/applications
 	$(INSTALL) -m 755 src/xzile-gui $(DESTDIR)$(bindir)/$(PACKAGE)-gui
 	$(INSTALL) -m 644 xzile.desktop $(DESTDIR)$(datarootdir)/applications/$(PACKAGE).desktop
@@ -384,8 +392,11 @@ install-gui: gui
 		$(INSTALL) -m 755 src/xzile-html-preview $(DESTDIR)$(bindir)/$(PACKAGE)-html-preview ;; \
 	esac
 
-# The speech helper goes beside xzile and xzile-gui, where speech-input
-# looks first.
+# Install only the launcher. Each camera user runs `make lipread' separately.
+install-lipread:
+	$(INSTALL) -d $(DESTDIR)$(bindir)
+	$(INSTALL) -m 755 src/xzile-lipread $(DESTDIR)$(bindir)/$(PACKAGE)-lipread
+
 install-speech: speech
 	$(INSTALL) -d $(DESTDIR)$(bindir)
 	$(INSTALL) -m 755 src/xzile-speech $(DESTDIR)$(bindir)/$(PACKAGE)-speech
@@ -400,6 +411,7 @@ app: gui src/xzile-orb-tunnel
 	cp src/xzile-gui XZile.app/Contents/MacOS/$(PACKAGE)-gui
 	cp src/xzile-html-preview XZile.app/Contents/MacOS/$(PACKAGE)-html-preview
 	cp src/xzile-orb-tunnel XZile.app/Contents/MacOS/$(PACKAGE)-orb-tunnel
+	cp src/xzile-lipread XZile.app/Contents/MacOS/$(PACKAGE)-lipread
 	if [ -f src/xzile-speech ]; then cp src/xzile-speech XZile.app/Contents/MacOS/$(PACKAGE)-speech; fi
 	cp pic/XZile.icns XZile.app/Contents/Resources/XZile.icns
 	sed 's/@VERSION@/$(VERSION)/g' Info.plist.in > XZile.app/Contents/Info.plist
@@ -409,6 +421,7 @@ uninstall:
 	rm -f $(DESTDIR)$(bindir)/$(PACKAGE)-gui $(DESTDIR)$(datarootdir)/applications/$(PACKAGE).desktop
 	rm -f $(DESTDIR)$(bindir)/$(PACKAGE)-html-preview $(DESTDIR)$(bindir)/$(PACKAGE)-speech
 	rm -f $(DESTDIR)$(bindir)/$(PACKAGE)-orb-tunnel
+	rm -f $(DESTDIR)$(bindir)/$(PACKAGE)-lipread
 	rm -rf $(DESTDIR)$(docdir)
 
 clean:
@@ -422,7 +435,7 @@ clean:
 clean-speech:
 	rm -rf $(SPEECH_BUILD)
 
-.PHONY: all gui speech check check-unit check-el check-pty check-fast \
+.PHONY: all gui speech lipread install-lipread check check-unit check-el check-pty check-fast \
 	check-terminal check-lsp check-amp check-speech-input check-remote \
 	check-slow check-gui check-speech install install-gui install-speech \
 	app uninstall clean clean-speech

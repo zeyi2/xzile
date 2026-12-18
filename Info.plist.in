@@ -22,6 +22,8 @@
 	<string>10.13</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>XZile listens while you dictate with speech-input, and turns what you say into text on this Mac.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>XZile uses the camera for lip reading, without audio, on this Mac.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>LSApplicationCategoryType</key>

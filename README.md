@@ -16,3 +16,21 @@ If you ignored the warning anyway:
 make        # terminal editor
 make gui    # (buggy) SDL2 graphical frontend
 ```
+
+### Silent dictation
+
+Run `make lipread` with [uv](https://docs.astral.sh/uv/) installed on the
+camera machine. This sets up Python, MediaPipe and a checksum-verified
+[English Auto-AVSR model](https://huggingface.co/eschmechel/auto-avsr-lrs3-vsr-int8-onnx)
+(203 MB, **research and non-commercial use only**) in `~/.xzile.d/lipread`.
+The editor itself still builds without these dependencies.
+
+Press `C-x l` (lowercase L) in either frontend. When the green inset shows
+your mouth, silently mouth a short English sentence. Press `C-x l` again
+to insert the prediction, or `C-g` to discard it. At 20 seconds it stops
+and inserts automatically. Check the result: similar mouth movements can
+produce different words. The model uses no microphone or cloud service.
+
+For SSH, [forward the camera socket](doc/xzile.1#L117) separately from speech
+and clipboard. The remote editor receives the preview and text and needs
+no model or Python installation.

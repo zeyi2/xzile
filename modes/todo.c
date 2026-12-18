@@ -2362,10 +2362,12 @@ todo_open_modal (TodoItem *edit_item, const char *default_dir, const char *defau
 			action = MA_CANCEL;
 			break;
 		}
-		if (k == KEY_SPEECH || speech_key (k, KBD_NOKEY) ||
-		    (k == (KBD_CTRL | 'x') && speech_key (k, getkeystroke (GETKEY_DEFAULT)))) {
+		const char *speech = k == KEY_SPEECH ? "speech-input" : speech_key (k, KBD_NOKEY);
+		if (speech == NULL && k == (KBD_CTRL | 'x'))
+			speech = speech_key (k, getkeystroke (GETKEY_DEFAULT));
+		if (speech != NULL) {
 			speech_after_command ();
-			funcall ("speech-input");
+			funcall (speech);
 			continue;
 		}
 		if (k == (KBD_CTRL | 'c')) {

@@ -1658,17 +1658,20 @@ void speech_after_command (void);
    current buffer. */
 void speech_set_target (SpeechTargetFn fn, void *data);
 bool speech_active (void);
-bool speech_key (Keystroke first, Keystroke second);
+const char *speech_key (Keystroke first, Keystroke second);
 
-/* The waveform the speech panel drew in the last redisplay, for
+/* The waveform or RGB camera frame the panel drew in the last redisplay, for
    xzile-gui to paint in pixels over the blank cells it left there:
    those cells, and the levels heard (0 to 100, every 50 ms), oldest
    first. `live' is false once recording has stopped. */
+#define LIP_WIDTH 96
+#define LIP_HEIGHT 72
 typedef struct {
 	size_t y, x, rows, cols;
 	const unsigned char *levels;
 	size_t nlevels;
 	bool live;
+	const unsigned char *frame;
 } SpeechWave;
 bool speech_wave (SpeechWave *w);
 

@@ -945,6 +945,7 @@ static const struct {
 	{ "\\M-|", "shell-command-on-region" },
 	{ "\\C-x{", "shrink-window-horizontally" },
 	{ "\\C-x\\C-d", "speech-input" },
+	{ "\\C-xl", "lip-read" },
 	{ "\\C-x2", "split-window" },
 	{ "\\C-x3", "split-window-right" },
 	{ "\\C-x(", "start-kbd-macro" },

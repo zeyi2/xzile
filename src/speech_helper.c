@@ -1410,7 +1410,7 @@ service (const char *program, const char *model, bool foreground, bool record)
 		close (listener);
 	}
 	close (token);
-	return record ? speech_connect (addr.sun_path) : 0;
+	return record ? speech_connect (addr.sun_path, 'R') : 0;
 }
 
 static int

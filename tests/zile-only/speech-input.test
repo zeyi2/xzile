@@ -105,6 +105,18 @@ exit 0
 EOF
 chmod +x "$work/bin/xzile-speech"
 
+cat > "$work/bin/xzile-lipread" <<'EOF'
+#!/usr/bin/env python3
+import base64, signal, sys
+assert sys.argv[1:] == ['record']
+signal.signal(signal.SIGUSR1, lambda *_: print('@xzs text silent words', flush=True))
+print('@xzs state recording')
+print('@xzs frame 100 0 bad')
+print('@xzs frame 3100 1', base64.b64encode(b'\x10\x80\xff' * 96 * 72).decode(), flush=True)
+signal.pause()
+EOF
+chmod +x "$work/bin/xzile-lipread"
+
 # A program for a terminal buffer, run as $SHELL. It puts its terminal
 # in raw mode and appends each byte it reads to a file of its own in
 # $FIXTURE_DIR, named so that the files sort in the order the programs
@@ -207,6 +219,8 @@ class Editor:
                  FAKE_MODE=mode, FAKE_SAID=said, LANG='C.UTF-8', LC_ALL='C.UTF-8',
                  SHELL=work + '/bin/fixture', FIXTURE_DIR=fixture_dir)
         e.pop('XZILE_SPEECH_SOCKET', None)
+        for key in ('XZILE_LIPREAD_SOCKET', 'SSH_CONNECTION', 'SSH_TTY'):
+            e.pop(key, None)
         e.update(env or {})
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
@@ -306,16 +320,51 @@ BLOCKS = set('▁▂▃▄▅▆▇█')
 def wave_cells(ed):
     return sum(1 for r in ed.scr.cells for c in r if c in BLOCKS)
 
+reset()
+ed = Editor('lip-read')
+ed.keys('\x18l')
+ed.expect('Lip reading')
+ed.expect('Tracking mouth')
+ed.expect('0:03 / 0:20')
+ed.expect('C-x l insert')
+ed.expect('▀▀▀▀')
+ed.keys('\x07')
+ed.absent('Tracking mouth')
+ed.keys('\x05\x18l')
+ed.expect('Tracking mouth')
+ed.keys('\x18l')
+ed.expect('first line silent words')
+ed.keys('\x18u')
+ed.absent('silent words')
+ed.quit()
+
 # No helper or model is needed at the far end of a forwarded socket.
 reset()
 path = work + '/speech.sock'
-ed = Editor('forwarded', env={'XZILE_SPEECH_SOCKET': path})
+ed = Editor('ssh without camera forwarding', env={'SSH_TTY': '/dev/pts/1'})
+ed.keys('\x18l')
+ed.expect('Forward XZILE_LIPREAD_SOCKET')
+ed.quit()
+ed = Editor('forwarded', env={'XZILE_SPEECH_SOCKET': path, 'XZILE_LIPREAD_SOCKET': path})
+ed.keys('\x18l')
+ed.expect('Cannot connect to speech service')
 ed.keys('\x18\x04')
 ed.expect('Cannot connect to speech service')
 with socket.socket(socket.AF_UNIX) as service:
     service.bind(path)
     service.listen()
     service.settimeout(3)
+    ed.keys('\x18l', 0.1)
+    with service.accept()[0] as peer:
+        peer.settimeout(3)
+        peer.sendall(b'?')
+        ed.check(peer.recv(1) == b'V', 'camera requested microphone')
+        peer.sendall(b'@xzs state recording\n@xzs frame 1200 0 ' + b'AAAA' * (96 * 72) + b'\n')
+        ed.expect('Show one face')
+        ed.keys('\x18l')
+        ed.check(peer.recv(1) == b'S', 'no camera stop request')
+        peer.sendall(b'@xzs text camera words\n\0')
+        ed.expect('camera words')
     for outcome in ('cancel', 'disconnect', 'success'):
         ed.keys('\x18\x04', 0.1)
         with service.accept()[0] as peer:

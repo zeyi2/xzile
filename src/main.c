@@ -342,7 +342,9 @@ int
 main (int argc, char **argv)
 {
 	if (argc == 3 && strcmp (argv[1], "--speech-connect") == 0)
-		return speech_connect (argv[2]);
+		return speech_connect (argv[2], 'R');
+	if (argc == 3 && strcmp (argv[1], "--lipread-connect") == 0)
+		return speech_connect (argv[2], 'V');
 	if (argc == 3 && strcmp (argv[1], "--clipboard-serve") == 0)
 		return clipboard_serve (argv[2]);
 	program_name = path_basename (argv[0]);

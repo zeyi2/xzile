@@ -24,7 +24,7 @@ stop (int sig)
 }
 
 int
-speech_connect (const char *path)
+speech_connect (const char *path, char request)
 {
 	struct sockaddr_un addr = { .sun_family = AF_UNIX };
 	if (strlen (path) >= sizeof addr.sun_path) {
@@ -55,7 +55,7 @@ speech_connect (const char *path)
 			break;
 		if (first && buf[0] == '?') {
 			first = false;
-			if (write (fd, "R", 1) != 1)
+			if (write (fd, &request, 1) != 1)
 				break;
 			continue;
 		}
