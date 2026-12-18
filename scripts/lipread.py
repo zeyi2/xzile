@@ -9,9 +9,9 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from collections import deque
-from urllib.request import urlopen
 
 import cv2
 import numpy as np
@@ -31,16 +31,16 @@ def setup():
         ('face.tflite', FACE + 'blaze_face_short_range.tflite', 'b4578f35940bf5a1a655214a1cce5cab13eba73c1297cd78e1a04c2380b0152f'),
     ]:
         path = ROOT / name
-        if path.exists():
-            with path.open('rb') as f:
-                if hashlib.file_digest(f, 'sha256').hexdigest() == digest:
-                    continue
-        print('Downloading', name)
-        with urlopen(url, timeout=90) as response:
-            data = response.read()
-        if hashlib.sha256(data).hexdigest() != digest:
-            raise ValueError('Checksum mismatch: ' + name)
-        path.write_bytes(data)
+        if path.is_file():
+            continue
+        emit('setup Downloading ' + ('Auto-AVSR (203 MB)' if name == MODEL else name))
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            download = Path(tmp) / name
+            subprocess.run(['curl', '-fsSL', '--retry', '3', '-o', download, url], check=True)
+            with download.open('rb') as f:
+                if hashlib.file_digest(f, 'sha256').hexdigest() != digest:
+                    raise ValueError('Checksum mismatch: ' + name)
+            download.replace(path)
 
 
 def emit(message):
@@ -210,16 +210,17 @@ def serve(path):
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['setup']:
-        setup()
-    elif len(sys.argv) == 3 and sys.argv[1] == 'serve':
-        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-        serve(Path(sys.argv[2]))
-    elif sys.argv[1:] == ['record']:
-        try:
+    try:
+        if len(sys.argv) == 3 and sys.argv[1] == 'serve':
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+            setup()
+            serve(Path(sys.argv[2]))
+        elif sys.argv[1:] == ['record']:
+            setup()
+            emit('setup Opening camera')
             transcribe(record())
-        except Exception as error:
-            emit('error ' + ' '.join(str(error).splitlines()))
-            sys.exit(1)
-    else:
-        sys.exit('Usage: xzile-lipread setup|record|serve SOCKET')
+        else:
+            sys.exit('Usage: xzile-lipread record|serve SOCKET')
+    except Exception as error:
+        emit('error ' + ' '.join(str(error).splitlines()))
+        sys.exit(1)

@@ -19,11 +19,12 @@ make gui    # (buggy) SDL2 graphical frontend
 
 ### Silent dictation
 
-Run `make lipread` with [uv](https://docs.astral.sh/uv/) installed on the
-camera machine. This sets up Python, MediaPipe and a checksum-verified
+`make` includes lip reading. On first use the camera machine downloads a
+private Python runtime, its libraries and a checksum-verified
 [English Auto-AVSR model](https://huggingface.co/eschmechel/auto-avsr-lrs3-vsr-int8-onnx)
 (203 MB, **research and non-commercial use only**) in `~/.xzile.d/lipread`.
-The editor itself still builds without these dependencies.
+No system Python or package manager is needed. The camera helper supports
+Apple Silicon (macOS 14+) and x86-64 Linux.
 
 Press `C-x l` (lowercase L) in either frontend. When the green inset shows
 your mouth, silently mouth a short English sentence. Press `C-x l` again

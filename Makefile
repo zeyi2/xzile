@@ -189,7 +189,7 @@ AMP_TEST_OBJS = modes/amp-test.o modes/amp_dial.o src/utf8.o src/util.o
 
 DOCS = AUTHORS FAQ LICENSE README.md src/dotzile.sample
 
-all: src/xzile src/xzile-orb-tunnel src/dotzile.sample
+all: src/xzile src/xzile-orb-tunnel src/dotzile.sample src/xzile-lipread.py
 
 src/xzile: $(OBJS)
 	$(CC) $(PTHREAD_FLAGS) $(LDFLAGS) -o $@ $(OBJS) $(LIBS)
@@ -215,7 +215,7 @@ src/gui.o modes/gui_preview.o: modes/gui_preview.h
 modes/gui_preview.o $(GUI_RENDER_OBJS): modes/gui_render.h
 modes/archive.o modes/archive_list.o modes/archive-test.o: modes/archive.h
 
-gui: src/xzile-gui
+gui: src/xzile-gui src/xzile-lipread.py
 	@case "`uname -s`" in \
 	Linux) $(MAKE) src/xzile-html-preview ;; \
 	Darwin) $(MAKE) $(HTML_PREVIEW_MACOS) src/xzile-html-preview ;; \
@@ -243,13 +243,9 @@ src/xzile-html-preview: $(HTML_PREVIEW_SRC) Makefile
 	$(CC) $(ZILE_CPPFLAGS) $(CPPFLAGS) $(HTML_PREVIEW_CFLAGS) $(CFLAGS) \
 		$(LDFLAGS) -o $@ $(HTML_PREVIEW_SRC) $(HTML_PREVIEW_LIBS) $(LIBS)
 
-# Optional, per-user setup. The LRS3 weights are for non-commercial research.
-LIP_DIR = $(HOME)/.xzile.d/lipread
-lipread:
-	uv venv --allow-existing --python 3.12 "$(LIP_DIR)/env"
-	uv pip install --python "$(LIP_DIR)/env/bin/python" mediapipe==0.10.32 opencv-contrib-python==4.13.0.92 onnxruntime==1.24.3
-	"$(LIP_DIR)/env/bin/python" -I scripts/lipread.py setup
-	$(INSTALL) -m 644 scripts/lipread.py "$(LIP_DIR)/lipread.py"
+# Keep the helper beside its launcher. Only the camera host needs the model.
+src/xzile-lipread.py: scripts/lipread.py
+	$(INSTALL) -m 644 scripts/lipread.py $@
 
 speech:
 	@case "`uname -s`" in \
@@ -392,10 +388,10 @@ install-gui: gui install-lipread
 		$(INSTALL) -m 755 src/xzile-html-preview $(DESTDIR)$(bindir)/$(PACKAGE)-html-preview ;; \
 	esac
 
-# Install only the launcher. Each camera user runs `make lipread' separately.
-install-lipread:
+install-lipread: src/xzile-lipread.py
 	$(INSTALL) -d $(DESTDIR)$(bindir)
 	$(INSTALL) -m 755 src/xzile-lipread $(DESTDIR)$(bindir)/$(PACKAGE)-lipread
+	$(INSTALL) -m 644 src/xzile-lipread.py $(DESTDIR)$(bindir)/$(PACKAGE)-lipread.py
 
 install-speech: speech
 	$(INSTALL) -d $(DESTDIR)$(bindir)
@@ -412,6 +408,7 @@ app: gui src/xzile-orb-tunnel
 	cp src/xzile-html-preview XZile.app/Contents/MacOS/$(PACKAGE)-html-preview
 	cp src/xzile-orb-tunnel XZile.app/Contents/MacOS/$(PACKAGE)-orb-tunnel
 	cp src/xzile-lipread XZile.app/Contents/MacOS/$(PACKAGE)-lipread
+	cp src/xzile-lipread.py XZile.app/Contents/MacOS/$(PACKAGE)-lipread.py
 	if [ -f src/xzile-speech ]; then cp src/xzile-speech XZile.app/Contents/MacOS/$(PACKAGE)-speech; fi
 	cp pic/XZile.icns XZile.app/Contents/Resources/XZile.icns
 	sed 's/@VERSION@/$(VERSION)/g' Info.plist.in > XZile.app/Contents/Info.plist
@@ -421,21 +418,21 @@ uninstall:
 	rm -f $(DESTDIR)$(bindir)/$(PACKAGE)-gui $(DESTDIR)$(datarootdir)/applications/$(PACKAGE).desktop
 	rm -f $(DESTDIR)$(bindir)/$(PACKAGE)-html-preview $(DESTDIR)$(bindir)/$(PACKAGE)-speech
 	rm -f $(DESTDIR)$(bindir)/$(PACKAGE)-orb-tunnel
-	rm -f $(DESTDIR)$(bindir)/$(PACKAGE)-lipread
+	rm -f $(DESTDIR)$(bindir)/$(PACKAGE)-lipread $(DESTDIR)$(bindir)/$(PACKAGE)-lipread.py
 	rm -rf $(DESTDIR)$(docdir)
 
 clean:
 	rm -f src/*.o src/xzile src/xzile-gui src/xzile-html-preview src/xzile-speech src/xzile-orb-tunnel
 	rm -f src/estr-test src/layout-test src/tui-test src/lsp-test src/vterm-test
 	rm -f modes/*.o modes/preview-test modes/archive-test modes/amp-test
-	rm -f src/mkdotzile src/dotzile.sample
+	rm -f src/mkdotzile src/dotzile.sample src/xzile-lipread.py
 	rm -rf XZile.app
 
 # whisper.cpp, as fetched and built by `make speech'.
 clean-speech:
 	rm -rf $(SPEECH_BUILD)
 
-.PHONY: all gui speech lipread install-lipread check check-unit check-el check-pty check-fast \
+.PHONY: all gui speech install-lipread check check-unit check-el check-pty check-fast \
 	check-terminal check-lsp check-amp check-speech-input check-remote \
 	check-slow check-gui check-speech install install-gui install-speech \
 	app uninstall clean clean-speech

@@ -115,8 +115,9 @@ OpenSSH may leave a socket file after logout; the example uses a new
 name for each session.
 .PP
 \fBlip-read\fR (C-x l, lowercase L) reads silently mouthed English
-without using the microphone. Run \fImake lipread\fR with uv on the camera
-machine to install the helper environment and Auto-AVSR visual model
+without using the microphone. The standard build includes the helper.
+First use on the camera machine downloads a private Python runtime,
+its libraries and the Auto-AVSR visual model
 (203 MB, research and non-commercial use only) in ~/.xzile.d/lipread.
 Allow camera access when asked. The panel shows a mirrored preview and
 the actual mouth crop in a green inset. Face the camera alone in good
@@ -136,6 +137,7 @@ dir=$(mktemp -d /tmp/xzile.XXXXXXXX) || exit 1
 xzile-lipread serve "$dir/cam" &
 pid=$!
 trap 'kill "$pid"; wait "$pid"; rm -f "$dir/cam"; rmdir "$dir"' EXIT
+while [ ! -S "$dir/cam" ]; do kill -0 "$pid" || exit 1; sleep 1; done
 cam=/home/me/.ssh/cam-$(uuidgen).sock
 ssh -t -o ExitOnForwardFailure=yes -R "$cam:$dir/cam" thinkpad \e
   "export XZILE_LIPREAD_SOCKET=$cam; exec \e$SHELL -l"

@@ -1,7 +1,48 @@
 #!/bin/sh
+set -eu
+umask 077
 dir="$HOME/.xzile.d/lipread"
-if [ ! -x "$dir/env/bin/python" ] || [ ! -f "$dir/lipread.py" ]; then
-    echo '@xzs error Run make lipread first (English, 204 MB model, non-commercial research only).'
-    exit 1
+runtime="$dir/python-3.12.16"
+
+# Use a private, relocatable CPython. In particular, macOS's system Python
+# need not be recent enough for ONNX Runtime or have pip installed.
+if [ ! -x "$runtime/bin/python3" ]; then
+    case $(uname -s)-$(uname -m) in
+        Darwin-arm64)
+            target=aarch64-apple-darwin
+            sum=608715a9847420a9928bdf8d2fb8138b85fdd688880a5f957c25513160597255 ;;
+        Linux-x86_64)
+            target=x86_64-unknown-linux-gnu
+            sum=482ab7e324d42b0701f9ae88a8a86e9591b84a9a89d69e91d760796474609aad ;;
+        *) echo '@xzs error Lip reading needs Apple Silicon or x86-64 Linux on the camera host'; exit 1 ;;
+    esac
+    echo '@xzs setup Downloading Python'
+    mkdir -p "$dir"
+    tmp=$(mktemp -d "$dir/setup.XXXXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    url=https://github.com/astral-sh/python-build-standalone/releases/download/20261215
+    curl -fsSL --retry 3 -o "$tmp/python.tar.gz" \
+        "$url/cpython-3.12.16%2B20261215-$target-install_only_stripped.tar.gz"
+    if command -v sha256sum >/dev/null; then
+        got=$(sha256sum "$tmp/python.tar.gz")
+    else
+        got=$(shasum -a 256 "$tmp/python.tar.gz")
+    fi
+    if [ "${got%% *}" != "$sum" ]; then
+        echo '@xzs error Python download failed SHA-256 verification'
+        exit 1
+    fi
+    tar -xzf "$tmp/python.tar.gz" -C "$tmp"
+    echo '@xzs setup Installing camera and inference libraries'
+    "$tmp/python/bin/python3" -I -m pip --isolated install --disable-pip-version-check \
+        --only-binary=:all: --no-warn-script-location mediapipe==0.10.32 \
+        opencv-contrib-python==4.13.0.92 onnxruntime==1.24.3
+    # Publish only a complete runtime, even if two editors start together.
+    if [ ! -d "$runtime" ]; then
+        mv "$tmp/python" "$runtime"
+    fi
+    rm -rf "$tmp"
+    trap - EXIT HUP INT TERM
 fi
-exec "$dir/env/bin/python" -I "$dir/lipread.py" "$@"
+exec "$runtime/bin/python3" -I "$0.py" "$@"

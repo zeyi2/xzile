@@ -82,6 +82,7 @@ static struct {
 	long long bytes, total;
 	long ms;
 	bool lips, tracking, have_frame;
+	char setup[80];
 	unsigned char frame[LIP_WIDTH * LIP_HEIGHT * 3];
 	unsigned char levels[MAX_LEVELS];
 	size_t nlevels;
@@ -170,6 +171,7 @@ end_session (void)
 	if (sp.have_frame)
 		memset (sp.frame, 0, sizeof sp.frame);
 	sp.have_frame = sp.tracking = false;
+	sp.setup[0] = '\0';
 	sp.on_top = false;
 	hide ();
 }
@@ -335,6 +337,8 @@ protocol_line (const char *m)
 			sp.state = VERIFYING;
 			sp.progress = 0;
 		}
+	} else if (sp.lips && str_has_prefix (m, "setup ")) {
+		snprintf (sp.setup, sizeof sp.setup, "%s", m + 6);
 	} else if (sp.lips && str_has_prefix (m, "frame ")) {
 		/* Milliseconds, face tracked (0/1), base64 RGB24, all on one line. */
 		char *end;
@@ -673,7 +677,7 @@ hint (int which, const char *keys, const char *label)
 static TuiNode *
 hints (void)
 {
-	if (sp.state == RECORDING)
+	if (sp.state == RECORDING && (!sp.lips || sp.started))
 		return tui_row (hint (1, sp.stop_key, sp.term != NULL ? "send" : "insert"), hint (2, "C-g", "cancel"),
 				NULL);
 	return hint (2, "C-g", sp.state == FAILED ? "dismiss" : "cancel");
@@ -687,8 +691,10 @@ status_text (void)
 	switch (sp.state) {
 	case RECORDING:
 		if (sp.lips) {
-			if (!sp.have_frame)
-				return tui_row (tui_spinner (FACE_TUI_KEY), tui_text (" Opening camera", FACE_TUI_MUTED), NULL);
+			if (!sp.have_frame) {
+				text = xasprintf (" %s", sp.setup[0] ? sp.setup : "Preparing lip reader");
+				break;
+			}
 			return tui_spans ((TuiSpan[]) {
 				{ "● ", FACE_ERROR, TUI_BOLD },
 				{ sp.tracking ? "Tracking mouth" : "Show one face", sp.tracking ? FACE_TUI_KEY : FACE_WARNING, 0 },
@@ -1084,7 +1090,8 @@ speech_init (void)
 	sb_init (&sp.line);
 	lisp_func_new ("lip-read", F_lip_read, true,
 		       "Read silently mouthed English with the local camera, without audio.\n"
-		       "Run `make lipread' first. Watch the mouth inset, then type the same\n"
+		       "First use downloads the runtime and English model on the camera host.\n"
+		       "Watch the mouth inset, then type the same\n"
 		       "key again to insert as for `speech-input', or C-g to discard.\n"
 		       "Recording stops and transcribes automatically after 20 seconds.");
 	lisp_func_new ("speech-input", F_speech_input, true,
